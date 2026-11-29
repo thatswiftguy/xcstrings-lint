@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import fastGlob from 'fast-glob'
-import type { ResolvedConfig } from './config.js'
+import { ALWAYS_IGNORED, pathGlobs, type ResolvedConfig } from './config.js'
 
 /**
  * A set of files at one revision.
@@ -23,14 +23,24 @@ export interface RevisionFiles {
 export function workingTreeFiles(cwd: string, config: ResolvedConfig): RevisionFiles {
   return {
     label: 'the working tree',
-    list: () =>
-      fastGlob.sync(config.paths, {
+    list: () => {
+      const found = fastGlob.sync(pathGlobs(config).include, {
         cwd,
         dot: true,
         onlyFiles: true,
         followSymbolicLinks: false,
-        ignore: config.ignoreFiles,
-      }),
+        // Only vendored directories are pruned during the walk. Everything the
+        // user excludes is left to the path filter in scan(), which is also
+        // what filters the base branch's list, so both sides agree by
+        // construction rather than by two matchers happening to concur.
+        ignore: [...ALWAYS_IGNORED],
+      })
+      // fast-glob echoes a pattern's leading `./` onto what it returns. The
+      // patterns have it stripped already; this keeps the promise above even
+      // so, because paths from git never have one, and a catalog's path is its
+      // identity when the two sides are compared.
+      return [...new Set(found.map((path) => posix.normalize(path)))]
+    },
     read: (path) => {
       try {
         return readFileSync(join(cwd, path))

@@ -1,0 +1,188 @@
+import { describe, expect, it } from 'vitest'
+import { parseConfig, type ResolvedConfig } from '../src/core/config.js'
+import { gitRevisionFiles, type RevisionFiles } from '../src/core/revision.js'
+import { scan, scanWorkingTree } from '../src/core/scan.js'
+import { exitCodeFor, lint } from '../src/lint.js'
+import {
+  branchRepo,
+  catalog,
+  commit,
+  initRepo,
+  translated,
+  unit,
+  withTempDir,
+  writeFiles,
+  type Files,
+} from './git-fixture.js'
+
+/**
+ * Which files a run looks at.
+ *
+ * The working tree is found by walking the disk and the base branch by asking
+ * git, so the rules that pick files have to be one predicate applied to both
+ * lists -- or a file can be in scope on one side and not the other, and every
+ * comparison built on top of that is wrong.
+ */
+
+const run = (dir: string, config: ResolvedConfig, options: Partial<Parameters<typeof lint>[0]> = {}) =>
+  lint({ cwd: dir, configPath: '.xcstrings-lint.yml', config, ...options })
+
+const app = catalog({ Hello: translated('en', 'de') })
+
+describe('the working tree and the base branch select the same files', () => {
+  const tree: Files = {
+    'App/Localizable.xcstrings': app,
+    'App/Tests/Inner.xcstrings': catalog({ Bye: translated('en', 'de') }),
+    'AppTests/Fixtures/Broken.xcstrings': '{ not json',
+    'Tests/Fixtures/Broken.xcstrings': '{ not json',
+    'UITests/Pseudo.xcstrings': catalog({ Hello: translated('en', 'en-XA') }),
+    'Sources/App.swift': 'let x = 1\n',
+    'README.md': '# readme\n',
+  }
+
+  const both = ['App/Localizable.xcstrings', 'App/Tests/Inner.xcstrings']
+  const appOnly = ['App/Localizable.xcstrings']
+  const configs: Array<[label: string, yaml: string, expected: string[]]> = [
+    ['bare directory names', 'ignore: { files: [Tests, UITests, AppTests] }', both],
+    ['directories anywhere', 'ignore: { files: ["**/Tests", "**/Fixtures", UITests] }', appOnly],
+    ['trailing slashes', 'ignore: { files: ["Tests/", "UITests/", "**/Fixtures/"] }', both],
+    ['the README form', 'ignore: { files: ["**/Tests/**", "**/Fixtures/**", "UITests/**"] }', appOnly],
+    ['negated paths', 'paths: ["**/*.xcstrings", "!**/Tests/**", "!**/Fixtures/**", "!UITests/**"]', appOnly],
+    ['a glob for everything', 'paths: ["**/*"]\nignore: { files: [Tests, UITests, "**/Fixtures"] }', both],
+  ]
+
+  it.each(configs)('with %s', (_, yaml, expected) => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, tree)
+      const config = parseConfig(yaml)
+      const head = scanWorkingTree(dir, config)
+      const base = scan(gitRevisionFiles('HEAD', dir), config)
+      // A directory named in an ignore takes everything under it along, the way
+      // a .gitignore entry does -- on both sides.
+      expect(head.matched).toEqual(expected)
+      expect(base.matched).toEqual(expected)
+      expect(head.errors).toEqual([])
+      expect(base.errors).toEqual([])
+    })
+  })
+
+  it('never selects a file that is not a catalog, however broad the glob', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, tree)
+      const config = parseConfig('paths: ["**/*", "!**/Tests/**"]\nignore:\n  files: [UITests, "**/Fixtures"]')
+      const base = scan(gitRevisionFiles('HEAD', dir), config)
+      expect(base.matched).toEqual(['App/Localizable.xcstrings'])
+    })
+  })
+
+  it('reads only catalogs, so a broad glob costs no git process per source file', () => {
+    const reads: string[] = []
+    const source: RevisionFiles = {
+      label: 'fake',
+      list: () => ['App/a.swift', 'App/Localizable.xcstrings', 'README.md', 'Loose.strings'],
+      read: (path) => {
+        reads.push(path)
+        return Buffer.from(app)
+      },
+    }
+    const result = scan(source, parseConfig('paths: ["**/*"]'))
+    expect(reads).toEqual(['App/Localizable.xcstrings'])
+    // A .strings file outside an .lproj is in scope, just not checkable.
+    expect(result.matched).toEqual(['App/Localizable.xcstrings', 'Loose.strings'])
+  })
+})
+
+describe('an ignored directory stays ignored when there is a base', () => {
+  it('does not fail every pull request on a broken fixture the config excludes', () => {
+    const files = { 'App/Localizable.xcstrings': app, 'Tests/Fixtures/Broken.xcstrings': '{ not json' }
+    for (const ignore of ['Tests', '**/Fixtures', 'Tests/']) {
+      withTempDir((dir) => {
+        branchRepo(dir, files, { 'notes.txt': 'docs only' })
+        const config = parseConfig(`ignore:\n  files: ["${ignore}"]`)
+        for (const mode of ['full', 'ratchet'] as const) {
+          const result = run(dir, config, { mode, baseRef: 'main' })
+          expect(result.parseErrors, `${ignore} in ${mode}`).toEqual([])
+          expect(exitCodeFor(result), `${ignore} in ${mode}`).toBe(0)
+        }
+      })
+    }
+  })
+
+  it('does not make an ignored pseudo-locale a target for every other catalog', () => {
+    const files = {
+      'App/Localizable.xcstrings': app,
+      'UITests/Pseudo.xcstrings': catalog({ Hello: { localizations: { 'en-XA': unit('translated', 'X') } } }),
+    }
+    withTempDir((dir) => {
+      branchRepo(dir, files, { 'notes.txt': 'docs only' })
+      const config = parseConfig('ignore:\n  files: [UITests]')
+      const result = run(dir, config, { mode: 'full', baseRef: 'main' })
+      expect(result.report.result.languages).toEqual(['de'])
+      expect(result.report.blocking).toEqual([])
+      // Nothing in an ignored file is credited as fixed by this change either.
+      expect(result.report.fixed).toEqual([])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
+describe('a "./" in front of a glob', () => {
+  const gap = catalog({
+    Hello: translated('en', 'de'),
+    Bye: { localizations: { en: unit('translated', 'Bye') } },
+  })
+  const files = { 'App/Localizable.xcstrings': gap, 'Packages/Core/Core.xcstrings': app }
+
+  it('still finds the catalog, under its plain path', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, files)
+      const { report } = run(dir, parseConfig('paths: ["./App/**/*.xcstrings"]'))
+      expect(report.filesScanned).toBe(1)
+      expect(report.blocking.map((i) => [i.catalog, i.key, i.language])).toEqual([
+        ['App/Localizable.xcstrings', 'Bye', 'de'],
+      ])
+    })
+  })
+
+  it('does not silently drop those catalogs next to a plain glob', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, files)
+      const result = run(dir, parseConfig('paths: ["./App/**/*.xcstrings", "Packages/**/*.xcstrings"]'))
+      expect(result.report.filesScanned).toBe(2)
+      expect(result.report.blocking.map((i) => i.key)).toEqual(['Bye'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('reads a file matched with and without the prefix once', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, files)
+      const { report } = run(dir, parseConfig('paths: ["./App/**/*.xcstrings", "App/**/*.xcstrings"]'))
+      expect(report.filesScanned).toBe(1)
+      expect(report.result.catalogs.map((c) => c.path)).toEqual(['App/Localizable.xcstrings'])
+    })
+  })
+
+  it('compares against the base under the same path, so an old gap stays old', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, files, { 'notes.txt': 'docs only' })
+      const result = run(dir, parseConfig('paths: ["./App/**/*.xcstrings"]'), {
+        mode: 'ratchet',
+        baseRef: 'main',
+      })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => i.key)).toEqual(['Bye'])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('applies to ignore.files too', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { ...files, 'App/Tests/T.xcstrings': '{ not json' })
+      const result = run(dir, parseConfig('ignore:\n  files: ["./App/Tests"]'))
+      expect(result.parseErrors).toEqual([])
+    })
+  })
+})

@@ -1,5 +1,5 @@
 import type { ResolvedConfig } from './config.js'
-import { createPathMatcher } from './config.js'
+import { createPathFilter } from './config.js'
 import { parseXcstrings } from './parse/xcstrings.js'
 import {
   assembleLegacyCatalogs,
@@ -14,9 +14,11 @@ export interface ScanResult {
   catalogs: Catalog[]
   /** Files we could not parse. Always fatal for the run; never silently skipped. */
   errors: CatalogParseError[]
-  /** Paths that matched the globs, whether or not they parsed. */
+  /** Catalog files that matched the globs, whether or not they parsed. */
   matched: string[]
 }
+
+const CATALOG_EXTENSIONS = ['.xcstrings', '.strings', '.stringsdict']
 
 /**
  * Find and parse every catalog at one revision.
@@ -27,25 +29,32 @@ export interface ScanResult {
  * not this change is what dropped it.
  */
 export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult {
-  const matches = createPathMatcher(config)
-  const matched = source.list().filter(matches).sort()
+  const { includes, excludes } = createPathFilter(config)
+  const matched = source
+    .list()
+    // Only catalog files are ever candidates. A glob broad enough to match
+    // source code must not cost a `git show` per Swift file on the base side,
+    // nor count a README as a scanned catalog.
+    .filter((path) => CATALOG_EXTENSIONS.some((extension) => path.endsWith(extension)))
+    .filter((path) => includes(path) && !excludes(path))
+    .sort()
 
   const catalogs: Catalog[] = []
   const errors: CatalogParseError[] = []
   const legacy: LegacyFile[] = []
 
   for (const path of matched) {
+    // A .strings file outside an .lproj directory has no language to attach it
+    // to, so there is nothing meaningful to check. Skip it without reading it.
+    const isXcstrings = path.endsWith('.xcstrings')
+    if (!isXcstrings && !legacyFileInfo(path)) continue
+
     const buffer = source.read(path)
     if (!buffer) continue
 
     try {
-      if (path.endsWith('.xcstrings')) {
-        catalogs.push(parseXcstrings(path, decodeTextFile(buffer)))
-      } else if (legacyFileInfo(path)) {
-        legacy.push({ path, buffer })
-      }
-      // A .strings file outside an .lproj directory has no language to attach
-      // it to, so there is nothing meaningful to check. Skip it silently.
+      if (isXcstrings) catalogs.push(parseXcstrings(path, decodeTextFile(buffer)))
+      else legacy.push({ path, buffer })
     } catch (error) {
       if (error instanceof CatalogParseError) errors.push(error)
       else throw error
