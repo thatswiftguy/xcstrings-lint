@@ -248,6 +248,27 @@ describe('a % that is not a format specifier', () => {
   it('counts %P as reading an argument, as Foundation does', () => {
     expect(parseFormatSpecifiers('%P %@').map((f) => f.position)).toEqual([1, 2])
   })
+
+  it("reads no argument for a ' flag or a Z length, which Foundation does not know", () => {
+    // String(format: "%'d|%lld", n, n) prints "'d|1234567", and "%Zd|%lld"
+    // prints "Zd|1234567": both are glibc's, and Foundation shows them as
+    // text. So the %@ after `%'lld` reads the Int and crashes.
+    expect(compareFormatSpecifiers('%lld steps by %@', "%'lld Schritte von %@")).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: "%'" }),
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2 }),
+    ])
+    expect(compareFormatSpecifiers('%lld steps by %@', '%Zd Schritte von %@')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%Z' }),
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2 }),
+    ])
+    expect(scanFormatSpecifiers("%10'd|%1$'d|%-'d").malformed.map((m) => m.raw)).toEqual([
+      "%10'",
+      "%1$'",
+      "%-'",
+    ])
+  })
 })
 
 describe('a literal percent sign in a string nothing formats', () => {
@@ -290,6 +311,14 @@ describe('a literal percent sign in a string nothing formats', () => {
     expect(compareFormatSpecifiers('Save 50%, today only', 'Только сегодня скидка 50%')).toEqual(
       [],
     )
+  })
+
+  it('accepts Turkish, which joins a suffix to the number with an apostrophe', () => {
+    // Shown exactly as written: nothing formats these strings.
+    expect(compareFormatSpecifiers('More than 10% faster', "%10'dan daha hızlı")).toEqual([])
+    expect(compareFormatSpecifiers('A 50% discount', "%50'lik indirim")).toEqual([])
+    expect(compareFormatSpecifiers('Up to 70% off', "%70'e varan indirim")).toEqual([])
+    expect(compareFormatSpecifiers('Half (50%) of it', "Bunun %50'si")).toEqual([])
   })
 
   it('still reports a real specifier a translation invents', () => {
@@ -536,6 +565,19 @@ describe('through the whole check', () => {
     expect(issues[0]!.message).toBe(
       'de: found %lI, which is not a format specifier: it prints as text and reads no argument',
     )
+  })
+
+  it("blocks a ' that Foundation shows as text, and passes Turkish prose that has one", () => {
+    const issues = formatIssues({
+      '%lld steps by %@': { localizations: { de: unit("%'lld Schritte von %@") } },
+      'More than 10% faster': { localizations: { tr: unit("%10'dan daha hızlı") } },
+      'A 50% discount': { localizations: { tr: unit("%50'lik indirim") } },
+    })
+    expect(issues.map((issue) => [issue.key, issue.severity, issue.message])).toEqual([
+      ['%lld steps by %@', 'error', expect.stringMatching(/^de: found %', which is not a format specifier/)],
+      ['%lld steps by %@', 'error', 'de: expected %lld at position 1, found %@'],
+      ['%lld steps by %@', 'error', 'de: expected %@ at position 2, found nothing'],
+    ])
   })
 
   it('passes translations of a string with a literal percent sign', () => {

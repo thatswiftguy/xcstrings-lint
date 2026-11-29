@@ -77,8 +77,11 @@ export interface FormatStar {
   position: number
 }
 
-const FLAGS = "-+ #0'"
-const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't', 'Z'] as const
+// Not glibc's `'` grouping flag or `Z` length: Foundation knows neither, and
+// prints `%'d` as `'d` and `%Zd` as `Zd`, reading no argument. Turkish writes
+// `%50'lik` in prose, which is that same `%'`.
+const FLAGS = '-+ #0'
+const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't'] as const
 
 /**
  * Every conversion Foundation reads an argument for. Any other character after
@@ -123,7 +126,6 @@ const WIDTHS: Record<string, WidthClass> = {
   z: 'size',
   t: 'size',
   j: 'intmax',
-  Z: 'size',
 }
 
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9'
