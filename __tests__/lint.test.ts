@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { ConfigError } from '../src/core/config.js'
+import { ConfigError, parseConfig } from '../src/core/config.js'
 import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
 import {
   branchRepo,
@@ -432,6 +432,21 @@ describe('comparing against a base branch', () => {
       expect(result.report.passed).toBe(true)
       // The backlog is still reported; it is just not this branch's verdict.
       expect(result.report.preExisting.map((i) => i.key)).toEqual(['old_gap'])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('lets warnOn alone make a new missing translation a warning in ratchet mode', () => {
+    withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
+      const result = run(dir, {
+        baseRef: 'main',
+        mode: 'ratchet',
+        config: parseConfig('warnOn: [missing]'),
+      })
+      expect(result.report.newIssues.map((i) => [i.key, i.severity])).toEqual([
+        ['fresh_gap', 'warn'],
+      ])
+      expect(result.report.blocking).toEqual([])
       expect(exitCodeFor(result)).toBe(0)
     })
   })

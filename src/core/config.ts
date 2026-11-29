@@ -276,8 +276,13 @@ function describeReceived(value: unknown): string {
 function resolve(config: ConfigFile): ResolvedConfig {
   // An explicit list replaces the default outright, so `failOn: [missing]`
   // genuinely means "only missing fails" rather than "missing plus the usual".
-  const failOn = config.failOn ?? DEFAULT_FAIL_ON
+  // A class named in an explicit warnOn leaves the *default* failOn, though:
+  // `warnOn: [missing]` on its own is a request to warn on missing, and it
+  // used to leave missing blocking without a word. The other way round needs
+  // nothing, because failOn is consulted first.
   const warnOn = config.warnOn ?? DEFAULT_WARN_ON
+  const failOn =
+    config.failOn ?? DEFAULT_FAIL_ON.filter((issueClass) => !config.warnOn?.includes(issueClass))
 
   const severity = Object.fromEntries(
     ALL_ISSUE_CLASSES.map((issueClass) => [issueClass, 'off' as Severity]),

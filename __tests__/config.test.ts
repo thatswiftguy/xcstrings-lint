@@ -102,6 +102,33 @@ pluralCoverage: warn
     expect(config.severity.needsReview).toBe('warn')
   })
 
+  it('lets warnOn alone downgrade a class the default failOn has', () => {
+    // Regression: `warnOn: [missing]` left missing at error, with no config
+    // error either, so a missing translation still blocked the merge.
+    const config = parseConfig('warnOn: [missing]')
+    expect(config.severity.missing).toBe('warn')
+    expect(config.severity.empty).toBe('error')
+    expect(config.severity.new).toBe('error')
+    // An explicit list still replaces the default warnOn.
+    expect(config.severity.needsReview).toBe('off')
+    expect(config.severity.stale).toBe('off')
+
+    expect(parseConfig('warnOn: [new, needsReview, stale]').severity).toMatchObject({
+      missing: 'error',
+      empty: 'error',
+      new: 'warn',
+      needsReview: 'warn',
+      stale: 'warn',
+    })
+  })
+
+  it('lets failOn alone escalate a class the default warnOn has', () => {
+    expect(parseConfig('failOn: [needsReview]').severity).toMatchObject({
+      needsReview: 'error',
+      stale: 'warn',
+    })
+  })
+
   it('lets every class be turned off entirely', () => {
     const config = parseConfig(
       [
