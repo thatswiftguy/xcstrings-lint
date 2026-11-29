@@ -37,12 +37,70 @@ export interface ReportInput {
   annotationsDropped?: number | undefined
 }
 
-/** Inline code that survives a Markdown table cell. */
+/**
+ * Catalog text reaches every surface -- keys, values quoted in messages, branch
+ * names, file paths -- and keys in Apple catalogs are routinely the English
+ * text itself: HTML for `NSAttributedString`, SwiftUI Markdown links, a support
+ * `@handle`. Rendered raw, that text becomes live links, pings, closed
+ * `<details>` and `<!--` comments that swallow the rest of the report. So none
+ * of it is ever written into Markdown except through `code()` or `escapeText()`.
+ */
+
+/**
+ * Line terminators as CommonMark and GFM see them. A lone `\r` ends a line just
+ * as `\n` does, and splits a table row in two.
+ */
+const LINE_BREAKS = /\r\n|[\r\n\u2028\u2029]/g
+
+/** Invisible, and enough to stop GitHub linking `@name` or `#123` after rendering. */
+const JOINER = '\u200d'
+
+/**
+ * Inline code: the one context Markdown leaves alone -- no HTML, no links, no
+ * mentions, no issue references -- so keys and paths go in one.
+ *
+ * The fence is one backtick longer than the longest run inside the value. A
+ * fixed fence lets a value containing exactly that run close the span early,
+ * and everything after it renders live.
+ */
 export function code(value: string): string {
   if (value === '') return '``'
-  const fence = value.includes('`') ? '``' : '`'
-  const padded = value.startsWith('`') || value.endsWith('`') ? ` ${value} ` : value
-  return `${fence}${padded.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')}${fence}`
+  const text = value.replace(LINE_BREAKS, ' ')
+  const longestRun = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0)
+  const fence = '`'.repeat(longestRun + 1)
+  // A backtick against the fence would merge with it, and CommonMark strips one
+  // space from each end when both ends are spaces. Padding keeps both intact.
+  const pad =
+    text.startsWith('`') || text.endsWith('`') || (/^ [^]* $/.test(text) && text.trim() !== '')
+      ? ' '
+      : ''
+  return `${fence}${pad}${text}${pad}${fence}`
+}
+
+/**
+ * Catalog text as inert prose, for messages that quote keys and values in
+ * running text.
+ *
+ * Backslash escapes alone are not enough on GitHub: mentions and issue
+ * references are linked from the rendered text, after the escapes are gone, so
+ * `\@octocat` still pings octocat. A zero-width joiner after the `@` or `#`
+ * breaks the pattern without changing what a reader sees.
+ */
+export function escapeText(value: string): string {
+  return value
+    .replace(LINE_BREAKS, ' ')
+    .replace(/[\\`*~[\]$]/g, '\\$&')
+    .replace(/_/g, (match: string, offset: number, all: string) =>
+      // `snake_case` cannot open emphasis, and escaping it would make every key
+      // in a message harder to read in the raw `report` output.
+      isWordChar(all[offset - 1]) && isWordChar(all[offset + 1]) ? match : '\\_',
+    )
+    .replace(/[&<>]/g, (char) => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : '&gt;'))
+    .replace(/@(?=[A-Za-z0-9])|#(?=\d)/g, `$&${JOINER}`)
+}
+
+function isWordChar(char: string | undefined): boolean {
+  return char !== undefined && /[\p{L}\p{N}]/u.test(char)
 }
 
 export function percent(value: number): string {
@@ -50,10 +108,14 @@ export function percent(value: number): string {
 }
 
 export function table(headers: string[], rows: string[][]): string {
+  // GFM splits a row on every unescaped pipe, inside code spans too, and turns
+  // `\|` back into `|` before reading the cell. Escaping here rather than in
+  // code() keeps a key in a list item reading exactly as it is.
+  const cells = (row: string[]) => row.map((cell) => cell.replace(/\|/g, '\\|')).join(' | ')
   return [
-    `| ${headers.join(' | ')} |`,
+    `| ${cells(headers)} |`,
     `|${headers.map(() => '---').join('|')}|`,
-    ...rows.map((row) => `| ${row.join(' | ')} |`),
+    ...rows.map((row) => `| ${cells(row)} |`),
   ].join('\n')
 }
 
@@ -348,7 +410,7 @@ function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): 
 /** Structural issues carry a specific message, so they read better as a list. */
 function renderMessageList(issues: Issue[], maxRows: number): string {
   const shown = issues.slice(0, maxRows)
-  const lines = shown.map((issue) => `- ${code(issue.key)} — ${issue.message}`)
+  const lines = shown.map((issue) => `- ${code(issue.key)} — ${escapeText(issue.message)}`)
   if (issues.length > shown.length) {
     lines.push('', `_+ ${issues.length - shown.length} more._`)
   }

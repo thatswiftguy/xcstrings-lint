@@ -84,7 +84,7 @@ function headline(input: ReportInput): string {
     if (input.shortfalls.length > 0) {
       return (
         `**${pluralise(input.shortfalls.length, 'language')}** below the ${input.threshold}% threshold: ` +
-        input.shortfalls.map((s) => `\`${s.language}\` at ${s.percent}%`).join(', ') +
+        input.shortfalls.map((s) => `${code(s.language)} at ${s.percent}%`).join(', ') +
         '.'
       )
     }

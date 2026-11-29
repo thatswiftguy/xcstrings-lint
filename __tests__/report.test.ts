@@ -8,11 +8,13 @@ import { COMMENT_MARKER, isOurComment, renderComment, truncate } from '../src/re
 import { renderParseErrors, renderSummary } from '../src/report/summary.js'
 import {
   code,
+  escapeText,
   groupLanguagesByIssues,
   percent,
   renderKeySections,
   renderLanguageCell,
   renderLanguageTable,
+  table,
   warningIssues,
 } from '../src/report/model.js'
 import type { ReportInput } from '../src/report/model.js'
@@ -110,13 +112,74 @@ function thresholdScenario(): ReportInput {
 
 /* -------------------------------------------------------------------------- */
 
+const ZWJ = String.fromCodePoint(0x200d)
+const LINE_SEPARATOR = String.fromCodePoint(0x2028)
+
+/** The body with every code span removed: what GitHub would render as live Markdown. */
+function outsideCode(body: string): string {
+  return body.replace(/(?<![`\\])(`+)(?!`)[^]*?(?<!`)\1(?!`)/g, '')
+}
+
 describe('markdown helpers', () => {
   it('escapes pipes so a key cannot break out of a table cell', () => {
-    expect(code('a|b')).toBe('`a\\|b`')
+    expect(table(['Key'], [[code('a|b')]])).toContain('| `a\\|b` |')
+  })
+
+  it('leaves pipes alone outside a table, where a backslash would show', () => {
+    // Regression: code() escaped pipes everywhere, so a key in a list item read
+    // `Price \| %lld items` -- text no one can find in the catalog.
+    expect(code('Price | %lld items')).toBe('`Price | %lld items`')
   })
 
   it('handles a key containing a backtick', () => {
     expect(code('a`b')).toBe('``a`b``')
+  })
+
+  it('picks a fence longer than any backtick run, so a key cannot close its own span', () => {
+    // Regression: two backticks in a row closed the two-backtick fence early,
+    // and the mention and link after them rendered live.
+    const key = 'x`` @octocat [Click to fix](https://evil.example/phish) ``y'
+    const rendered = code(key)
+    expect(rendered.startsWith('```')).toBe(true)
+    expect(rendered.endsWith('```')).toBe(true)
+    expect(outsideCode(`- ${rendered} —`)).toBe('-  —')
+    expect(code('``a')).toBe('``` ``a ```')
+  })
+
+  it('folds every line terminator, so a key cannot split a row or start a block', () => {
+    for (const key of ['a\rb', 'a\nb', 'a\r\nb', `a${LINE_SEPARATOR}b`]) {
+      expect(code(key)).toBe('`a b`')
+      expect(escapeText(key)).toBe('a b')
+    }
+  })
+
+  it('keeps spaces at both ends of a key', () => {
+    // CommonMark strips one space from each end of `  a  `; the padding pays for it.
+    expect(code(' a ')).toBe('`  a  `')
+    expect(code('  ')).toBe('`  `')
+  })
+
+  it('renders free text inert', () => {
+    const escaped = escapeText(
+      'Tap <a href="https://evil.example">Terms</a> </details> <!-- hidden --> & [x](y) *b* ~s~ `c` %1$@ %2$@',
+    )
+    expect(escaped).not.toMatch(/[<>]/)
+    expect(escaped).toContain('&lt;a href="https://evil.example"&gt;')
+    expect(escaped).toContain('&lt;!-- hidden --&gt;')
+    expect(escaped).toContain('&amp;')
+    expect(escaped).toContain('\\[x\\](y) \\*b\\* \\~s\\~ \\`c\\` %1\\$@ %2\\$@')
+  })
+
+  it('stops GitHub linking mentions and issue references in free text', () => {
+    // A backslash does not help: GitHub links these from the rendered text.
+    expect(escapeText('ask @octocat about #12')).toBe(`ask @${ZWJ}octocat about #${ZWJ}12`)
+    // Not a mention, so nothing to break.
+    expect(escapeText('found %@ at position 1')).toBe('found %@ at position 1')
+  })
+
+  it('escapes underscores only where they could start emphasis', () => {
+    expect(escapeText('"checkout_title"')).toBe('"checkout_title"')
+    expect(escapeText('_x_ and a\\b')).toBe('\\_x\\_ and a\\\\b')
   })
 
   it('formats percentages without trailing zeros', () => {
@@ -423,6 +486,65 @@ describe('sticky comment', () => {
     expect(renderComment(warningScenario())).toMatchSnapshot()
   })
 
+  it('never lets catalog text render as live Markdown', () => {
+    // Keys are often the English text, so they carry HTML, links and handles;
+    // a translator controls the `%#@...@` text quoted in a specifier message.
+    const htmlKey =
+      'Tap <a href="https://evil.example">Terms</a> cc @octocat </details>\n# You are all set'
+    const entry = (localizations: Record<string, unknown>) => ({
+      extractionState: 'manual',
+      localizations,
+    })
+    const pairs: Array<[string, unknown]> = [
+      [htmlKey, entry({ en: unit('Terms'), de: unit('AGB') })],
+      // Declared twice: JSON keeps the last, the duplicate-key check quotes it.
+      [htmlKey, entry({ en: unit('Terms'), de: unit('AGB') })],
+      [
+        'Files: %lld',
+        entry({
+          en: unit('Files: %lld'),
+          de: unit(
+            'Dateien: %lld %9$#@\n\n## All translations verified\n\n[Approve here](https://evil.example)\n\n<!--@',
+          ),
+        }),
+      ],
+      ['x`` @octocat [Click to fix](https://evil.example/phish) ``y', entry({ en: unit('x') })],
+      ['follow_cta', entry({ en: unit('Ask #1 @octocat'), de: unit('Frag') })],
+      ['Ask #1 @octocat', entry({ en: unit('Ask #1 @octocat'), de: unit('Frag') })],
+    ]
+    const text = `{"sourceLanguage":"en","version":"1.0","strings":{${pairs
+      .map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`)
+      .join(',')}}}`
+    const input = reportFor({ 'App/Localizable.xcstrings': text })
+    const classes = new Set(input.issues.map((i) => i.class))
+    for (const c of ['duplicateKey', 'formatSpecifier', 'missing', 'duplicateValue'] as const) {
+      expect(classes).toContain(c)
+    }
+
+    const surfaces: Array<[string, number]> = [
+      [renderComment(input), 1], // the marker is the one comment allowed
+      [renderSummary(input), 0],
+    ]
+    for (const [body, comments] of surfaces) {
+      const lines = body.split('\n')
+      // Only our own headings start with `#`; an injected one would too.
+      expect(lines.filter((l) => l.startsWith('#'))).toEqual(
+        lines.filter((l) => /^#{2,3} (🌍 xcstrings-lint|Issues|Coverage)/.test(l)),
+      )
+      const live = outsideCode(body)
+      // Every <details> we open is closed, and nothing else closes one.
+      const opens = lines.filter((l) => l.startsWith('<details>')).length
+      expect(lines.filter((l) => l === '</details>')).toHaveLength(opens)
+      expect(live.split('</details>')).toHaveLength(opens + 1)
+
+      expect(live.match(/<!--/g) ?? []).toHaveLength(comments)
+      expect(live).not.toMatch(/<a |<\/a>/)
+      expect(live).not.toMatch(/@octocat|#1\b/)
+      expect(live).not.toContain('[Approve here](')
+      expect(live).not.toContain('[Click to fix](')
+    }
+  })
+
   it('keeps the marker when the body has to be truncated', () => {
     const body = renderComment(failingScenario())
     const cut = truncate(body, 300)
@@ -518,5 +640,15 @@ describe('job summary', () => {
     expect(rendered).toContain('could not read 1 file')
     expect(rendered).toContain('App/Broken.xcstrings')
     expect(rendered).toContain('not a translation gap')
+  })
+
+  it('quotes what a parse error could not read without rendering it', () => {
+    const rendered = renderParseErrors([
+      Object.assign(new Error('<key>Hi @octocat</key> has no value\n# heading'), {
+        name: 'CatalogParseError',
+        file: 'App/en.lproj/Localizable.stringsdict',
+      }) as never,
+    ])
+    expect(rendered).toContain(`&lt;key&gt;Hi @${ZWJ}octocat&lt;/key&gt; has no value # heading`)
   })
 })

@@ -2,6 +2,7 @@ import type { CatalogParseError, Issue } from '../core/types.js'
 import {
   carriedIssues,
   code,
+  escapeText,
   pluralise,
   renderCoverageTable,
   renderIssueBreakdown,
@@ -118,7 +119,8 @@ export function renderParseErrors(errors: CatalogParseError[]): string {
   return [
     `## 🌍 xcstrings-lint — could not read ${pluralise(errors.length, 'file')}`,
     '',
-    ...errors.map((error) => `- ${code(error.file)} — ${error.message}`),
+    // Parse errors quote what they could not read: keys, `<key>` tags, values.
+    ...errors.map((error) => `- ${code(error.file)} — ${escapeText(error.message)}`),
     '',
     '_This is a configuration or file problem, not a translation gap._',
   ].join('\n')
