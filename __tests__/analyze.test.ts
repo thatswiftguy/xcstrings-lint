@@ -97,6 +97,26 @@ describe('ignore rules', () => {
     expect(find(issues, 'de.blank').length).toBeGreaterThan(0)
   })
 
+  it('skips a multi-line key by a prefix pattern', () => {
+    // Xcode uses the source text as the key, line break and all. With
+    // `Welcome*` ignored, this key used to come back as a blocking `missing de`.
+    const unit = (value: string) => ({ stringUnit: { state: 'translated', value } })
+    const raw = JSON.stringify({
+      sourceLanguage: 'en',
+      version: '1.0',
+      strings: {
+        'Welcome!\nTap to start': { localizations: { en: unit('Welcome!\nTap to start') } },
+        OK: { localizations: { en: unit('OK'), de: unit('OK') } },
+      },
+    })
+    const result = analyze(
+      [parseXcstrings('App/L.xcstrings', raw)],
+      parseConfig("ignore:\n  patterns: ['Welcome*']"),
+    )
+    expect(result.issues).toEqual([])
+    expect(result.coverage.de).toMatchObject({ percent: 100 })
+  })
+
   it('skips whole files', () => {
     const config = parseConfig("ignore:\n  files: ['App/**']")
     const result = run('issues.xcstrings', config)

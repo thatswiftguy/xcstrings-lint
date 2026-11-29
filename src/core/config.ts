@@ -343,12 +343,17 @@ export interface IgnoreMatchers {
  * such as `debug_menu/title` or "Yes/No" are common, so in a key pattern `*`
  * matches any run of characters, `/` included. Path mode let `debug_*` skip
  * `debug_flags` and keep reporting `debug_menu/title`.
+ *
+ * Line breaks included, too: a String Catalog key is often the English text
+ * itself, "Welcome!\nTap to start" among them. Bash mode compiles `*` to a
+ * `.`-based regex, and without the `s` flag `.` stops at a line terminator,
+ * so `Welcome*` left that key reported.
  */
 export function createIgnoreMatchers(config: ResolvedConfig): IgnoreMatchers {
   const exactKeys = new Set(config.ignoreKeys)
   const keyMatcher =
     config.ignoreKeyPatterns.length > 0
-      ? picomatch(config.ignoreKeyPatterns, { dot: true, bash: true })
+      ? picomatch(config.ignoreKeyPatterns, { dot: true, bash: true, flags: 's' })
       : undefined
   const fileMatcher = matchesOrUnder(config.ignoreFiles.map(normalizeGlob))
 
