@@ -131,7 +131,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   const failing = exitCodeFor(result) !== 0
   const closing = failing ? (inputs.fail ? 'error' : 'warning') : undefined
   if (inputs.annotations) {
-    const dropped = emitAnnotations(rt, annotatedIssues(report), closing)
+    const dropped = emitAnnotations(rt, annotatedIssues(report), closing, caveats.length)
     if (dropped > 0) report.annotationsDropped = dropped
   }
 
@@ -216,25 +216,28 @@ export function annotatedIssues(report: ReportInput): Issue[] {
  * annotations would push that line -- the only one saying why the step ended
  * -- off the end. It gets the tenth slot instead, and the issue it displaces
  * is counted as dropped so the comment and the summary still add up.
+ *
+ * `warned` is how many warnings the check raised before this -- an
+ * approximate base comparison -- which hold slots of their own.
  */
 function emitAnnotations(
   rt: ActionRuntime,
   issues: Issue[],
   closing: Annotation['level'] | undefined,
+  warned: number,
 ): number {
   const plan = planAnnotations(issues)
-  let annotations = plan.annotations
-  let dropped = plan.totalDropped
-  if (closing) {
-    const levels = annotations.map((annotation) => annotation.level)
-    if (levels.filter((level) => level === closing).length >= DEFAULT_MAX_PER_LEVEL) {
-      // The plan fills each level in order, so its last one at this level is
-      // exactly the one a cap of nine would have left out.
-      const last = levels.lastIndexOf(closing)
-      annotations = annotations.filter((_, index) => index !== last)
-      dropped++
-    }
+  const room = {
+    error: DEFAULT_MAX_PER_LEVEL - (closing === 'error' ? 1 : 0),
+    warning: DEFAULT_MAX_PER_LEVEL - warned - (closing === 'warning' ? 1 : 0),
   }
+  // The plan fills each level in order, so the first `room` of a level are
+  // exactly the ones a smaller cap would have kept.
+  const used = { error: 0, warning: 0 }
+  const annotations = plan.annotations.filter(
+    (annotation) => used[annotation.level]++ < room[annotation.level],
+  )
+  const dropped = plan.totalDropped + plan.annotations.length - annotations.length
   for (const annotation of annotations) {
     const properties = {
       title: annotation.title,

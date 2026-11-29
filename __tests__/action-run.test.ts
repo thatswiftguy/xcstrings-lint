@@ -527,6 +527,28 @@ describe('annotations', () => {
       )
     })
 
+    it('counts a warning the check already raised against the cap', async () => {
+      // Regression: the approximate-base warning took a slot before any issue
+      // was annotated, so the fail: false summary came out eleventh.
+      await withRepo(
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(1) }) },
+        // Warnings are annotated when this change added them.
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(13) }) },
+        async (dir) => {
+          const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { fail: 'false' }, baseRef: 'main' })
+          expect(await runAction(rt)).toBe(0)
+          expect(seen.warnings[0]?.message).toMatch(/tip of main/)
+          expect(seen.warnings).toHaveLength(10)
+          expect(seen.warnings.at(-1)?.message).toMatch(/not blocking/)
+          // 12 new needs_review and 12 new duplicate source strings, 8 shown:
+          // the comment counts the rest, the one moved aside included.
+          expect(issueAnnotations(seen)).toHaveLength(8 + 1)
+          expect(seen.comments[0]).toContain('16 annotations not shown inline')
+        },
+        { unrelated: true },
+      )
+    })
+
     it('posts the comment after the closing line, so its warning cannot take that slot', async () => {
       await withProject(
         { 'App/L.xcstrings': catalog({ ...missing(1), ...review(12) }) },
