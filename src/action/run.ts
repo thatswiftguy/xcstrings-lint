@@ -28,6 +28,7 @@ import {
 import { renderParseErrors, renderSummary } from '../report/summary.js'
 import { readCommentInstance, stampInstance, type CommentInstance } from './comment-instance.js'
 import { readInputs, type ActionInputs } from './inputs.js'
+import { inertLine } from './log.js'
 
 /** Action outputs have a size limit; the full report lives in the job summary. */
 const MAX_REPORT_OUTPUT = 50_000
@@ -45,6 +46,7 @@ export type ExitCode = 0 | 1 | 2
  */
 export interface ActionRuntime {
   getInput(name: string): string
+  /** Write one line to the log, as it is: `runAction` makes it inert first. */
   info(message: string): void
   warning(message: string, properties?: AnnotationProperties): void
   error(message: string, properties?: AnnotationProperties): void
@@ -66,6 +68,12 @@ export interface ActionRuntime {
 /** What the run hands `lint()` to hear from it. */
 export interface LintHooks {
   /**
+   * `lint()`'s `onNotice`: a line for the log. Notices quote paths from the
+   * checkout, so they go through the run's log, which keeps each one a single
+   * line no workflow command can hide in.
+   */
+  onNotice(message: string): void
+  /**
    * `lint()`'s `onWarning`: an approximate base comparison, an unapplied
    * threshold, or a matched file that is not checked.
    */
@@ -79,7 +87,9 @@ export interface LintHooks {
  * ones that fire while reading inputs, before the run even starts. Catching
  * them in one place is what keeps that promise honest.
  */
-export async function runAction(rt: ActionRuntime): Promise<ExitCode> {
+export async function runAction(runtime: ActionRuntime): Promise<ExitCode> {
+  // Every plain log line, notices included, goes through here: see inertLine.
+  const rt: ActionRuntime = { ...runtime, info: (message) => runtime.info(inertLine(message)) }
   try {
     return await check(rt)
   } catch (error) {
@@ -110,6 +120,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   const caveats: string[] = []
   let warned = 0
   const result = rt.lint(inputs, {
+    onNotice: (message) => rt.info(message),
     onWarning: (message, topic) => {
       warned++
       if (topic === 'comparison') caveats.push(message)

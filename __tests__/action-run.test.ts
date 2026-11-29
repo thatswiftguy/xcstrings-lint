@@ -1,6 +1,8 @@
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import * as core from '@actions/core'
+import { describe, expect, it, vi } from 'vitest'
+import { inertLine, inertText } from '../src/action/log.js'
 import { runAction } from '../src/action/run.js'
 import { ConfigError } from '../src/core/config.js'
 import { CatalogParseError } from '../src/core/types.js'
@@ -773,5 +775,116 @@ describe('a threshold in ratchet mode', () => {
       expect(await runAction(rt)).toBe(0)
       expect(seen.warnings.map((w) => w.message.split(',')[0])).toEqual(expected)
     })
+  })
+})
+
+describe('the log', () => {
+  const weightless = /[\s\p{Cc}\p{Cf}\p{M}\p{Default_Ignorable_Code_Point}]/gu
+
+  /**
+   * Whether the runner could read `line` as a workflow command, erring wide:
+   * `::` first or `##[` anywhere, once what a culture-sensitive .NET
+   * comparison skips -- whitespace, zero-width characters -- is taken out.
+   */
+  const commandLike = (line: string): boolean => {
+    const weighty = line.replace(weightless, '')
+    return weighty.startsWith('::') || weighty.includes('##[')
+  }
+
+  describe('inertLine', () => {
+    it.each([
+      ['a line break', 'App/x\n::error::forged'],
+      ['a carriage return', 'App/x\r::error::forged'],
+      ['CRLF', 'App/x\r\n::error::forged'],
+      ['a Unicode line separator', 'App/x\u2028::error::forged'],
+      ['a leading command', '::error::forged/de.lproj/L.strings is a symlink'],
+      ['leading whitespace', ' \t::warning::forged'],
+      ['a leading soft hyphen', '\u00ad::error::forged'],
+      ['a leading zero-width space', '\u200b::stop-commands::zzz'],
+      ['the old syntax', 'App/##[error]forged/x.strings is a symlink'],
+      ['the old syntax split by weightless characters', 'App/#\u200b#\u00ad[error]forged'],
+    ])('makes %s inert', (_, message) => {
+      const line = inertLine(message)
+      expect(line).not.toMatch(/[\r\n\u0085\u2028\u2029]/)
+      expect(commandLike(line), line).toBe(false)
+    })
+
+    it('leaves an ordinary line as it was', () => {
+      for (const message of ['No localization issues across 2 files.', '+ 3 more — see the job summary']) {
+        expect(inertLine(message)).toBe(message)
+      }
+    })
+  })
+
+  it('keeps the lines of a summary printed to the log, each one inert', () => {
+    const text = inertText('## 🌍 xcstrings-lint\n```\n::error::x\n##[warning]y\r\n  ::set-output name=a::b\n```')
+    expect(text.split('\n')).toHaveLength(6)
+    expect(text.split('\n').filter(commandLike)).toEqual([])
+    expect(text.split('\n')[0]).toBe('## 🌍 xcstrings-lint')
+  })
+
+  it('leaves annotations and the debug log to @actions/core, which escapes them', () => {
+    // Only core.info writes its message raw. The others put it after their own
+    // command with CR and LF escaped, so a hostile message stays on one line
+    // whose command is theirs.
+    const written: string[] = []
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      written.push(String(chunk))
+      return true
+    })
+    try {
+      const hostile = 'x\n::error::forged\r::stop-commands::zzz'
+      core.warning(hostile, { title: hostile, file: `App/${hostile}.strings` })
+      core.error(hostile, { title: hostile, file: `App/${hostile}.strings` })
+      core.debug(hostile)
+    } finally {
+      stdout.mockRestore()
+    }
+    const lines = written.join('').split(/\r?\n/).filter((line) => line !== '')
+    expect(lines.map((line) => line.split(/[ :]/, 3)[2])).toEqual(['warning', 'error', 'debug'])
+  })
+
+  it('writes every notice as one inert line', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    const lint = rt.lint
+    rt.lint = (inputs, hooks) => {
+      hooks.onNotice('App/x\n::error title=Forged::from a file name\n::stop-commands::zzz\n.strings')
+      hooks.onNotice('::warning::forged/de.lproj/L.strings is a symlink to a file that does not exist')
+      return lint(inputs, hooks)
+    }
+    expect(await runAction(rt)).toBe(0)
+    expect(seen.infos.slice(0, 2)).toEqual([
+      'App/x ::error title=Forged::from a file name ::stop-commands::zzz .strings',
+      '\\::warning::forged/de.lproj/L.strings is a symlink to a file that does not exist',
+    ])
+    expect(seen.infos.filter(commandLike)).toEqual([])
+  })
+
+  it('never lets a file name in the checkout start a workflow command', async () => {
+    // Regression: a pull request could name a file `x\n::error::...`, and the
+    // stray-file and symlink notices wrote it to stdout raw -- posting forged
+    // annotations and, with ::stop-commands::, hiding every real one after.
+    await withProject(
+      {
+        'App/en.lproj/Localizable.strings': '"a" = "A";\n"missing" = "M";\n',
+        'App/de.lproj/Localizable.strings': '"a" = "A";\n',
+        'App/x\n::error title=Forged::from a file name\n::stop-commands::zzz\n.strings': '',
+        'App/##[warning]old/x.strings': '',
+      },
+      async (dir) => {
+        symlinkSync('nowhere.strings', join(dir, 'App/de.lproj/y\n::warning title=Forged::from a symlink\n.strings'))
+        mkdirSync(join(dir, '::error::lead/de.lproj'), { recursive: true })
+        symlinkSync('nowhere.strings', join(dir, '::error::lead/de.lproj/L.strings'))
+
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(1)
+        const notices = seen.infos.filter((line) => /not checked|symlink/.test(line))
+        expect(notices).toHaveLength(3)
+        expect(notices.join('\n')).toContain('::stop-commands::zzz')
+        expect(seen.infos.filter(commandLike)).toEqual([])
+        // The real annotation is still the only one.
+        expect(issueAnnotations(seen).map((a) => a.properties?.title)).toEqual(['Missing translation: missing'])
+      },
+    )
   })
 })
