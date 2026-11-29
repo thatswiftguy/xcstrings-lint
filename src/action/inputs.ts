@@ -129,11 +129,19 @@ export function detectBaseRef(source: BaseRefSource): BaseTarget | undefined {
   }
 
   const before = commitId(source.pushBefore)
-  return before ? { commit: before } : undefined
+  if (before) return { commit: before }
+  // No base either way, but ratchet mode's error has to say why: told to run
+  // on `push`, a push that created its branch had nowhere to go.
+  return isZeroId(source.pushBefore) ? { createdByPush: true } : undefined
 }
 
 function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/** The all-zeros id of a push that created its branch or tag. */
+function isZeroId(value: unknown): boolean {
+  return /^0{4,64}$/.test(text(value) ?? '')
 }
 
 /** A commit id from the payload. All zeros means "none": a branch that did not exist before. */

@@ -43,9 +43,23 @@ export const MAX_SUMMARY_BYTES = 1_000_000
  * Rows per list, tried in order until the summary fits: everything first, since
  * nowhere else names the keys the comment and the annotations leave out. Fewer
  * rows keeps every section and the coverage table; cutting the body would lose
- * whatever came last.
+ * whatever came last. The steps above 1000 are there because the list is
+ * often only a little over the limit: falling straight to 1000 left three
+ * quarters of the summary empty while thousands of keys went unnamed. Round
+ * numbers, so the note can say how many rows each list shows.
  */
-const ROW_BUDGETS: readonly number[] = [Number.POSITIVE_INFINITY, 1000, 200, 50, 10, 0]
+const ROW_BUDGETS: readonly number[] = [
+  Number.POSITIVE_INFINITY,
+  8000,
+  5000,
+  3000,
+  2000,
+  1000,
+  200,
+  50,
+  10,
+  0,
+]
 
 function fitsSummary(text: string): boolean {
   return Buffer.byteLength(text, 'utf8') <= MAX_SUMMARY_BYTES

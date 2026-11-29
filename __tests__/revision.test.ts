@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { detectBaseRef } from '../src/action/inputs.js'
-import { gitRevisionFiles } from '../src/core/revision.js'
+import { gitRevisionFiles, workingTreeFiles } from '../src/core/revision.js'
 import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
 import {
   branchRepo,
@@ -174,7 +174,7 @@ describe('a pull request in a shallow clone', () => {
     })
 
   /** A depth-1 checkout of one commit, the way actions/checkout makes it. */
-  const checkout = (origin: Origin, commitId: string): string => {
+  const checkout = (origin: Pick<Origin, 'root' | 'origin'>, commitId: string): string => {
     const dir = join(origin.root, `checkout-${commitId.slice(0, 8)}`)
     initRepo(dir)
     git(dir, 'remote', 'add', 'origin', `file://${origin.origin}`)
@@ -225,6 +225,44 @@ describe('a pull request in a shallow clone', () => {
       expect(result.report.newIssues).toEqual([])
       expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Goodbye', 'de']])
       expect(warnings).toEqual([])
+    })
+  })
+
+  it('deepens the base branch too when it moved on further than the first slice reaches', () => {
+    // Regression: the deepening fetch named HEAD and a refspec for a base ref
+    // that was already up to date, so git asked only for HEAD's history. The
+    // base stayed 50 commits deep, no merge base turned up, and the run
+    // compared against main's tip -- blaming this pull request for the
+    // German that main gained after the fork.
+    withTempDir((root) => {
+      const source = join(root, 'source')
+      initRepo(source)
+      const strings = { Hello: both('Hello', 'Hallo'), Goodbye: enOnly('Goodbye') }
+      const fork = commit(source, { 'App/L.xcstrings': catalog(strings) })
+      git(source, 'checkout', '--quiet', '-b', 'feature')
+      const head = commit(source, {
+        'App/L.xcstrings': catalog({ ...strings, Welcome: both('Welcome', 'Willkommen') }),
+      })
+      git(source, 'checkout', '--quiet', 'main')
+      commit(source, { 'App/L.xcstrings': catalog({ ...strings, Goodbye: both('Goodbye', 'Tschüss') }) })
+      for (let i = 0; i < 60; i++) git(source, 'commit', '--quiet', '--allow-empty', '-m', `main ${i}`)
+      const tip = git(source, 'rev-parse', 'main')
+      const origin = join(root, 'origin.git')
+      git(root, 'clone', '--quiet', '--mirror', source, origin)
+
+      const dir = checkout({ root, origin }, head)
+      const warnings: string[] = []
+      const result = run(dir, {
+        mode: 'ratchet',
+        base: event(tip),
+        allowFetch: true,
+        onWarning: (message) => warnings.push(message),
+      })
+      expect(warnings).toEqual([])
+      expect(result.report.baseLabel).toBe(fork)
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Goodbye', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
     })
   })
 
@@ -291,6 +329,28 @@ describe('a merge group compares against the commit it was built on', () => {
       expect(() => run(dir, { mode: 'ratchet', base: detectBaseRef({}) })).toThrowError(
         /`pull_request`, `merge_group` or `push`/,
       )
+    })
+  })
+
+  it('says a push that created its branch has nothing before it, rather than to run on push', () => {
+    // Regression: the first push of a branch was told to "Run it on ... push".
+    withQueue(added, (dir) => {
+      const base = detectBaseRef({ pushBefore: '0'.repeat(40) })
+      let thrown: unknown
+      try {
+        run(dir, { mode: 'ratchet', base })
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(BaseRefError)
+      const message = (thrown as BaseRefError).message
+      expect(message).toMatch(/this push has none: it created its branch or tag/)
+      expect(message).not.toMatch(/or `push`/)
+
+      // Full mode has no split to lose, so it says nothing.
+      const full = run(dir, { mode: 'full', base })
+      expect(full.report.comparedToBase).toBe(false)
+      expect(full.notices).toEqual([])
     })
   })
 })
@@ -411,6 +471,74 @@ describe('symlinked catalogs', () => {
     })
   })
 
+  it('follows a link through a directory symlink at the base as the checkout does', () => {
+    // Regression: the base joined the link's target as text and looked it up
+    // in ls-tree, where Link/Strings/L.xcstrings is no entry -- Link is one
+    // symlink blob. The catalog was dropped from the base without a word,
+    // and every pull request was blamed for its whole backlog.
+    withTempDir((dir) => {
+      branchRepo(
+        dir,
+        {
+          '.xcstrings-lint.yml': 'paths: ["App/**/*.xcstrings"]\n',
+          'Shared/Strings/L.xcstrings': gap,
+          Link: { link: 'Shared' },
+          'App/L.xcstrings': { link: '../Link/Strings/L.xcstrings' },
+        },
+        { 'notes.txt': 'docs only' },
+      )
+      const result = run(dir, { mode: 'ratchet', baseRef: 'main' })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Bye', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('resolves every link the same way on both sides', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, {
+        'Deep/Dir/f.xcstrings': gap,
+        'Deep/Other/L.xcstrings': gap,
+        'Other/L.xcstrings': gap,
+        'Shared/L.xcstrings': gap,
+        Link: { link: 'Deep/Dir' },
+        Chain: { link: 'Link' },
+        Up: { link: 'Link/../Other' },
+        'App/Direct.xcstrings': { link: '../Shared/L.xcstrings' },
+        'App/ViaLink.xcstrings': { link: '../Link/f.xcstrings' },
+        'App/ViaChain.xcstrings': { link: '../Chain/f.xcstrings' },
+        'App/Linked.xcstrings': { link: 'ViaChain.xcstrings' },
+        // Node's realpath, which reads the working tree, applies a `..` in a
+        // link's target as text before it follows any link in it: these lead
+        // to Other/, not Deep/Other/. The base has to agree.
+        'App/DotDot.xcstrings': { link: '../Link/../Other/L.xcstrings' },
+        'App/Up.xcstrings': { link: '../Up/L.xcstrings' },
+        'App/ToDirectory.xcstrings': { link: '../Link' },
+        'App/Dangling.xcstrings': { link: '../Link/nowhere.xcstrings' },
+        'App/Outside.xcstrings': { link: '../../outside.xcstrings' },
+        'App/Loop.xcstrings': { link: 'Loop.xcstrings' },
+      })
+      const { config } = run(dir)
+      const links = (files: ReturnType<typeof gitRevisionFiles>) =>
+        files
+          .list()
+          .filter((path) => path.startsWith('App/'))
+          .sort()
+          .map((path) => [path, files.linkTarget?.(path)])
+      const head = links(workingTreeFiles(dir, config))
+      expect(head).toEqual([
+        ['App/Direct.xcstrings', 'Shared/L.xcstrings'],
+        ['App/DotDot.xcstrings', 'Other/L.xcstrings'],
+        ['App/Linked.xcstrings', 'Deep/Dir/f.xcstrings'],
+        ['App/Up.xcstrings', 'Other/L.xcstrings'],
+        ['App/ViaChain.xcstrings', 'Deep/Dir/f.xcstrings'],
+        ['App/ViaLink.xcstrings', 'Deep/Dir/f.xcstrings'],
+      ])
+      expect(links(gitRevisionFiles('HEAD', dir))).toEqual(head)
+    })
+  })
+
   it('lists a submodule as neither a file nor a failure', () => {
     withTempDir((dir) => {
       initRepo(dir)
@@ -458,6 +586,29 @@ describe('catalogs inside submodules', () => {
     })
   })
 
+  it('follows a link into a submodule at the base as the checkout does', () => {
+    withTempDir((root) => {
+      const kit = join(root, 'kit')
+      const app = join(root, 'app')
+      initRepo(kit)
+      commit(kit, kitCatalog({ ...shareGap, Done: translated('en', 'de') }))
+      initRepo(app)
+      writeFiles(app, {
+        '.xcstrings-lint.yml': 'paths: ["App/**/*.xcstrings"]\n',
+        'App/Kit.xcstrings': { link: `../${KIT}` },
+      })
+      git(app, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', kit, 'Vendor/Kit')
+      commit(app, {}, 'base')
+      git(app, 'checkout', '--quiet', '-b', 'feature')
+      commit(app, { 'notes.txt': 'docs only' })
+
+      const result = run(app, { mode: 'ratchet', baseRef: 'main' })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Share', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
   it('blames only what a submodule bump brought in', () => {
     withApp((app, kit) => {
       const bumped = commit(kit, kitCatalog({ ...shareGap, ...copyGap, Done: translated('en', 'de') }))
@@ -498,6 +649,13 @@ describe('catalogs inside submodules', () => {
       expect(offline.notices.join('\n')).toMatch(/submodule Vendor\/Kit: commit .* is not in this clone/)
       // Nothing is waved through: every kit issue still counts against the bump.
       expect(offline.report.newIssues.map((i) => i.key).sort()).toEqual(['Copy', 'Share'])
+      // That makes the split approximate, which the report has to say beside
+      // it -- not only the log.
+      const warnings: Array<[string, string]> = []
+      run(app, { mode: 'ratchet', baseRef: 'main', onWarning: (m, topic) => warnings.push([topic, m]) })
+      expect(warnings).toEqual([
+        ['comparison', expect.stringMatching(/^submodule Vendor\/Kit: commit .* is not in this clone/)],
+      ])
 
       const fetched = run(app, { mode: 'ratchet', baseRef: 'main', allowFetch: true })
       expect(fetched.report.newIssues.map((i) => i.key)).toEqual(['Copy'])

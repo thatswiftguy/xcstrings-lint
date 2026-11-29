@@ -169,6 +169,20 @@ export interface GitRevisionOptions extends RevisionOptions {
   allowFetch?: boolean
   /** Paths to leave out of the listing: see `sparseCheckoutExclusions`. */
   exclude?: ((path: string) => boolean) | undefined
+  /**
+   * For a submodule this clone cannot read at the base, whose catalogs are
+   * then compared as if they were new: the comparison is only approximate,
+   * which the reader should see rather than find in a log. Falls back to
+   * `onNotice`.
+   */
+  onWarning?: ((message: string) => void) | undefined
+  /**
+   * A base file that is a Git LFS pointer this clone cannot smudge, so every
+   * issue in it is new. Called once per file, so that the caller can say it
+   * once for all of them -- see `lfsPointers`. Without it, each one gets a
+   * notice.
+   */
+  onLfsPointer?: ((path: string) => void) | undefined
 }
 
 /**
@@ -235,16 +249,31 @@ export function gitRevisionFiles(
         throw new CatalogParseError(path, `could not read this file at ${revision}: ${gitFailure(error)}`)
       }
       if (isLfsPointer(content)) {
-        options.onNotice?.(
-          `${path} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
-            'so there is nothing to compare it against: every issue in it is reported as new',
-        )
+        if (options.onLfsPointer) options.onLfsPointer(path)
+        else options.onNotice?.(lfsPointers([path], revision))
         return undefined
       }
       return content
     },
     linkTarget: (path) => files().get(path)?.target,
   }
+}
+
+/** What to say about base files that are Git LFS pointers this clone cannot smudge. */
+export function lfsPointers(paths: string[], revision: string): string {
+  if (paths.length === 1) {
+    return (
+      `${paths[0]} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
+      'so there is nothing to compare it against: every issue in it is reported as new'
+    )
+  }
+  const shown = paths.slice(0, 5).join(', ')
+  const more = paths.length > 5 ? `, and ${paths.length - 5} more` : ''
+  return (
+    `${paths.length} catalog files are Git LFS pointers at ${revision} and this clone cannot ` +
+    `fetch their objects (${shown}${more}), so there is nothing to compare them against: every ` +
+    'issue in them is reported as new'
+  )
 }
 
 /** A file at a revision, and where its content is. */
@@ -257,6 +286,12 @@ interface RevisionFile {
   path: string
   /** Set for a symlink: where it leads, as a listed path. */
   target?: string
+}
+
+/** A symlink at a revision: the repository that has its blob, and the blob. */
+interface Link {
+  dir: string
+  object: string
 }
 
 interface TreeEntry {
@@ -285,7 +320,10 @@ function indexRevision(
   cwd: string,
   options: GitRevisionOptions,
 ): Map<string, RevisionFile> {
-  const files = new Map<string, RevisionFile>()
+  // A symlink holds its place in the listing as undefined until every file,
+  // a submodule's included, is known: it may lead into one.
+  const files = new Map<string, RevisionFile | undefined>()
+  const links = new Map<string, Link>()
 
   const visit = (dir: string, commit: string, prefix: string, depth: number): void => {
     let tree: Map<string, TreeEntry>
@@ -293,12 +331,12 @@ function indexRevision(
       tree = listTree(commit, dir)
     } catch (error) {
       // Without a listing there is no base at all, which is the same as one
-      // that could not be resolved: a notice in full mode, fatal in ratchet.
+      // that could not be resolved: a warning in full mode, fatal in ratchet.
       // Inside a submodule, it is only that submodule that has no base.
       if (prefix === '') {
         throw new BaseRefError(`could not list the files at ${revision}: ${gitFailure(error)}`)
       }
-      options.onNotice?.(
+      warnAbout(options)(
         `submodule ${prefix.slice(0, -1)}: could not list its files at ${abbreviate(commit)} ` +
           `(${gitFailure(error)}), so its catalogs are compared as if they were new`,
       )
@@ -314,19 +352,29 @@ function indexRevision(
         continue
       }
       if (entry.type !== 'blob') continue
-      if (entry.mode !== SYMLINK_MODE) {
+      if (entry.mode === SYMLINK_MODE) {
+        links.set(listed, { dir, object: entry.object })
+        files.set(listed, undefined)
+      } else {
         files.set(listed, { dir, revision: commit, path })
-        continue
-      }
-      const target = followLink(path, tree, dir)
-      if (target !== undefined) {
-        files.set(listed, { dir, revision: commit, path: target, target: prefix + target })
       }
     }
   }
 
   visit(cwd, revision, '', 0)
-  return files
+
+  const listing = new Map<string, RevisionFile>()
+  for (const [listed, file] of files) {
+    if (file !== undefined) {
+      listing.set(listed, file)
+      continue
+    }
+    const target = followLink(listed, files, links)
+    const real = target === undefined ? undefined : files.get(target)
+    // Read from wherever it leads, which may be another repository.
+    if (target !== undefined && real !== undefined) listing.set(listed, { ...real, target })
+  }
+  return listing
 }
 
 /**
@@ -352,12 +400,17 @@ function submoduleAt(
   if (!existsSync(join(checkout, '.git'))) return undefined
   if (!hasCommit(checkout, commit) && options.allowFetch) fetchCommit(checkout, commit)
   if (hasCommit(checkout, commit)) return checkout
-  options.onNotice?.(
+  warnAbout(options)(
     `submodule ${listed}: commit ${abbreviate(commit)}, which the base records for it, is not in this ` +
       'clone, so its catalogs are compared as if they were new. Fetch the submodule with its history ' +
       '(fetch-depth: 0) for an exact comparison.',
   )
   return undefined
+}
+
+/** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
+function warnAbout(options: GitRevisionOptions): (message: string) => void {
+  return (message) => (options.onWarning ?? options.onNotice)?.(message)
 }
 
 function hasCommit(cwd: string, commit: string): boolean {
@@ -397,21 +450,36 @@ function listTree(revision: string, cwd: string): Map<string, TreeEntry> {
 }
 
 /**
- * Where a symlink in a tree leads, when that is a regular file in the same
- * tree. The base is never checked out, so its links are followed through the
- * tree itself, under the rule the working tree uses on disk: a link that
- * leaves the repository, dangles, or names a directory is not a catalog. Its
- * blob is the target, as text -- which `git show` used to hand to the parser.
+ * Where a symlink at a revision leads, when that is a regular file in the
+ * listing. The base is never checked out, so its links are followed through
+ * the listing itself, under the rule the working tree uses on disk: a link
+ * that leaves the repository, dangles, or names a directory is not a catalog.
+ * Its blob is the target, as text -- which `git show` used to hand to the
+ * parser.
+ *
+ * Every component of the path is checked, as Node's realpath checks it on
+ * disk: `ls-tree` lists a symlinked directory as one blob and nothing under
+ * it, so a target that ran through one -- `../Link/Strings/L.xcstrings` --
+ * was no entry at all, and the catalog went missing from the base alone.
+ * Like realpath, each target is joined to its link's directory as text, `..`
+ * included, and the walk starts again from the top.
  */
-function followLink(path: string, tree: Map<string, TreeEntry>, cwd: string): string | undefined {
+function followLink(
+  path: string,
+  files: Map<string, RevisionFile | undefined>,
+  links: Map<string, Link>,
+): string | undefined {
   let current = path
-  for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
-    const entry = tree.get(current)
-    if (entry?.type !== 'blob') return undefined
-    if (entry.mode !== SYMLINK_MODE) return current
-    const target = git(['cat-file', 'blob', entry.object], cwd)
+  for (let hop = 0; hop <= MAX_LINK_HOPS; hop++) {
+    const parts = current.split('/')
+    const at = parts.findIndex((_, i) => links.has(parts.slice(0, i + 1).join('/')))
+    // No link left on the way: a file, or nothing a catalog can be.
+    if (at === -1) return files.get(current) === undefined ? undefined : current
+    const prefix = parts.slice(0, at + 1).join('/')
+    const link = links.get(prefix)
+    const target = link && git(['cat-file', 'blob', link.object], link.dir)
     if (!target || posix.isAbsolute(target)) return undefined
-    current = posix.normalize(posix.join(posix.dirname(current), target))
+    current = posix.normalize(posix.join(posix.dirname(prefix), target, ...parts.slice(at + 1)))
     if (current === '..' || current.startsWith('../')) return undefined
   }
   return undefined
@@ -477,6 +545,12 @@ export interface BaseTarget {
    * a pull request.
    */
   mergeParent?: string | undefined
+  /**
+   * Set, with nothing else, by a push that created its branch or tag: its
+   * `before` is all zeros, so no commit came before it. Never a base; only
+   * why there is none, which ratchet mode's error has to say.
+   */
+  createdByPush?: boolean | undefined
 }
 
 export interface BaseRevisionOptions {
@@ -630,7 +704,7 @@ function resolveBranch(
   }
 
   let mergeBase = git(['merge-base', resolved, 'HEAD'], cwd)
-  if (!mergeBase && shallow && allowFetch) mergeBase = deepenToMergeBase(cwd, resolved, refspec)
+  if (!mergeBase && shallow && allowFetch) mergeBase = deepenToMergeBase(cwd, resolved)
   if (mergeBase) return { revision: mergeBase }
 
   // Comparing against the tip is still far better than nothing, but it is not
@@ -650,13 +724,25 @@ function isShallow(cwd: string): boolean {
 /**
  * Deepen a shallow clone a bounded step at a time until HEAD and the base
  * branch meet. Both sides: the merge base is as far back as the older fork.
+ *
+ * Each side is asked for by commit id, in a fetch of its own. A refspec for
+ * the base ref is no use: the ref is already up to date, so git leaves it out
+ * of the request and deepens only HEAD -- a base branch that had moved more
+ * than the first slice since the fork never reached it, and the run compared
+ * against its tip. Separate fetches, because one naming both commits was
+ * seen (git 2.54) to deepen the second by a single commit.
  */
-function deepenToMergeBase(cwd: string, base: string, refspec: string): string | undefined {
+function deepenToMergeBase(cwd: string, base: string): string | undefined {
   const head = git(['rev-parse', 'HEAD'], cwd)
-  if (!head) return undefined
+  const tip = git(['rev-parse', `${base}^{commit}`], cwd)
+  if (!head || !tip) return undefined
   for (const step of DEEPEN_STEPS) {
-    const fetched = git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', head, refspec], cwd)
-    if (fetched === undefined) return undefined
+    const deepen = (commit: string): boolean =>
+      git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', commit], cwd) !== undefined
+    // Both, even when the first fails: HEAD may be a commit only this clone
+    // has, and the base alone can still reach the fork.
+    const deepened = [deepen(head), deepen(tip)]
+    if (!deepened.includes(true)) return undefined
     const mergeBase = git(['merge-base', base, 'HEAD'], cwd)
     if (mergeBase) return mergeBase
     if (!isShallow(cwd)) return undefined

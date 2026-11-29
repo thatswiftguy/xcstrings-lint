@@ -75,6 +75,7 @@ export function fakeRuntime(options: FakeRuntimeOptions): { rt: ActionRuntime; s
         threshold: actionInputs.threshold,
         thresholdExplicit: actionInputs.thresholdExplicit,
         baseRef: options.baseRef,
+        onNotice: hooks.onNotice,
         onWarning: hooks.onWarning,
       }),
   }

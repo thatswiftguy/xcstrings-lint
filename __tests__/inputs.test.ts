@@ -147,8 +147,11 @@ describe('finding a base to compare against', () => {
     ).toEqual({ branch: 'main' })
   })
 
-  it('ignores the all-zero sha a brand new branch pushes', () => {
-    expect(detectBaseRef({ pushBefore: '0000000000000000000000000000000000000000' })).toBeUndefined()
+  it('compares nothing against the all-zero sha a brand new branch pushes, and says why', () => {
+    // No commit or branch, so still no base: only the reason ratchet mode gives.
+    expect(detectBaseRef({ pushBefore: '0000000000000000000000000000000000000000' })).toEqual({
+      createdByPush: true,
+    })
   })
 
   it('ignores payload values that are not what they should be', () => {

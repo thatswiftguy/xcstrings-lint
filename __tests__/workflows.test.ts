@@ -19,8 +19,8 @@ import { parse as parseYaml } from 'yaml'
 /**
  * The workflows decide what gets released and what CI lets through, so they
  * are tested like code: each test runs a real `run:` block from
- * .github/workflows in bash, the way a GitHub runner does, inside a throwaway
- * directory or git repository.
+ * .github/workflows under the shell a GitHub runner would use for it, inside
+ * a throwaway directory or git repository.
  */
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -30,11 +30,16 @@ interface Step {
   name?: string
   uses?: string
   run?: string
+  shell?: string
   env?: Record<string, unknown>
 }
 
-interface Workflow {
-  jobs: Record<string, { steps?: Step[] }>
+interface Defaults {
+  defaults?: { run?: { shell?: string } }
+}
+
+interface Workflow extends Defaults {
+  jobs: Record<string, Defaults & { steps?: Step[] }>
 }
 
 const workflowFiles = readdirSync(join(root, '.github', 'workflows')).filter((f) => f.endsWith('.yml'))
@@ -122,7 +127,30 @@ interface StepOptions {
   bin?: string
 }
 
-/** Run one step's script with GitHub's default Linux shell: `bash --noprofile --norc -eo pipefail`. */
+/**
+ * The command a Linux runner runs a step's script with, per GitHub's
+ * workflow syntax. They differ: with no shell named anywhere it is
+ * `bash -e {0}`, without pipefail, and only an explicit `shell: bash` adds
+ * `--noprofile --norc -eo pipefail`. Testing every step under the second
+ * failed a first release candidate the runner publishes, because a grep
+ * that finds no final tag fails the pipeline only under pipefail.
+ */
+function shellFor(file: string, job: string, step: Step): string[] {
+  const parsed = workflow(file)
+  const shell = step.shell ?? parsed.jobs[job]?.defaults?.run?.shell ?? parsed.defaults?.run?.shell
+  switch (shell) {
+    case undefined:
+      return ['bash', '-e']
+    case 'bash':
+      return ['bash', '--noprofile', '--norc', '-eo', 'pipefail']
+    case 'sh':
+      return ['sh', '-e']
+    default:
+      throw new Error(`${file}: job ${job} runs a step with shell ${shell}, which this harness does not emulate`)
+  }
+}
+
+/** Run one step's script with the shell the runner would use for it. */
 function runStep(file: string, job: string, name: string, options: StepOptions) {
   const step = findStep(file, job, name)
   const values = options.values ?? {}
@@ -131,7 +159,8 @@ function runStep(file: string, job: string, name: string, options: StepOptions) 
   const stepEnv = Object.fromEntries(
     Object.entries(step.env ?? {}).map(([key, value]) => [key, expand(String(value), values)]),
   )
-  const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', script], {
+  const [shell = 'bash', ...flags] = shellFor(file, job, step)
+  const result = spawnSync(shell, [...flags, script], {
     cwd: options.cwd,
     encoding: 'utf8',
     env: { ...baseEnv(options.home, options.bin), ...stepEnv, ...options.env },
@@ -273,6 +302,18 @@ describe('the release workflow', () => {
     // ...and moves the tag after the v2.2.0 run has finished.
     const args = repo.release('v2.1.0', slow)
     expect(repo.major('v2')).toBe('2.2.0')
+    expect(args).toContain('--latest=false')
+  })
+
+  it('publishes a first release candidate, before any final release, as a prerelease', () => {
+    // No final tag exists, so the grep for one matches nothing. The runner
+    // runs the step without pipefail and carries on; the harness ran it with
+    // pipefail and failed it.
+    const repo = releaseRepo()
+    repo.cut('v1.0.0-rc.1')
+    const args = repo.release('v1.0.0-rc.1')
+    expect(repo.major('v1')).toBeUndefined()
+    expect(args).toContain('--prerelease')
     expect(args).toContain('--latest=false')
   })
 

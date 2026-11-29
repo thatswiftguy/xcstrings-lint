@@ -9,6 +9,7 @@ import { isCatalogPath, scan, scanWorkingTree } from './core/scan.js'
 import {
   BaseRefError,
   gitRevisionFiles,
+  lfsPointers,
   resolveBaseRevision,
   sparseCheckoutExclusions,
   type BaseTarget,
@@ -161,16 +162,18 @@ export function lint(options: LintOptions): LintResult {
   // change adds has no backlog to inherit. Assessing the base against it gave
   // every one of its gaps a base twin, so a pull request adding Italian to one
   // key passed ratchet with the rest filed as "not introduced by this change".
-  const comparison = baseline
-    ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
-        baseLabel: baseline.label,
-        renames: movedCatalogs(baseline, head.catalogs, options),
-      })
-    : undefined
+  const moves = baseline ? movedCatalogs(baseline, head.catalogs, options) : undefined
+  const comparison =
+    baseline && moves
+      ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
+          baseLabel: baseline.label,
+          renames: moves.catalogs,
+        })
+      : undefined
 
   return {
     config,
-    parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched)],
+    parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched, moves)],
     report: buildReport(result, {
       config,
       mode,
@@ -249,25 +252,57 @@ export class BaseCatalogParseError extends CatalogParseError {
  * copy here may parse fine -- so the message says so and carries no line.
  *
  * A file this change deleted is not one of them: nothing at head can look new
- * for want of it, and stopping would leave no way to merge the deletion.
+ * for want of it, and stopping would leave no way to merge the deletion. A
+ * file it moved is, when its table moved with it: the moved table is compared
+ * against the base's, where every key of the unreadable language reads as
+ * missing, so any gap at head in that language would pass as pre-existing.
+ * It is reported at the path head has.
  */
 function unreadableOnBase(
   baseline: Baseline | undefined,
   headFiles: string[],
+  moves: Moves | undefined,
 ): BaseCatalogParseError[] {
   if (!baseline) return []
   const atHead = new Set(headFiles)
-  return baseline.scan.errors
-    .filter((error) => atHead.has(error.file))
-    .map(
-      (error) =>
-        new BaseCatalogParseError(
-          error.file,
-          `unreadable at ${baseline.label}, the base this change is compared against: ` +
-            `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
-            'the change that repairs it with mode: full.',
-        ),
-    )
+  return baseline.scan.errors.flatMap((error) => {
+    const file = atHead.has(error.file) ? error.file : movedWithTable(error.file, atHead, moves)
+    if (file === undefined) return []
+    const was = file === error.file ? '' : ` as ${error.file}`
+    return [
+      new BaseCatalogParseError(
+        file,
+        `unreadable at ${baseline.label}${was}, the base this change is compared against: ` +
+          `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
+          'the change that repairs it with mode: full.',
+      ),
+    ]
+  })
+}
+
+/**
+ * Where head has a base file that git says this change moved, when the
+ * catalog it belongs to is one `movedCatalogs` followed. Undefined otherwise:
+ * a file moved out of its table is compared path by path, which errs towards
+ * calling an issue new.
+ */
+function movedWithTable(
+  file: string,
+  atHead: Set<string>,
+  moves: Moves | undefined,
+): string | undefined {
+  const to = moves?.files.get(file)
+  if (to === undefined || !atHead.has(to)) return undefined
+  const move = catalogMove(file, to)
+  return move?.to && moves?.catalogs.get(move.from) === move.to ? to : undefined
+}
+
+/** What a change moved, from base path to head path. */
+interface Moves {
+  /** Catalogs: the comparison follows these. */
+  catalogs: Map<string, string>
+  /** Every catalog file git saw renamed, whether or not its catalog counts as moved. */
+  files: Map<string, string>
 }
 
 /**
@@ -285,16 +320,13 @@ function unreadableOnBase(
  * merge of two catalogs is compared path by path as before, which errs
  * towards calling an issue new. If git cannot say, nothing is mapped.
  */
-function movedCatalogs(
-  baseline: Baseline,
-  headCatalogs: Catalog[],
-  options: LintOptions,
-): Map<string, string> {
+function movedCatalogs(baseline: Baseline, headCatalogs: Catalog[], options: LintOptions): Moves {
   const before = new Set(baseline.scan.catalogs.map((catalog) => catalog.path))
   const after = new Set(headCatalogs.map((catalog) => catalog.path))
   const moved = new Map<string, string>()
+  const files = new Map<string, string>()
   // Nothing left the base's paths, so nothing can have moved: skip the diff.
-  if ([...before].every((path) => after.has(path))) return moved
+  if ([...before].every((path) => after.has(path))) return { catalogs: moved, files }
 
   let output: string
   try {
@@ -325,18 +357,23 @@ function movedCatalogs(
   } catch (error) {
     const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim()
     const why = stderr ? ` (${stderr.split('\n').pop()})` : ''
-    options.onNotice?.(
+    // A moved catalog's backlog now reads as new, so the split is approximate.
+    warnAbout(options)(
       `could not tell which catalogs this change moved${why} -- ` +
         'the issues of a moved catalog are reported as new',
+      'comparison',
     )
-    return moved
+    return { catalogs: moved, files }
   }
 
   // `R<score> NUL <old> NUL <new> NUL`, per rename.
   const proposed = new Map<string, string | null>()
   const fields = output.split('\0')
   for (let i = 0; i + 2 < fields.length; i += 3) {
-    const move = catalogMove(fields[i + 1] ?? '', fields[i + 2] ?? '')
+    const from = fields[i + 1] ?? ''
+    const to = fields[i + 2] ?? ''
+    files.set(from, to)
+    const move = catalogMove(from, to)
     if (!move) continue
     // Every file of a legacy table has to go to the same place, or the table
     // was split rather than moved.
@@ -353,7 +390,7 @@ function movedCatalogs(
     if (!before.has(from) || after.has(from) || before.has(to) || !after.has(to)) continue
     moved.set(from, to)
   }
-  return moved
+  return { catalogs: moved, files }
 }
 
 /**
@@ -413,20 +450,15 @@ function resolveBaseline(
 ): Baseline | undefined {
   const base = options.base ?? (options.baseRef ? { branch: options.baseRef } : undefined)
   if (!base?.branch && !base?.commit) {
-    if (mode === 'ratchet') {
-      throw new BaseRefError(
-        'Ratchet mode needs a base to compare against, and this run has none.\n\n' +
-          'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.',
-      )
-    }
+    if (mode === 'ratchet') throw new BaseRefError(noBase(base))
     return undefined
   }
 
   const warn = warnAbout(options)
-  // All it warns about is a comparison that is only approximate. Held until
-  // the comparison goes ahead: one dropped below leaves nothing for them to
-  // qualify, and the report put "Approximate comparison: ... compares against
-  // the tip" beside a run that compared against nothing.
+  // Everything below warns about is a comparison that is only approximate.
+  // Held until the comparison goes ahead: one dropped below leaves nothing for
+  // them to qualify, and the report put "Approximate comparison: ... compares
+  // against the tip" beside a run that compared against nothing.
   const approximate: string[] = []
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
@@ -449,9 +481,16 @@ function resolveBaseline(
 
   if (!revision) return unavailable(problem)
 
+  // Part of the base this clone cannot read -- a submodule's commit, an LFS
+  // object -- counts as new, so the comparison is approximate: said beside
+  // the split, like the tip standing in for a merge base. LFS pointers are
+  // said once for all of them; each warning takes an annotation slot.
+  const pointers = new Set<string>()
   const files = gitRevisionFiles(revision, options.cwd, {
     allowFetch: options.allowFetch ?? false,
     onNotice: options.onNotice,
+    onWarning: (message) => approximate.push(message),
+    onLfsPointer: (path) => pointers.add(path),
     // The base is held to what the working tree could have, or everything
     // outside a sparse checkout reads as fixed by this change.
     exclude: sparse ? (path) => sparse.has(path) : undefined,
@@ -464,6 +503,7 @@ function resolveBaseline(
     if (error instanceof BaseRefError) return unavailable(error.message)
     throw error
   }
+  if (pointers.size > 0) approximate.push(lfsPointers([...pointers], revision))
 
   // Full mode blocks on every issue whatever the base says, so a broken file
   // there must not stop the run: that exited 2 on the very pull request that
@@ -478,6 +518,26 @@ function resolveBaseline(
   }
   for (const message of approximate) warn(message, 'comparison')
   return { label: revision, scan: scanned }
+}
+
+/**
+ * Why ratchet mode cannot run without a base, and what to do instead. A push
+ * that created its branch or tag is a push already, so "run it on push" --
+ * the advice for an event with no base at all -- could not help it.
+ */
+function noBase(base: BaseTarget | undefined): string {
+  if (base?.createdByPush) {
+    return (
+      'Ratchet mode needs a base to compare against, and this push has none: it created its ' +
+      'branch or tag, so no commit came before it.\n\n' +
+      'Run ratchet on `pull_request` or `merge_group`, limit its `push` trigger to branches that ' +
+      'already exist (such as `branches: [main]`), or use the default `mode: full`.'
+    )
+  }
+  return (
+    'Ratchet mode needs a base to compare against, and this run has none.\n\n' +
+    'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.'
+  )
 }
 
 export interface BuildReportOptions {

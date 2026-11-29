@@ -2,6 +2,7 @@ import * as core from '@actions/core'
 import * as github from '@actions/github'
 import { postComment } from './action/comment.js'
 import { detectBaseRef, type ActionInputs } from './action/inputs.js'
+import { inertText } from './action/log.js'
 import { runAction, type LintHooks } from './action/run.js'
 import { lint, type LintResult } from './lint.js'
 
@@ -47,7 +48,9 @@ function runLint(inputs: ActionInputs, hooks: LintHooks): LintResult {
       pushBefore: github.context.payload.before,
     }),
     allowFetch: true,
-    onNotice: (message) => core.info(message),
+    // Through the run's log, which keeps a path in a notice from starting a
+    // line the runner reads as a workflow command.
+    onNotice: hooks.onNotice,
     // Through the run, which annotates every warning and puts one about the
     // comparison on the comment and the summary as well.
     onWarning: hooks.onWarning,
@@ -59,8 +62,9 @@ async function writeSummary(markdown: string): Promise<void> {
   try {
     await core.summary.addRaw(markdown).write()
   } catch (error) {
-    // No $GITHUB_STEP_SUMMARY (a local act run, say). The log still gets it.
-    core.info(markdown)
+    // No $GITHUB_STEP_SUMMARY (a local act run, say). The log still gets it,
+    // every line inert: the summary quotes keys and paths from the checkout.
+    core.info(inertText(markdown))
     core.debug(`could not write the job summary: ${(error as Error).message}`)
   }
 }
