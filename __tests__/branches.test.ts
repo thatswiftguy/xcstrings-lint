@@ -127,7 +127,12 @@ describe('plural branches a language does not use', () => {
         files: {
           extractionState: 'manual',
           localizations: {
-            ru: plural({ one: '%lld файл', few: '%lld файла', many: '%lld файлов', other: '%lld файла' }),
+            ru: plural({
+              one: '%lld файл',
+              few: '%lld файла',
+              many: '%lld файлов',
+              other: '%lld файла',
+            }),
             en: plural({ one: '%lld file', other: '%lld files' }),
           },
         },
@@ -653,7 +658,9 @@ describe('plural coverage of a substitution', () => {
       assembleLegacyCatalogs([
         {
           path: 'App/en.lproj/L.stringsdict',
-          buffer: Buffer.from(table({ one: '%d file', other: '%d files' }, { one: '%d folder', other: '%d folders' })),
+          buffer: Buffer.from(
+            table({ one: '%d file', other: '%d files' }, { one: '%d folder', other: '%d folders' }),
+          ),
         },
         {
           path: 'App/pl.lproj/L.stringsdict',
@@ -680,6 +687,8 @@ describe('the count in a plural branch', () => {
     )
   const shown = (issues: Issue[]) => issues.map((i) => `${i.severity} ${i.message}`)
   const wordsForOne = plural({ one: 'One message', other: '%lld messages' })
+  const russian = (one: string, few = '%lld сообщения') =>
+    plural({ one, few, many: '%lld сообщений', other: '%lld сообщения' })
   const countInOne = plural({ one: '%lld message', other: '%lld messages' })
 
   it('accepts a Russian, Ukrainian, Croatian or French one that shows the count English leaves out', () => {
@@ -687,8 +696,13 @@ describe('the count in a plural branch', () => {
     // -- pushing the translator to drop the number that 21 needs.
     const issues = formatIssues({
       en: wordsForOne,
-      ru: plural({ one: '%lld сообщение', few: '%lld сообщения', many: '%lld сообщений', other: '%lld сообщения' }),
-      uk: plural({ one: '%lld повідомлення', few: '%lld повідомлення', many: '%lld повідомлень', other: '%lld повідомлення' }),
+      ru: russian('%lld сообщение'),
+      uk: plural({
+        one: '%lld повідомлення',
+        few: '%lld повідомлення',
+        many: '%lld повідомлень',
+        other: '%lld повідомлення',
+      }),
       hr: plural({ one: '%lld poruka', few: '%lld poruke', other: '%lld poruka' }),
       fr: plural({ one: '%lld message', many: '%lld de messages', other: '%lld messages' }),
     })
@@ -696,7 +710,8 @@ describe('the count in a plural branch', () => {
   })
 
   it('accepts a German one that says the count in words', () => {
-    const issues = formatIssues({ en: countInOne, de: plural({ one: 'Eine Nachricht', other: '%lld Nachrichten' }) })
+    const de = plural({ one: 'Eine Nachricht', other: '%lld Nachrichten' })
+    const issues = formatIssues({ en: countInOne, de })
     expect(shown(issues)).toEqual([])
   })
 
@@ -729,7 +744,7 @@ describe('the count in a plural branch', () => {
     for (const en of [wordsForOne, countInOne]) {
       const issues = formatIssues({
         en,
-        ru: plural({ one: 'Одно сообщение', few: '%lld сообщения', many: '%lld сообщений', other: '%lld сообщения' }),
+        ru: russian('Одно сообщение'),
       })
       expect(shown(issues)).toEqual([
         'error ru [plural.one]: expected %lld at position 1, found nothing (ru uses one for 1, 21, 31, …)',
@@ -761,7 +776,7 @@ describe('the count in a plural branch', () => {
   it('still blocks a branch that reads the count as an object', () => {
     const issues = formatIssues({
       en: wordsForOne,
-      ru: plural({ one: '%lld сообщение', few: '%@ сообщения', many: '%lld сообщений', other: '%lld сообщения' }),
+      ru: russian('%lld сообщение', '%@ сообщения'),
     })
     expect(shown(issues)).toEqual(['error ru [plural.few]: expected %lld at position 1, found %@'])
   })
@@ -779,8 +794,10 @@ describe('the count in a plural branch', () => {
   })
 
   it('still blocks a specifier that the source other does not have', () => {
-    const issues = formatIssues({ en: countInOne, de: plural({ one: '%lld Nachricht von %@', other: '%lld Nachrichten' }) })
-    expect(shown(issues)).toEqual(['error de [plural.one]: found %@ at position 2, which the source does not have'])
+    const de = plural({ one: '%lld Nachricht von %@', other: '%lld Nachrichten' })
+    expect(shown(formatIssues({ en: countInOne, de }))).toEqual([
+      'error de [plural.one]: found %@ at position 2, which the source does not have',
+    ])
   })
 
   it('accepts a Japanese string that does not vary by plural where English says one in words', () => {
@@ -793,7 +810,12 @@ describe('the count in a plural branch', () => {
     })
     const issues = formatIssues({
       en: tree({ one: 'One item', other: '%lld items' }),
-      ru: tree({ one: '%lld элемент', few: '%lld элемента', many: '%lld элементов', other: '%@ элемента' }),
+      ru: tree({
+        one: '%lld элемент',
+        few: '%lld элемента',
+        many: '%lld элементов',
+        other: '%@ элемента',
+      }),
     })
     expect(shown(issues)).toEqual([
       'error ru [device.ipad / plural.other]: expected %lld at position 1, found %@',
@@ -805,8 +827,9 @@ describe('the count in a plural branch', () => {
       ...unit('%#@files@'),
       substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one, other }) } },
     })
-    expect(shown(formatIssues({ en: files('%arg file', '%arg files'), de: files('eine Datei', '%arg Dateien') }))).toEqual([])
-    expect(shown(formatIssues({ en: files('One file', '%arg files'), de: files('%@ Datei', '%arg Dateien') }))).toEqual([
+    const de = (one: string) => files(one, '%arg Dateien')
+    expect(shown(formatIssues({ en: files('%arg file', '%arg files'), de: de('eine Datei') }))).toEqual([])
+    expect(shown(formatIssues({ en: files('One file', '%arg files'), de: de('%@ Datei') }))).toEqual([
       'error de [files / plural.one]: expected %arg at position 1, found %@',
     ])
   })
@@ -946,7 +969,9 @@ describe('a substitution that is not all there', () => {
   const stringsdict = (body: string) =>
     `<?xml version="1.0"?><plist version="1.0"><dict><key>file_count</key><dict>${body}</dict></dict></plist>`
   const files = (branches: string, spec = '<key>NSStringFormatValueTypeKey</key><string>d</string>') =>
-    `<key>files</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>${spec}${branches}</dict>`
+    '<key>files</key><dict>' +
+    `<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>${spec}${branches}` +
+    '</dict>'
   const format = '<key>NSStringLocalizedFormatKey</key><string>%#@files@</string>'
   const forms = (one: string, other: string) =>
     `<key>one</key><string>${one}</string><key>other</key><string>${other}</string>`
@@ -975,7 +1000,8 @@ describe('a substitution that is not all there', () => {
     expect(legacy(format + files(''))).toEqual([
       'error missing file_count de %#@files@ names no substitution',
     ])
-    expect(legacy(format + files('<key>One</key><string>%d Datei</string><key>Other</key><string>%d Dateien</string>'))).toEqual([
+    const miscased = '<key>One</key><string>%d Datei</string><key>Other</key><string>%d Dateien</string>'
+    expect(legacy(format + files(miscased))).toEqual([
       'error missing file_count de %#@files@ names no substitution',
     ])
     expect(legacy(format + files('<key>one</key><string>%d Datei</string>'))).toEqual([
@@ -991,7 +1017,11 @@ describe('a substitution that is not all there', () => {
       const strings = (de: unknown) => json({ '%lld files': { localizations: { en, de } } })
       branchRepo(
         dir,
-        { 'App/L.xcstrings': strings(withFiles('%#@files@', { forms: { one: '%arg Datei', other: '%arg Dateien' } })) },
+        {
+          'App/L.xcstrings': strings(
+            withFiles('%#@files@', { forms: { one: '%arg Datei', other: '%arg Dateien' } }),
+          ),
+        },
         { 'App/L.xcstrings': strings(withFiles('%#@files@')) },
       )
       const result = lint({
@@ -1058,7 +1088,13 @@ describe('the source language against the key Xcode extracted', () => {
   it('accepts substitutions and reordered arguments in English', () => {
     const photos = (root: string) => ({
       ...unit(root),
-      substitutions: { photos: { argNum: 2, formatSpecifier: 'lld', ...plural({ one: '%arg photo', other: '%arg photos' }) } },
+      substitutions: {
+        photos: {
+          argNum: 2,
+          formatSpecifier: 'lld',
+          ...plural({ one: '%arg photo', other: '%arg photos' }),
+        },
+      },
     })
     expect(
       formatIssues({
@@ -1094,7 +1130,11 @@ describe('the source language against the key Xcode extracted', () => {
             },
           },
         })
-      branchRepo(dir, { 'App/L.xcstrings': strings('%lld messages') }, { 'App/L.xcstrings': strings('%@ messages') })
+      branchRepo(
+        dir,
+        { 'App/L.xcstrings': strings('%lld messages') },
+        { 'App/L.xcstrings': strings('%@ messages') },
+      )
       const result = lint({
         cwd: dir,
         configPath: '.xcstrings-lint.yml',
