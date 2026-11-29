@@ -75,7 +75,17 @@ export const catalog = (strings: Record<string, unknown>): string =>
 
 export const unit = (state: string, value: string) => ({ stringUnit: { state, value } })
 
-/** A key translated into every language given. */
-export const translated = (...languages: string[]) => ({
-  localizations: Object.fromEntries(languages.map((l) => [l, unit('translated', l)])),
-})
+let values = 0
+
+/**
+ * A key translated into every language given. Every value is distinct, so no
+ * two keys built with this look like duplicate translations of each other.
+ */
+export const translated = (...languages: string[]) => {
+  values += 1
+  return {
+    localizations: Object.fromEntries(
+      languages.map((language) => [language, unit('translated', `${language} ${values}`)]),
+    ),
+  }
+}

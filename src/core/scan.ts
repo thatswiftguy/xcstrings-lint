@@ -25,6 +25,11 @@ export interface ScanResult {
 
 const CATALOG_EXTENSIONS = ['.xcstrings', '.strings', '.stringsdict']
 
+/** Whether a path has a catalog's extension. Nothing else is ever scanned. */
+export function isCatalogPath(path: string): boolean {
+  return CATALOG_EXTENSIONS.some((extension) => path.endsWith(extension))
+}
+
 /**
  * Find and parse every catalog at one revision.
  *
@@ -40,8 +45,7 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     // Only catalog files are ever candidates. A glob broad enough to match
     // source code must not cost a `git show` per Swift file on the base side,
     // nor count a README as a scanned catalog.
-    .filter((path) => CATALOG_EXTENSIONS.some((extension) => path.endsWith(extension)))
-    .filter((path) => includes(path) && !excludes(path))
+    .filter((path) => isCatalogPath(path) && includes(path) && !excludes(path))
     .sort()
 
   const catalogs: Catalog[] = []

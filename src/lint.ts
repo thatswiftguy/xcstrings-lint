@@ -1,13 +1,14 @@
 import { isAbsolute, join } from 'node:path'
 import { analyze, type AnalysisResult } from './core/analyze.js'
 import { compareIssues, unifiedLanguages, type Comparison } from './core/compare.js'
-import { ConfigError, loadConfig, type ResolvedConfig } from './core/config.js'
+import { ConfigError, createPathMatcher, loadConfig, type ResolvedConfig } from './core/config.js'
 import { belowThreshold, type ThresholdShortfall } from './core/coverage.js'
-import { scan, scanWorkingTree } from './core/scan.js'
+import { isCatalogPath, scan, scanWorkingTree } from './core/scan.js'
 import {
   BaseRefError,
   gitRevisionFiles,
   resolveBaseRevision,
+  sparseCheckoutExclusions,
 } from './core/revision.js'
 import type { CatalogParseError, Issue } from './core/types.js'
 import type { ReportInput } from './report/model.js'
@@ -80,7 +81,10 @@ export function lint(options: LintOptions): LintResult {
     )
   }
 
-  const baseline = resolveBaseline(options, config, mode)
+  const sparse = sparseCheckoutExclusions(options.cwd)
+  if (sparse) noticeSparseCheckout(sparse, config, options.onNotice)
+
+  const baseline = resolveBaseline(options, config, mode, sparse)
   const languages = unifiedLanguages(head.catalogs, baseline?.scan.catalogs ?? [])
   const result = analyze(head.catalogs, config, { languages })
 
@@ -112,6 +116,27 @@ interface Baseline {
 }
 
 /**
+ * Say which catalogs a sparse checkout leaves unchecked. Scoping a monorepo
+ * that way is reasonable, but "every catalog in the repository" is the promise,
+ * so narrowing it must not happen silently.
+ */
+function noticeSparseCheckout(
+  excluded: Set<string>,
+  config: ResolvedConfig,
+  onNotice: LintOptions['onNotice'],
+): void {
+  const matches = createPathMatcher(config)
+  const catalogs = [...excluded].filter((path) => isCatalogPath(path) && matches(path)).sort()
+  if (catalogs.length === 0) return
+  const shown = catalogs.slice(0, 5).join(', ')
+  const more = catalogs.length > 5 ? `, and ${catalogs.length - 5} more` : ''
+  onNotice?.(
+    `sparse checkout: ${catalogs.length} catalog file(s) outside the checkout are not checked ` +
+      `(${shown}${more}). Use the "paths" option to scope the check explicitly.`,
+  )
+}
+
+/**
  * Load the base revision, if there is one to load.
  *
  * In ratchet mode a missing base is fatal: without it there is nothing to
@@ -123,6 +148,7 @@ function resolveBaseline(
   options: LintOptions,
   config: ResolvedConfig,
   mode: Mode,
+  sparse: Set<string> | undefined,
 ): Baseline | undefined {
   if (!options.baseRef) {
     if (mode === 'ratchet') {
@@ -150,6 +176,9 @@ function resolveBaseline(
   const files = gitRevisionFiles(revision, options.cwd, {
     allowFetch: options.allowFetch ?? false,
     onNotice: options.onNotice,
+    // The base is held to what the working tree could have, or everything
+    // outside a sparse checkout reads as fixed by this change.
+    exclude: sparse ? (path) => sparse.has(path) : undefined,
   })
   return { label: revision, scan: scan(files, config) }
 }

@@ -166,6 +166,41 @@ export function isLfsPointer(content: Buffer): boolean {
 export interface GitRevisionOptions extends RevisionOptions {
   /** Fetch a submodule commit this clone does not have. On in CI, off locally. */
   allowFetch?: boolean
+  /** Paths to leave out of the listing: see `sparseCheckoutExclusions`. */
+  exclude?: ((path: string) => boolean) | undefined
+}
+
+/**
+ * Paths a sparse checkout keeps out of the working tree, or undefined when the
+ * checkout is not sparse.
+ *
+ * The working tree only has what the checkout put there, while `git ls-tree`
+ * lists the whole repository. Without this, every catalog outside the cone was
+ * on the base side only: its issues were credited as "fixed by this change",
+ * and its languages became targets for the catalogs that were checked out.
+ *
+ * Only skip-worktree entries count. A path missing from the index altogether
+ * is a file this change deleted, and its issues really are fixed.
+ */
+export function sparseCheckoutExclusions(cwd: string): Set<string> | undefined {
+  if (git(['config', '--bool', 'core.sparseCheckout'], cwd) !== 'true') return undefined
+  let out: string
+  try {
+    out = execFileSync('git', ['ls-files', '-t', '-z'], {
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: Infinity,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+  } catch {
+    return undefined
+  }
+  const excluded = new Set<string>()
+  for (const record of out.split('\0')) {
+    // `S <path>`: in the index, deliberately not in the working tree.
+    if (record.startsWith('S ')) excluded.add(record.slice(2))
+  }
+  return excluded
 }
 
 export function gitRevisionFiles(
@@ -255,6 +290,7 @@ function indexRevision(
     const tree = listTree(commit, dir)
     for (const [path, entry] of tree) {
       const listed = prefix + path
+      if (options.exclude?.(listed)) continue
       if (entry.type === 'commit') {
         if (depth >= MAX_SUBMODULE_DEPTH) continue
         const checkout = submoduleAt(dir, path, entry.object, listed, options)

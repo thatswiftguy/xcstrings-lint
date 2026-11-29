@@ -235,6 +235,69 @@ describe('catalogs inside submodules', () => {
   })
 })
 
+describe('a sparse checkout', () => {
+  const shop = (extra: Record<string, unknown> = {}) =>
+    catalog({ Cart: translated('en', 'de'), Pay: translated('en', 'de'), ...extra })
+  const kiosk = catalog({
+    Hello: translated('en', 'de', 'ja'),
+    Exit: { localizations: { en: unit('translated', 'Exit'), de: unit('translated', '') } },
+  })
+
+  /** shop and kiosk on main; the branch adds a translated key to shop; only shop is checked out. */
+  const withSparse = (body: (dir: string) => void) =>
+    withTempDir((dir) => {
+      branchRepo(
+        dir,
+        { 'apps/shop/Localizable.xcstrings': shop(), 'apps/kiosk/Localizable.xcstrings': kiosk },
+        { 'apps/shop/Localizable.xcstrings': shop({ Total: translated('en', 'de') }) },
+      )
+      git(dir, 'sparse-checkout', 'set', '--cone', 'apps/shop')
+      body(dir)
+    })
+
+  it('compares only what is checked out, so nothing outside it counts as fixed', () => {
+    withSparse((dir) => {
+      for (const mode of ['full', 'ratchet'] as const) {
+        const result = run(dir, { mode, baseRef: 'main' })
+        expect(result.report.fixed, mode).toEqual([])
+        // ja only exists in the catalog outside the checkout.
+        expect(result.report.result.languages, mode).toEqual(['de'])
+        expect(result.report.newIssues, mode).toEqual([])
+        expect(exitCodeFor(result), mode).toBe(0)
+      }
+    })
+  })
+
+  it('gives the same verdict with a base as without one', () => {
+    withSparse((dir) => {
+      expect(exitCodeFor(run(dir, { mode: 'full' }))).toBe(0)
+      expect(exitCodeFor(run(dir, { mode: 'full', baseRef: 'main' }))).toBe(0)
+    })
+  })
+
+  it('says which catalogs it is not checking', () => {
+    withSparse((dir) => {
+      const { notices } = run(dir)
+      expect(notices.join('\n')).toMatch(
+        /sparse checkout: 1 catalog file\(s\) outside the checkout are not checked \(apps\/kiosk\/Localizable\.xcstrings\)/,
+      )
+    })
+  })
+
+  it('still credits a catalog the change deleted', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'apps/shop/Localizable.xcstrings': shop(), 'apps/kiosk/Localizable.xcstrings': kiosk }, {})
+      git(dir, 'rm', '--quiet', 'apps/kiosk/Localizable.xcstrings')
+      git(dir, 'commit', '--quiet', '-m', 'drop the kiosk')
+      const { report } = run(dir, { mode: 'ratchet', baseRef: 'main' })
+      expect(report.fixed.map((i) => [i.catalog, i.key])).toContainEqual([
+        'apps/kiosk/Localizable.xcstrings',
+        'Exit',
+      ])
+    })
+  })
+})
+
 describe('Git LFS', () => {
   it('reads the base through the smudge filter, as a checkout does', () => {
     withTempDir((dir) => {
