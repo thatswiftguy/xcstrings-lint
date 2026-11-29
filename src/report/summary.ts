@@ -1,5 +1,6 @@
 import type { CatalogParseError, Issue } from '../core/types.js'
 import {
+  blockingSplit,
   carriedIssues,
   code,
   escapeText,
@@ -38,9 +39,16 @@ export function renderSummary(input: ReportInput): string {
     lines.push(`### ${input.mode === 'ratchet' ? 'New issues' : 'Issues'}`, '')
     const grouped = renderLanguageTable(languages, input.blocking)
     if (grouped) lines.push(grouped, '')
-    for (const section of renderKeySections(input.blocking, languages, MAX_DETAIL_ROWS)) {
+    // The same split as the comment: the change's own issues, then the backlog
+    // that full mode blocks on too.
+    const { introduced, carried } = blockingSplit(input)
+    const note = carried.length > 0 ? 'new in this change' : undefined
+    for (const section of renderKeySections(introduced, languages, MAX_DETAIL_ROWS, { note })) {
       lines.push(section, '')
     }
+    lines.push(
+      ...section(input, carried, `Already on the base branch · ${carried.length} — still blocking`),
+    )
   }
 
   // Percentages live here and not in the PR comment: this is the surface people
@@ -48,10 +56,10 @@ export function renderSummary(input: ReportInput): string {
   // changed in front of them.
   lines.push('### Coverage', '', renderCoverageTable(input), '')
 
-  const carried = carriedIssues(input)
+  const backlog = carriedIssues(input)
   const warnings = warningIssues(input)
   lines.push(
-    ...section(input, carried, `Pre-existing issues · ${carried.length}`),
+    ...section(input, backlog, `Pre-existing issues · ${backlog.length}`),
     ...section(
       input,
       warnings,

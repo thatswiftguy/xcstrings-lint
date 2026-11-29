@@ -1,6 +1,7 @@
 import type { ThresholdShortfall } from '../core/coverage.js'
 import type { IssueClass } from '../core/types.js'
 import {
+  blockingSplit,
   carriedIssues,
   code,
   newWarningCount,
@@ -43,9 +44,15 @@ export function renderComment(input: ReportInput): string {
   const summary = renderLanguageTable(input.result.languages, input.blocking)
   if (summary) lines.push(summary, '')
 
-  for (const section of renderKeySections(input.blocking, input.result.languages, MAX_DETAIL_ROWS)) {
+  // In full mode with a base the backlog blocks too. The author's own issues
+  // come first with their own row budget, so a long backlog cannot push them
+  // out of the comment, and the rest are labelled for what they are.
+  const { introduced, carried } = blockingSplit(input)
+  const note = carried.length > 0 ? 'new in this change' : undefined
+  for (const section of renderKeySections(introduced, input.result.languages, MAX_DETAIL_ROWS, { note })) {
     lines.push(section, '')
   }
+  lines.push(...collapsedSection(input, carried, 'Already on the base branch', 'still blocking'))
 
   // Everything that does not block gets a section of its own rather than a bare
   // count, and pre-existing problems are kept apart from warnings. A reviewer
@@ -106,7 +113,12 @@ function headline(input: ReportInput): string {
   const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size
   const languages = new Set(input.blocking.map((issue) => issue.language).filter(Boolean)).size
   const noun = input.mode === 'ratchet' ? 'new issue' : 'issue'
-  const against = input.mode === 'ratchet' ? ` vs ${base}` : ''
+  const against =
+    input.mode === 'ratchet'
+      ? ` vs ${base}`
+      : input.comparedToBase
+        ? ` (${blockingSplit(input).introduced.length} new vs ${base})`
+        : ''
   // A duplicate or stale key belongs to no language; "across 0 languages" is
   // not a fact anyone needs.
   const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''

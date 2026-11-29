@@ -144,6 +144,24 @@ export function warningIssues(input: ReportInput): Issue[] {
 }
 
 /**
+ * Blocking issues, by whether the base branch had them too.
+ *
+ * Full mode blocks on the backlog as well, so without this a change that adds
+ * one gap to a catalog with fifty reads as fifty-one issues with nothing to say
+ * which is the author's -- and past the row cap, their key may not be named at
+ * all. The old ones still block, so they stay out of `carriedIssues`, whose
+ * "not introduced by this change" would read as an excuse for a failure.
+ */
+export function blockingSplit(input: ReportInput): { introduced: Issue[]; carried: Issue[] } {
+  if (!input.comparedToBase) return { introduced: input.blocking, carried: [] }
+  const preExisting = new Set(input.preExisting)
+  return {
+    introduced: input.blocking.filter((issue) => !preExisting.has(issue)),
+    carried: input.blocking.filter((issue) => preExisting.has(issue)),
+  }
+}
+
+/**
  * How many warnings the change introduced. Zero without a base: then nothing
  * is known to be new, and the warnings are simply everything non-blocking.
  */
@@ -341,6 +359,8 @@ export interface KeySectionOptions {
    * like a filing cabinet inside a filing cabinet.
    */
   collapsed?: boolean
+  /** Said after each section's count, e.g. "new in this change". */
+  note?: string | undefined
 }
 
 export function renderKeySections(
@@ -350,6 +370,7 @@ export function renderKeySections(
   options: KeySectionOptions = {},
 ): string[] {
   const collapsed = options.collapsed ?? true
+  const note = options.note ? ` — ${options.note}` : ''
   const sections: string[] = []
 
   for (const issueClass of ALL_ISSUE_CLASSES) {
@@ -363,13 +384,13 @@ export function renderKeySections(
     sections.push(
       collapsed
         ? [
-            `<details><summary><b>${CLASS_LABELS[issueClass]}</b> · ${forClass.length}</summary>`,
+            `<details><summary><b>${CLASS_LABELS[issueClass]}</b> · ${forClass.length}${note}</summary>`,
             '',
             body,
             '',
             '</details>',
           ].join('\n')
-        : [`**${CLASS_LABELS[issueClass]}** · ${forClass.length}`, '', body].join('\n'),
+        : [`**${CLASS_LABELS[issueClass]}** · ${forClass.length}${note}`, '', body].join('\n'),
     )
   }
 

@@ -888,6 +888,66 @@ describe('against a base branch', () => {
     })
   })
 
+  describe('full mode, where the backlog blocks too', () => {
+    const gap = (en: string) => ({ extractionState: 'manual', localizations: { en: unit(en) } })
+    const backlog = { done: settings, old_gap: gap('Old') }
+    const base = rawCatalog(backlog)
+    const head = rawCatalog({ ...backlog, fresh_gap: gap('Fresh') })
+
+    it('tells the keys this change added from the ones already on the base', () => {
+      // Regression: every blocking issue went into one list with no marker, so
+      // a reviewer could not tell which gap was theirs.
+      const input = comparedReport(base, head, 'full')
+      expect(input.blocking).toHaveLength(2)
+
+      const comment = renderComment(input)
+      expect(comment).toContain('**2 issues** (1 new vs `origin/main`) — 2 keys across 1 language.')
+      const fresh = comment.indexOf('<b>Missing translations</b> · 1 — new in this change</summary>')
+      const old = comment.indexOf('<b>Already on the base branch</b> · 1 — still blocking</summary>')
+      expect(fresh).toBeGreaterThan(-1)
+      expect(old).toBeGreaterThan(fresh)
+      expect(comment.indexOf('`fresh_gap`')).toBeGreaterThan(fresh)
+      expect(comment.indexOf('`fresh_gap`')).toBeLessThan(old)
+      expect(comment.indexOf('`old_gap`')).toBeGreaterThan(old)
+      // Each key once, and the old one is not excused as "not introduced".
+      expect(comment.split('`fresh_gap`')).toHaveLength(2)
+      expect(comment.split('`old_gap`')).toHaveLength(2)
+      expect(comment).not.toContain('Pre-existing')
+      // The language table still adds up to the headline.
+      expect(comment).toContain('| `de` | 2 | **2** |')
+
+      const summary = renderSummary(input)
+      expect(summary).toContain('<b>Missing translations</b> · 1 — new in this change</summary>')
+      expect(summary).toContain('<summary>Already on the base branch · 1 — still blocking</summary>')
+      expect(summary.split('`old_gap`')).toHaveLength(2)
+      expect(summary.indexOf('`old_gap`')).toBeGreaterThan(summary.indexOf('Already on the base branch'))
+    })
+
+    it('names the new key even behind a backlog longer than the row cap', () => {
+      const many = {
+        done: settings,
+        ...Object.fromEntries(
+          Array.from({ length: 50 }, (_, i) => [`a${String(i).padStart(2, '0')}`, gap(`A${i}`)]),
+        ),
+      }
+      const input = comparedReport(
+        rawCatalog(many),
+        rawCatalog({ ...many, zz_new_in_pr: gap('New') }),
+        'full',
+      )
+      expect(input.blocking).toHaveLength(51)
+      expect(renderComment(input)).toContain('| `zz_new_in_pr` | `de` |')
+    })
+
+    it('marks nothing when the base had none of them', () => {
+      const input = comparedReport(rawCatalog({ done: settings }), head, 'full')
+      const comment = renderComment(input)
+      expect(comment).toContain('**2 issues** (2 new vs `origin/main`)')
+      expect(comment).not.toContain('Already on the base branch')
+      expect(comment).toContain('<b>Missing translations</b> · 2</summary>')
+    })
+  })
+
   it('keeps "not blocking" for warnings when there is no base to compare with', () => {
     expect(renderComment(warningScenario())).toContain('<b>Warnings</b> · 2 — not blocking</summary>')
     expect(renderSummary(warningScenario())).toContain('<summary>Warnings · 2</summary>')
