@@ -145,6 +145,20 @@ export class CatalogParseError extends Error {
   }
 }
 
+/**
+ * Whatever a parser threw, as a parse error that names the file.
+ *
+ * Everything a parser throws is about the file it was reading -- a stack
+ * overflow on absurd nesting included. Letting anything but a
+ * `CatalogParseError` escape ended the run with exit 1 and a stack trace that
+ * named no file, which reads as "a translation is missing".
+ */
+export function asCatalogParseError(file: string, error: unknown): CatalogParseError {
+  if (error instanceof CatalogParseError) return error
+  const reason = error instanceof Error ? error.message : String(error)
+  return new CatalogParseError(file, `could not be read: ${reason}`)
+}
+
 export interface VariationStep {
   kind: VariationKind
   branch: string

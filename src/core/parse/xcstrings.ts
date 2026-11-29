@@ -1,6 +1,7 @@
 import { parseTree, printParseErrorCode, type Node, type ParseError } from 'jsonc-parser'
 import { LineIndex, stripBom } from './line-index.js'
 import {
+  asCatalogParseError,
   CatalogParseError,
   type Catalog,
   type CatalogEntry,
@@ -25,8 +26,17 @@ const VARIATION_KINDS = new Set<string>(['plural', 'device'])
  *
  * @param filePath repo-relative POSIX path, used verbatim in annotations
  * @param raw      the file's UTF-8 text
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
 export function parseXcstrings(filePath: string, raw: string): Catalog {
+  try {
+    return readCatalog(filePath, raw)
+  } catch (error) {
+    throw asCatalogParseError(filePath, error)
+  }
+}
+
+function readCatalog(filePath: string, raw: string): Catalog {
   const text = stripBom(raw)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {
@@ -115,7 +125,7 @@ function parseEntry(
   at: (offset: number) => SourceLocation,
 ): CatalogEntry {
   const localizationsNode = propValue(node, 'localizations')
-  const localizations: Record<string, Localization> = {}
+  const localizations = dictionary<Localization>()
 
   for (const prop of objectProps(localizationsNode)) {
     if (prop.key === '' || !prop.value || prop.value.type !== 'object') continue
@@ -145,7 +155,7 @@ function parseLocalization(
   const substitutionsNode = propValue(node, 'substitutions')
   if (!substitutionsNode || substitutionsNode.type !== 'object') return base
 
-  const substitutions: Record<string, Substitution> = {}
+  const substitutions = dictionary<Substitution>()
   for (const prop of objectProps(substitutionsNode)) {
     if (prop.key === '' || !prop.value || prop.value.type !== 'object') continue
     const subLoc = at(prop.keyNode.offset)
@@ -177,7 +187,7 @@ function parseValueNode(
   const groups: VariationNode[] = []
   for (const prop of objectProps(variationsNode)) {
     if (!VARIATION_KINDS.has(prop.key) || !prop.value || prop.value.type !== 'object') continue
-    const branches: Record<string, ValueNode> = {}
+    const branches = dictionary<ValueNode>()
     for (const branchProp of objectProps(prop.value)) {
       if (branchProp.key === '' || !branchProp.value || branchProp.value.type !== 'object') continue
       branches[branchProp.key] = parseValueNode(
@@ -202,6 +212,16 @@ function parseStringUnit(node: Node): StringUnit {
     state: stringProp(node, 'state') ?? 'translated',
     value: stringProp(node, 'value') ?? '',
   }
+}
+
+/**
+ * A map keyed by names from the file. With no prototype, a language or branch
+ * called `toString` or `constructor` is just a name: on a plain object, looking
+ * up a language the entry lacks would find an Object.prototype method instead
+ * of nothing, and the run crashed on it.
+ */
+function dictionary<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
 }
 
 interface ObjectProp {

@@ -401,6 +401,47 @@ describe('CDATA sections', () => {
   })
 })
 
+describe('character references', () => {
+  // Every expectation here is what `plutil -convert json` reads, or refuses.
+  const other = (value: string) => otherForm(pluralWith(`<string>${value}</string>`))
+
+  it('decodes the references CoreFoundation accepts', () => {
+    expect(other('&#65;&#x41;&#x0041;&#00065;')).toBe('AAAA')
+    expect(other('&#x2026;&#8230; &#x1F600;')).toBe('…… 😀')
+    expect(other('&lt;&gt;&quot;&apos;&amp;amp;')).toBe('<>"\'&amp;')
+    expect(other('a&#0;b')).toBe('a\0b')
+  })
+
+  it('rejects the ones it refuses, as a parse error with a line rather than a crash', () => {
+    for (const bad of [
+      '&#x110000;',
+      '&#99999999;',
+      '&#xD800;',
+      '&#abc;',
+      '&#1f;',
+      '&#X41;',
+      '&#65',
+      '&nbsp;',
+      '&AMP;',
+      'a & b',
+    ]) {
+      let thrown: unknown
+      try {
+        other(`%d Dateien ${bad}`)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown, bad).toBeInstanceOf(CatalogParseError)
+      expect((thrown as CatalogParseError).line, bad).toBe(16)
+    }
+  })
+
+  it('names the reference', () => {
+    expect(() => other('&#x110000;')).toThrow(/invalid character reference &#x110000;/)
+    expect(() => other('a & b')).toThrow(/unescaped "&"/)
+  })
+})
+
 describe('lproj layout', () => {
   it('pulls the language and table out of a path', () => {
     expect(legacyFileInfo('App/Resources/de.lproj/Localizable.strings')).toEqual({

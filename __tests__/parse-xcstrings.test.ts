@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { analyze } from '../src/core/analyze.js'
+import { defaultConfig } from '../src/core/config.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { collectLeaves, leafPathLabel, leafShape } from '../src/core/parse/value-node.js'
 import { CatalogParseError } from '../src/core/types.js'
@@ -173,6 +175,50 @@ describe('failure modes', () => {
 
   it('rejects a top-level array', () => {
     expect(() => parseXcstrings('a.xcstrings', '[]')).toThrowError(/JSON object/)
+  })
+
+  it('turns a stack overflow on absurd nesting into a parse error naming the file', () => {
+    const deep = '['.repeat(20_000) + ']'.repeat(20_000)
+    let thrown: unknown
+    try {
+      parseXcstrings('App/Deep.xcstrings', `{"strings":{"k":{"x":${deep}}}}`)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(CatalogParseError)
+    expect((thrown as CatalogParseError).file).toBe('App/Deep.xcstrings')
+  })
+})
+
+describe('names that collide with Object.prototype', () => {
+  // A language the entry lacks must read as absent, not as the inherited
+  // `toString` method -- that "localization" had no location and crashed the
+  // issue sort.
+  const catalog = parseXcstrings(
+    'App/L.xcstrings',
+    JSON.stringify({
+      sourceLanguage: 'en',
+      strings: {
+        Hello: { localizations: { toString: { stringUnit: { state: 'translated', value: 'x' } } } },
+        Bye: { localizations: { de: { stringUnit: { state: 'translated', value: 'Tschüss' } } } },
+        Zed: {},
+      },
+    }),
+  )
+
+  it('keeps them as plain names', () => {
+    const bye = catalog.entries.find((e) => e.key === 'Bye')!
+    expect(bye.localizations.toString).toBeUndefined()
+    expect(bye.localizations.constructor).toBeUndefined()
+    expect(catalog.languages).toEqual(['de', 'en', 'toString'])
+  })
+
+  it('analyzes the catalog without throwing', () => {
+    const { issues } = analyze([catalog], defaultConfig())
+    expect(issues.filter((i) => i.language === 'toString').map((i) => [i.key, i.class])).toEqual([
+      ['Bye', 'missing'],
+      ['Zed', 'missing'],
+    ])
   })
 })
 

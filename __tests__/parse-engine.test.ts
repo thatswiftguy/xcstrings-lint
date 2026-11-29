@@ -43,6 +43,31 @@ describe('legacy .strings', () => {
 })
 
 describe('legacy .stringsdict', () => {
+  it('exits 2 naming the file for a character reference CoreFoundation refuses', () => {
+    // `&#x110000;` is past U+10FFFF. It used to escape as a RangeError: exit 1,
+    // a stack trace, no file named and no report for the other catalogs.
+    const table = (other: string) =>
+      '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+      '<key>items</key><dict><key>NSStringLocalizedFormatKey</key><string>%#@n@</string>' +
+      '<key>n</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+      `<key>one</key><string>%d item</string><key>other</key><string>${other}</string>` +
+      '</dict></dict></dict></plist>\n'
+    project(
+      {
+        'App/en.lproj/Localizable.stringsdict': table('%d items'),
+        'App/de.lproj/Localizable.stringsdict': table('%d Artikel &#x110000;'),
+        'App/Other.xcstrings': '{"sourceLanguage":"en","strings":{}}',
+      },
+      (dir) => {
+        const result = run(dir)
+        expect(result.parseErrors.map((e) => [e.file, e.line])).toEqual([
+          ['App/de.lproj/Localizable.stringsdict', 2],
+        ])
+        expect(exitCodeFor(result)).toBe(2)
+      },
+    )
+  })
+
   it('lints a table whose stringsdict has no entries yet, written as <dict/>', () => {
     // Byte for byte what `plutil -convert xml1` writes for an empty dictionary.
     const emptyTable =

@@ -1,6 +1,7 @@
 import { basename, dirname, posix } from 'node:path'
 import { LineIndex, stripBom } from './line-index.js'
 import {
+  asCatalogParseError,
   CatalogParseError,
   type Catalog,
   type CatalogEntry,
@@ -67,8 +68,18 @@ export interface StringsEntry {
  * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
  * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
  * any of them differently would lint a value the device never shows.
+ *
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
 export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry[] {
+  try {
+    return readStringsTable(filePath, buffer)
+  } catch (error) {
+    throw asCatalogParseError(filePath, error)
+  }
+}
+
+function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
   const text = decodeTextFile(buffer)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {
@@ -281,8 +292,18 @@ export interface StringsdictEntry {
  * exists so plural coverage works for projects that never migrated. The result
  * maps onto the same `Localization` shape as a String Catalog, so every
  * downstream check applies unchanged.
+ *
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
 export function parseStringsdictFile(filePath: string, buffer: Buffer): StringsdictEntry[] {
+  try {
+    return readStringsdict(filePath, buffer)
+  } catch (error) {
+    throw asCatalogParseError(filePath, error)
+  }
+}
+
+function readStringsdict(filePath: string, buffer: Buffer): StringsdictEntry[] {
   const text = decodeTextFile(buffer)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {
@@ -314,11 +335,11 @@ function toLocalization(dict: Extract<PlistValue, { type: 'dict' }>, loc: Source
     localization.unit = { state: 'translated', value: format.value.value }
   }
 
-  const substitutions: Record<string, { formatSpecifier?: string } & ValueNode> = {}
+  const substitutions = dictionary<{ formatSpecifier?: string } & ValueNode>()
   for (const entry of dict.entries) {
     if (entry.key === 'NSStringLocalizedFormatKey' || entry.value.type !== 'dict') continue
 
-    const branches: Record<string, ValueNode> = {}
+    const branches = dictionary<ValueNode>()
     for (const child of entry.value.entries) {
       if (!PLURAL_CATEGORIES.has(child.key) || child.value.type !== 'string') continue
       branches[child.key] = {
@@ -426,7 +447,7 @@ function parsePlist(
       // Only up to the close tag, so each value is scanned once.
       const cdata = text.slice(i, close).indexOf('<![CDATA[')
       if (cdata === -1) {
-        out += decodeXmlEntities(text.slice(i, close))
+        out += decodeXmlEntities(text.slice(i, close), i, fail)
         const end = text.indexOf('>', close)
         i = end === -1 ? text.length : end + 1
         return out
@@ -434,7 +455,8 @@ function parsePlist(
       const start = i + cdata
       const end = text.indexOf(']]>', start)
       if (end === -1) return fail(start, 'unterminated CDATA section')
-      out += decodeXmlEntities(text.slice(i, start)) + text.slice(start + '<![CDATA['.length, end)
+      out += decodeXmlEntities(text.slice(i, start), i, fail)
+      out += text.slice(start + '<![CDATA['.length, end)
       i = end + ']]>'.length
     }
   }
@@ -502,27 +524,54 @@ function parsePlist(
   return parseValue(inner)
 }
 
-function decodeXmlEntities(text: string): string {
-  return text.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (match, entity: string) => {
-    switch (entity) {
-      case 'amp':
-        return '&'
-      case 'lt':
-        return '<'
-      case 'gt':
-        return '>'
-      case 'quot':
-        return '"'
-      case 'apos':
-        return "'"
-      default:
-        if (entity.startsWith('#x') || entity.startsWith('#X')) {
-          return String.fromCodePoint(parseInt(entity.slice(2), 16))
-        }
-        if (entity.startsWith('#')) return String.fromCodePoint(parseInt(entity.slice(1), 10))
-        return match
+const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+
+/**
+ * Decode the entities in one run of character data, the way CoreFoundation
+ * does.
+ *
+ * Anything CF refuses -- an unknown name, a bare `&`, `&#1f;`, `&#X41;`, a
+ * surrogate or a code point past U+10FFFF -- makes it reject the whole file,
+ * so here it is a parse error at that spot. Handing such a number to
+ * `String.fromCodePoint` instead used to throw a RangeError that ended the
+ * run with a stack trace and no file name.
+ *
+ * @param offset where `raw` starts in the file, so the error has a line
+ */
+function decodeXmlEntities(
+  raw: string,
+  offset: number,
+  fail: (offset: number, message: string) => never,
+): string {
+  const decode = (
+    match: string,
+    name: string | undefined,
+    decimal: string | undefined,
+    hex: string | undefined,
+    at: number,
+  ): string => {
+    if (name !== undefined) return XML_ENTITIES[name] as string
+    if (decimal !== undefined || hex !== undefined) {
+      // CF reads `&#;` and `&#x;` as NUL, so no digits is zero here too.
+      const code = decimal !== undefined ? parseInt(decimal || '0', 10) : parseInt(hex || '0', 16)
+      if (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) return String.fromCodePoint(code)
     }
-  })
+    const bad = match === '&' ? (/^&[^\s&<;]*;?/.exec(raw.slice(at))?.[0] ?? match) : match
+    return fail(
+      offset + at,
+      bad === '&' ? 'unescaped "&" (write &amp;)' : `invalid character reference ${bad}`,
+    )
+  }
+  return raw.replace(/&(?:(amp|lt|gt|quot|apos)|#([0-9]*)|#x([0-9a-fA-F]*));|&/g, decode)
+}
+
+/**
+ * A map keyed by names from the files. With no prototype, a language or branch
+ * called `toString` or `constructor` is just a name rather than a lookup that
+ * finds an Object.prototype method where there is no translation.
+ */
+function dictionary<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
 }
 
 export interface LegacyFileInfo {
@@ -668,7 +717,10 @@ export function assembleLegacyCatalogs(
       const entries: CatalogEntry[] = table.order.map((key) => ({
         key,
         shouldTranslate: true,
-        localizations: Object.fromEntries(table.keys.get(key) ?? []),
+        localizations: Object.assign(
+          dictionary<Localization>(),
+          Object.fromEntries(table.keys.get(key) ?? []),
+        ),
         loc: table.anchors.get(key) ?? { file: table.baseDir, line: 1 },
       }))
 
