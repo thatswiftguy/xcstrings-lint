@@ -425,7 +425,22 @@ function parsePlist(
 
   const parseValue = (tag: Tag): PlistValue => {
     const loc = at(tag.offset)
-    if (tag.selfClosing) return { type: 'other', loc }
+    if (tag.selfClosing) {
+      // The empty value, not an unknown one: plutil and Xcode write an empty
+      // dictionary as `<dict/>`, and CF reads `<string/>` as "". Anything else
+      // turns a table with no entries yet into an unreadable file, and an
+      // empty translation into no translation at all.
+      switch (tag.name) {
+        case 'dict':
+          return { type: 'dict', entries: [], loc }
+        case 'array':
+          return { type: 'array', items: [], loc }
+        case 'string':
+          return { type: 'string', value: '', loc }
+        default:
+          return { type: 'other', loc }
+      }
+    }
 
     switch (tag.name) {
       case 'dict': {
@@ -435,7 +450,9 @@ function parsePlist(
           if (!next) fail(tag.offset, 'unterminated <dict>')
           if (next.closing && next.name === 'dict') break
           if (next.name !== 'key') fail(next.offset, `expected <key>, found <${next.name}>`)
-          const key = readTextUntilClose('key', next.offset)
+          // `<key/>` is the empty key. Reading on to the next `</key>` would
+          // swallow the entry after it.
+          const key = next.selfClosing ? '' : readTextUntilClose('key', next.offset)
           const valueTag = readTag()
           if (!valueTag) fail(next.offset, `<key>${key}</key> has no value`)
           entries.push({ key, loc: at(next.offset), value: parseValue(valueTag) })

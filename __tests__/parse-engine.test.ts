@@ -41,3 +41,25 @@ describe('legacy .strings', () => {
     )
   })
 })
+
+describe('legacy .stringsdict', () => {
+  it('lints a table whose stringsdict has no entries yet, written as <dict/>', () => {
+    // Byte for byte what `plutil -convert xml1` writes for an empty dictionary.
+    const emptyTable =
+      '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+      '<plist version="1.0">\n<dict/>\n</plist>\n'
+    project(
+      {
+        'App/en.lproj/Localizable.strings': '"Hello" = "Hello";\n',
+        'App/ja.lproj/Localizable.strings': '"Hello" = "こんにちは";\n',
+        'App/ja.lproj/Localizable.stringsdict': emptyTable,
+      },
+      (dir) => {
+        const result = run(dir)
+        expect(result.parseErrors).toEqual([])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+})

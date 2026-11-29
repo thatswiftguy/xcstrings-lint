@@ -284,6 +284,82 @@ describe('DOCTYPE declarations', () => {
   })
 })
 
+/** A one-key stringsdict whose `other` plural form is `other`, as raw XML. */
+const pluralWith = (other: string, format = '<string>%#@n@</string>') =>
+  plist(`<dict>
+  <key>files</key>
+  <dict>
+    <key>NSStringLocalizedFormatKey</key>
+    ${format}
+    <key>n</key>
+    <dict>
+      <key>NSStringFormatSpecTypeKey</key>
+      <string>NSStringPluralRuleType</string>
+      <key>one</key>
+      <string>eine Datei</string>
+      <key>other</key>
+      ${other}
+    </dict>
+  </dict>
+</dict>`)
+
+const otherForm = (text: string) =>
+  stringsdict(text)[0]!.localization.substitutions!.n!.variations![0]!.branches.other?.unit?.value
+
+/** en and de stringsdict tables for one key, through the analyzer. */
+const analyzeStringsdict = (de: string) => {
+  const en = pluralWith('<string>%d files</string>').replace('eine Datei', '%d file')
+  return analyze(
+    assembleLegacyCatalogs([
+      { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(en) },
+      { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(de) },
+    ]),
+    defaultConfig(),
+  )
+}
+
+describe('self-closing plist tags', () => {
+  // Every expectation here is what `plutil -convert json` reads.
+
+  it('reads <dict/> as an empty table, which is how plutil writes one', () => {
+    expect(stringsdict(plist('<dict/>'))).toEqual([])
+    expect(stringsdict(plist('<dict><key>a</key><dict/></dict>')).map((e) => e.key)).toEqual(['a'])
+    expect(stringsdict(plist('<dict><key>a</key><array/></dict>'))).toEqual([])
+  })
+
+  it('reads <string/> as the empty string, with or without a space', () => {
+    expect(otherForm(pluralWith('<string/>'))).toBe('')
+    expect(otherForm(pluralWith('<string />'))).toBe('')
+  })
+
+  it('reports an empty <string/> translation as empty, like <string></string>', () => {
+    const issues = (de: string) =>
+      analyzeStringsdict(de).issues.map((i) => [i.class, i.language, i.severity, i.detail])
+    const longhand = issues(pluralWith('<string></string>'))
+    expect(longhand).toContainEqual(['empty', 'de', 'error', 'plural.other'])
+    expect(issues(pluralWith('<string/>'))).toEqual(longhand)
+
+    const format = (tag: string) => pluralWith('<string>%d Dateien</string>', tag)
+    expect(issues(format('<string/>'))).toEqual(issues(format('<string></string>')))
+    expect(issues(format('<string/>'))).toContainEqual(['empty', 'de', 'error', undefined])
+    expect(analyzeStringsdict(format('<string/>')).coverage.de).toMatchObject({ translated: 0 })
+  })
+
+  it('reads <key/> as the empty key without swallowing the next entry', () => {
+    const entries = stringsdict(
+      plist('<dict><key/><dict></dict><key>files</key><dict><key>NSStringLocalizedFormatKey</key><string>x</string></dict></dict>'),
+    )
+    expect(entries.map((e) => [e.key, e.localization.unit?.value])).toEqual([
+      ['', undefined],
+      ['files', 'x'],
+    ])
+  })
+
+  it('still rejects a plist with no root dictionary', () => {
+    expect(() => stringsdict('<plist version="1.0"/>')).toThrow(CatalogParseError)
+  })
+})
+
 describe('lproj layout', () => {
   it('pulls the language and table out of a path', () => {
     expect(legacyFileInfo('App/Resources/de.lproj/Localizable.strings')).toEqual({
