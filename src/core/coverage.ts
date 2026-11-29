@@ -71,6 +71,22 @@ export interface ThresholdOptions {
   sourceLanguages?: Iterable<string>
 }
 
+/**
+ * Whether `translated` of `translatable` strings reaches `threshold` percent.
+ *
+ * Multiplied out rather than divided: `29 / 100 * 100` is 28.999999999999996,
+ * so a language exactly at the threshold failed it, and the report said "`de`
+ * at 29%, below the 29% threshold". The threshold may be fractional ("57.5"),
+ * which leaves float error in `threshold * translatable` too, so the
+ * comparison allows a tolerance far below one string's worth (100 units here)
+ * and far above that error. `threshold: 100` still means every string: 2999 of
+ * 3000 is short by 100 units.
+ */
+export function meetsThreshold(translated: number, translatable: number, threshold: number): boolean {
+  if (translatable === 0) return true
+  return translated * 100 + 1e-9 * translatable >= threshold * translatable
+}
+
 /** Languages that do not reach the threshold. */
 export function belowThreshold(
   coverage: Record<string, LanguageCoverage>,
@@ -94,9 +110,7 @@ export function belowThreshold(
     }
 
     // Counts, not the rounded percentage. See the note at the top of the file.
-    const meets =
-      entry.translatable === 0 || (entry.translated / entry.translatable) * 100 >= threshold
-    if (meets) continue
+    if (meetsThreshold(entry.translated, entry.translatable, threshold)) continue
 
     shortfalls.push({
       language,

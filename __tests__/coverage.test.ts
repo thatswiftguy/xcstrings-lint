@@ -93,6 +93,55 @@ describe('the threshold gate', () => {
     expect(shortfalls.map((s) => s.language)).toEqual(['de'])
   })
 
+  it('passes a language exactly at the threshold', () => {
+    // Regression: (29 / 100) * 100 is 28.999999999999996, so `de` at 29% was
+    // reported "below the 29% threshold".
+    const cases: Array<[translated: number, translatable: number, threshold: number]> = [
+      [29, 100, 29],
+      [57, 100, 57],
+      [58, 100, 58],
+      [29, 50, 58],
+      [114, 200, 57],
+      [23, 40, 57.5],
+      [161, 250, 64.4],
+      [9, 125, 7.2],
+    ]
+    for (const [translated, translatable, threshold] of cases) {
+      expect(
+        belowThreshold(asRecord(coverage('de', translated, translatable)), threshold),
+        `${translated}/${translatable} at ${threshold}`,
+      ).toEqual([])
+    }
+  })
+
+  it('still fails a language one string short of the threshold', () => {
+    const cases: Array<[translated: number, translatable: number, threshold: number]> = [
+      [2999, 3000, 100],
+      [99999, 100000, 100],
+      [28, 100, 29],
+      [1, 3, 50],
+      [1, 3, 33.4],
+      [160, 250, 64.4],
+    ]
+    for (const [translated, translatable, threshold] of cases) {
+      expect(
+        belowThreshold(asRecord(coverage('de', translated, translatable)), threshold).length,
+        `${translated}/${translatable} at ${threshold}`,
+      ).toBe(1)
+    }
+  })
+
+  it('passes every language at the coverage it is shown with', () => {
+    // The rollout advice: set the threshold to today's figure. That figure is
+    // percentOf, so it has to pass the gate it is quoted from.
+    for (let translatable = 1; translatable <= 400; translatable++) {
+      for (let translated = 0; translated <= translatable; translated++) {
+        const entry = coverage('de', translated, translatable)
+        expect(belowThreshold(asRecord(entry), entry.percent)).toEqual([])
+      }
+    }
+  })
+
   it('lists the worst-covered language first', () => {
     const all = asRecord(coverage('de', 8, 10), coverage('fr', 2, 10), coverage('ja', 5, 10))
     expect(belowThreshold(all, 100).map((s) => s.language)).toEqual(['fr', 'ja', 'de'])
