@@ -386,6 +386,54 @@ describe('substitution branches', () => {
     expect(issues).toEqual([])
   })
 
+  describe('an unpositioned %#@name@ beside another argument', () => {
+    // xcstringstool writes it as `%<argNum>$#@name@`, which leaves the next
+    // plain specifier reading argument 1.
+    const photos = (root: string, argNum: number, one: string, other: string) =>
+      substituted(root, { photos: { argNum, formatSpecifier: 'lld', forms: { one, other } } })
+
+    it('accepts a translation that moves it, as the compiled string reads', () => {
+      // "5 Fotos von Anna", "5枚の写真（Anna）".
+      const { issues } = analyzeStrings({
+        '%@ has %lld photos': {
+          localizations: {
+            en: photos('%@ has %#@photos@', 2, '%arg photo', '%arg photos'),
+            de: photos('%#@photos@ von %@', 2, '%arg Foto', '%arg Fotos'),
+            ja: photos('%#@photos@枚の写真（%@）', 2, '%arg', '%arg'),
+          },
+        },
+      })
+      expect(issues).toEqual([])
+    })
+
+    it('blocks a translation whose plain %@ then reads the count', () => {
+      // Compiled to "%1$#@photos@ von %@", which crashes on (3, "Anna").
+      const issues = formatIssues({
+        '%lld photos by %@': {
+          localizations: {
+            en: photos('%1$#@photos@ by %2$@', 1, '%arg photo', '%arg photos'),
+            de: photos('%#@photos@ von %@', 1, '%arg Foto', '%arg Fotos'),
+          },
+        },
+      })
+      expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
+        ['error', 'de', 'de: expected %1$#@photos@ at position 1, found %@'],
+        ['error', 'de', 'de: expected %2$@ at position 2, found nothing'],
+      ])
+    })
+
+    it('blocks the same mistake in the source language, against the key', () => {
+      const issues = formatIssues({
+        '%lld photos by %@': {
+          localizations: { en: photos('%#@photos@ by %@', 1, '%arg photo', '%arg photos') },
+        },
+      })
+      expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
+        ['error', 'en', 'en: expected %lld at position 1, found %@'],
+      ])
+    })
+  })
+
   it('reports a branch that reads the count as an object, once, naming the substitution', () => {
     const de = filesInFolders(
       { one: '%arg Datei', other: '%arg Dateien' },
@@ -408,9 +456,12 @@ describe('substitution branches', () => {
       folders: { argNum: 2, formatSpecifier: 'lld', forms: { one: '%arg Ordner', other: '%arg Ordnern' } },
     })
     const issues = formatIssues({ '%lld files in %lld folders': { localizations: { en, de } } })
-    expect(issues.map((i) => i.message)).toContain(
-      'de: expected %1$#@files@ at position 1, found %1$#@files@',
-    )
+    // Each side's declared type, since the token alone reads the same on both.
+    expect(issues.map((i) => i.message)).toEqual([
+      'de: expected %1$#@files@ (%lld) at position 1, found %1$#@files@ (%@)',
+      'de [files / plural.one]: expected %arg (%lld) at position 1, found %arg (%@)',
+      'de [files / plural.other]: expected %arg (%lld) at position 1, found %arg (%@)',
+    ])
   })
 
   it('checks a branch against its own substitution when the key is the source string', () => {
@@ -482,6 +533,88 @@ describe('substitution branches', () => {
     )
     expect(issues.map((i) => i.message)).toEqual([
       'de [dateien / plural.other]: expected %d at position 1, found %@',
+    ])
+  })
+
+  it('names both value types when a stringsdict variable is retyped', () => {
+    const { issues } = legacy(
+      { folders: format('%#@folders@') + variable('folders', 'd', '%d folder', '%d folders') },
+      { folders: format('%#@folders@') + variable('folders', '@', '%d Ordner', '%d Ordnern') },
+    )
+    expect(issues.map((i) => i.message)).toEqual([
+      'de: expected %#@folders@ (%d) at position 1, found %#@folders@ (%@)',
+    ])
+  })
+
+  it('blocks a stringsdict that swaps two variables of one type without positions', () => {
+    // Each %#@var@ reads the argument at its own place in the format key:
+    // "In %#@folders@: %#@files@" shows "In 1 Ordner: 5 Dateien" for 1 file
+    // in 5 folders. Writing the positions out is the fix.
+    const en = (type: string) => ({
+      k:
+        format('%#@files@ in %#@folders@') +
+        variable('files', type, `%${type} file`, `%${type} files`) +
+        variable('folders', type, `%${type} folder`, `%${type} folders`),
+    })
+    const de = (value: string, type: string, files = 'files') => ({
+      k:
+        format(value) +
+        variable(files, type, `%${type} Datei`, `%${type} Dateien`) +
+        variable('folders', type, `%${type} Ordner`, `%${type} Ordnern`),
+    })
+    for (const type of ['d', 'lld']) {
+      const swapped = legacy(en(type), de('In %#@folders@: %#@files@', type)).issues
+      expect(swapped.map((i) => [i.severity, i.message, i.fingerprint])).toEqual([
+        [
+          'error',
+          'de: expected %#@files@ at position 1, found %#@folders@',
+          JSON.stringify(['', 1, 'substitution']),
+        ],
+        [
+          'error',
+          'de: expected %#@folders@ at position 2, found %#@files@',
+          JSON.stringify(['', 2, 'substitution']),
+        ],
+      ])
+      expect(legacy(en(type), de('In %2$#@folders@: %1$#@files@', type)).issues).toEqual([])
+    }
+    // A variable the translator renamed in place reads the same argument.
+    expect(legacy(en('d'), de('%#@dateien@ in %#@folders@', 'd', 'dateien')).issues).toEqual([])
+  })
+
+  it('blocks a catalog reorder that is not the one xcstringstool compiles', () => {
+    const files = { one: '%arg file', other: '%arg files' }
+    const folders = { one: '%arg folder', other: '%arg folders' }
+    const dateien = { one: '%arg Datei', other: '%arg Dateien' }
+    const ordner = { one: '%arg Ordner', other: '%arg Ordnern' }
+    const both = (root: string, argNums: [number, number] | [], german = false) =>
+      substituted(root, {
+        files: { formatSpecifier: 'lld', forms: german ? dateien : files, argNum: argNums[0] },
+        folders: { formatSpecifier: 'lld', forms: german ? ordner : folders, argNum: argNums[1] },
+      })
+    const messages = (en: unknown, de: unknown) =>
+      formatIssues({ '%lld files in %lld folders': { localizations: { en, de } } }).map((i) => i.message)
+    const swapped = [
+      'de: expected %#@files@ at position 1, found %#@folders@',
+      'de: expected %#@folders@ at position 2, found %#@files@',
+    ]
+    // With argNum, an unpositioned reorder compiles to "In %2$#@folders@:
+    // %1$#@files@" and renders "In 5 Ordnern: 1 Datei".
+    const en = both('%#@files@ in %#@folders@', [1, 2])
+    expect(messages(en, both('In %#@folders@: %#@files@', [1, 2], true))).toEqual([])
+    // Without it, the reorder stays as written: "In 1 Ordner: 5 Dateien".
+    const bare = both('%#@files@ in %#@folders@', [])
+    expect(messages(bare, both('In %#@folders@: %#@files@', [], true))).toEqual(swapped)
+    // A position written out is kept whatever argNum says, and picks the
+    // plural form from that argument: "In 5 Ordner: 1 Dateien".
+    expect(messages(en, both('In %1$#@folders@: %2$#@files@', [1, 2], true))).toEqual([
+      'de: expected %#@files@ at position 1, found %1$#@folders@',
+      'de: expected %#@folders@ at position 2, found %2$#@files@',
+    ])
+    // argNums that swap are reported once each, by the argNum check.
+    expect(messages(en, both('In %#@folders@: %#@files@', [2, 1], true))).toEqual([
+      "de [files]: the substitution reads argument 2, but the source's reads argument 1",
+      "de [folders]: the substitution reads argument 1, but the source's reads argument 2",
     ])
   })
 
@@ -1120,6 +1253,69 @@ describe('a substitution that is not all there', () => {
     expect(legacy(format + files('<key>one</key><string/><key>other</key><string/>'))).toEqual([
       'error empty file_count de files / plural.one',
     ])
+  })
+
+  describe('a plural variable with no value type', () => {
+    // Foundation shows "(null)" for every count of a stringsdict variable
+    // without NSStringFormatValueTypeKey, whatever its branches say.
+    const typeless = (en: string, de: string) =>
+      analyze(
+        assembleLegacyCatalogs([
+          { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(en)) },
+          { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(de)) },
+        ]),
+        defaultConfig(),
+      ).issues.map((i) => [i.severity, i.class, i.language, i.message, i.fingerprint])
+    const typed = format + files(forms('%d file', '%d files'))
+    const untyped = (spec: string) => format + files(forms('%d Datei', '%d Dateien'), spec)
+    const reported = (language: string) => [
+      'error',
+      'formatSpecifier',
+      language,
+      `${language} [files]: the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)`,
+      JSON.stringify(['files', 'valueType']),
+    ]
+
+    it('blocks it in a translation, absent or empty', () => {
+      expect(typeless(typed, untyped(''))).toEqual([reported('de')])
+      const empty = '<key>NSStringFormatValueTypeKey</key><string></string>'
+      expect(typeless(typed, untyped(empty))).toEqual([reported('de')])
+    })
+
+    it('blocks it in the source, once', () => {
+      const en = format + files(forms('%d file', '%d files'), '')
+      expect(typeless(en, untyped(''))).toEqual([reported('de'), reported('en')])
+      expect(typeless(en, format + files(forms('%d Datei', '%d Dateien')))).toEqual([reported('en')])
+    })
+
+    it('leaves alone a variable the format string does not use', () => {
+      const unused = '<key>NSStringLocalizedFormatKey</key><string>Dateien</string>'
+      const de = unused + files(forms('%d Datei', '%d Dateien'), '')
+      expect(typeless(typed, de).map((i) => i[3])).toEqual([
+        'de: expected %#@files@ at position 1, found nothing',
+      ])
+    })
+  })
+
+  it('blocks a catalog substitution with no formatSpecifier whose branches use %arg', () => {
+    // xcstringstool copies the source's type but leaves `%arg` as typed, so
+    // German shows "0x1p-1074rg Datei". Written as `%lld` it renders.
+    const de = (one: string, other: string) => ({
+      ...unit('%#@files@'),
+      substitutions: { files: { argNum: 1, ...plural({ one, other }) } },
+    })
+    const issues = (localization: unknown) =>
+      analyzeStrings({ files_k: { extractionState: 'manual', localizations: { en, de: localization } } })
+        .issues.filter((i) => i.class === 'formatSpecifier')
+        .map((i) => [i.severity, i.message, i.fingerprint])
+    expect(issues(de('%arg Datei', '%arg Dateien'))).toEqual([
+      [
+        'error',
+        'de [files]: the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed and it shows as a hex number',
+        JSON.stringify(['files', 'valueType']),
+      ],
+    ])
+    expect(issues(de('eine Datei', '%lld Dateien'))).toEqual([])
   })
 
   it('blocks a dropped substitution that a change makes, in ratchet mode', () => {

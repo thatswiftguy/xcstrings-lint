@@ -10,7 +10,7 @@
  *
  *     %[argnum$][flags][width][.precision][length]conversion
  *     %%                  literal percent
- *     %<anything else>    printed as text, reads no argument (malformed)
+ *     %<anything else>    the % is dropped, reads no argument (malformed)
  *     %[argnum$]#@name@   String Catalog substitution reference
  *     %arg                the substituted argument, inside a substitution branch
  *
@@ -77,8 +77,11 @@ export interface FormatStar {
   position: number
 }
 
-const FLAGS = "-+ #0'"
-const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't', 'Z'] as const
+// Not glibc's `'` grouping flag or `Z` length: Foundation knows neither, and
+// prints `%'d` as `'d` and `%Zd` as `Zd`, reading no argument. Turkish writes
+// `%50'lik` in prose, which is that same `%'`.
+const FLAGS = '-+ #0'
+const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't'] as const
 
 /**
  * Every conversion Foundation reads an argument for. Any other character after
@@ -123,7 +126,6 @@ const WIDTHS: Record<string, WidthClass> = {
   z: 'size',
   t: 'size',
   j: 'intmax',
-  Z: 'size',
 }
 
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9'
@@ -142,9 +144,10 @@ function widthOf(typeClass: TypeClass, length: string | undefined): WidthClass {
 
 /**
  * A `%` that does not start a format specifier, like the look-alike typo
- * `%lI` (capital I for l). Foundation prints it as text and reads no argument
- * for it, so it takes no position -- and every sequential specifier after it
- * reads the argument meant for the one before.
+ * `%lI` (capital I for l). Foundation drops the `%`, prints the rest as text
+ * and reads no argument for it, so it takes no position -- and every
+ * sequential specifier after it reads the argument meant for the one before.
+ * One the string ends inside, like a lone trailing `%`, is dropped whole.
  */
 export interface MalformedSpecifier {
   /** Exact source text, e.g. `%lI`. */
@@ -171,6 +174,23 @@ export interface ScanOptions {
    * that is never formatted; see `isFormatString`.
    */
   literalPercents?: boolean
+  /**
+   * With `literalPercents`, also read a bare `%` and one conversion letter
+   * that run straight into a word as prose -- German `50%ige` and `100%ig`,
+   * Spanish `50%de`. Right for a translation of a string nothing formats,
+   * which shows it as typed. Not for deciding whether a string is formatted:
+   * `%dh %dm` would read as prose.
+   */
+  wordSuffixes?: boolean
+  /**
+   * The String Catalog substitutions the string names. xcstringstool writes
+   * an unpositioned `%#@photos@` as `%<argNum>$#@photos@`, so it reads the
+   * argument its substitution declares and the next plain specifier still
+   * reads the next argument in turn: `%#@photos@ von %@` with argNum 2 is
+   * "5 Fotos von Anna". Only a catalog has argNum; a stringsdict reads an
+   * unpositioned `%#@name@` as the next argument, like any other specifier.
+   */
+  substitutions?: Record<string, { argNum?: number }> | undefined
 }
 
 /**
@@ -195,7 +215,12 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
 
     const start = i
     i++
-    if (i >= value.length) break
+    // A `%` the string ends in is dropped, as a `%)` would print `)`:
+    // "Akku bei %lld%" shows "Akku bei 42".
+    if (i >= value.length) {
+      malformed.push({ raw: '%', offset: start, position: implicit + 1 })
+      break
+    }
 
     // %% -- a literal percent, not an argument.
     if (value[i] === '%') {
@@ -231,11 +256,13 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
       if (close !== -1) {
         const name = value.slice(i + 2, close)
         i = close + 1
+        // A position written out wins: xcstringstool keeps `%1$#@photos@`.
+        const at = position ?? declaredArgument(options.substitutions, name)
         specifiers.push({
           kind: 'substitution',
           raw: value.slice(start, i),
-          position: position ?? ++implicit,
-          explicitPosition: position !== undefined,
+          position: at ?? ++implicit,
+          explicitPosition: at !== undefined,
           offset: start,
           substitutionName: name,
         })
@@ -296,12 +323,17 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
         i += modifier.length
       }
     }
-    if (conversion === undefined) break
+    // The string ran out before a conversion -- `%lld%.`, `50 % ` -- and
+    // Foundation shows none of it.
+    if (conversion === undefined) {
+      malformed.push({ raw: value.slice(start), offset: start, position: position ?? implicit + 1 })
+      break
+    }
 
     const typeClass = TYPE_CLASSES[conversion]
     if (typeClass === undefined) {
-      // Printed as text, reading nothing -- not even for a `*` -- so the
-      // sequential count does not move.
+      // The `%` is dropped and the rest printed as text, reading nothing --
+      // not even for a `*` -- so the sequential count does not move.
       malformed.push({
         raw: value.slice(start, i),
         offset: start,
@@ -313,7 +345,14 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
     // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
     // Neither Swift nor Xcode ever writes that flag, so in a string nothing
     // formats it is prose: skip just the `%` and read on from there.
-    if (options.literalPercents && position === undefined && flags.includes(' ')) {
+    // `50%ige` scans as `%i` with a word after it. A placeholder someone
+    // means has a length (`%lld`), a position, or no letter straight after.
+    const suffix =
+      options.wordSuffixes === true &&
+      i === start + 2 &&
+      /[A-Za-z]/.test(conversion) &&
+      /\p{L}/u.test(value[i] ?? '')
+    if (options.literalPercents && position === undefined && (flags.includes(' ') || suffix)) {
       i = start + 1
       continue
     }
@@ -342,6 +381,16 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
   return { specifiers, malformed }
 }
 
+/** The argument a substitution's argNum names, when it names a usable one. */
+function declaredArgument(
+  substitutions: ScanOptions['substitutions'],
+  name: string,
+): number | undefined {
+  if (!substitutions || !Object.hasOwn(substitutions, name)) return undefined
+  const argNum = substitutions[name]?.argNum
+  return argNum !== undefined && Number.isInteger(argNum) && argNum >= 1 ? argNum : undefined
+}
+
 /** Every specifier in `value` that reads an argument. */
 export function parseFormatSpecifiers(value: string, options: ScanOptions = {}): FormatSpecifier[] {
   return scanFormatSpecifiers(value, options).specifiers
@@ -360,13 +409,18 @@ export function parseFormatSpecifiers(value: string, options: ScanOptions = {}):
  *
  * Known gap: with no space, `100%complete` and `50%off` still read as `%c`
  * and `%o`, because `%d` with no space before the next word is a real
- * specifier too.
+ * specifier too -- `%dh %dm`. A translation of a string this says is not
+ * formatted is read more leniently; see `ScanOptions.wordSuffixes`.
  */
 export function isFormatString(value: string): boolean {
   return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0
 }
 
-export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed'
+/**
+ * `substitution`: a `%#@name@` at an argument its source counterpart does not
+ * read, though the type there matches -- it shows another argument's count.
+ */
+export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed' | 'substitution'
 
 export interface FormatMismatch {
   kind: MismatchKind
@@ -383,10 +437,16 @@ export interface FormatMismatch {
   message: string
 }
 
+/** What a `%#@name@` needs from its substitution: its type, and in a catalog its argument. */
+export type SubstitutionTable = Record<string, { formatSpecifier?: string; argNum?: number }>
+
 export interface FormatComparisonOptions {
-  /** Substitution tables, used to resolve `%#@name@` down to a real conversion. */
-  sourceSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
-  targetSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
+  /**
+   * Substitution tables, used to resolve `%#@name@` down to a real conversion
+   * at the argument it reads; see `ScanOptions.substitutions`.
+   */
+  sourceSubstitutions?: SubstitutionTable | undefined
+  targetSubstitutions?: SubstitutionTable | undefined
   /**
    * Whether the strings are formatted with arguments at runtime. Defaults to
    * `isFormatString(source)`. Pass it when that depends on more than this one
@@ -402,6 +462,12 @@ export interface FormatComparisonOptions {
    */
   sourceArgument?: string | undefined
   targetArgument?: string | undefined
+  /**
+   * For each of the translation's substitutions, the source substitution it
+   * translates, when a translator renamed a stringsdict variable. Any other
+   * is held to the source's of the same name.
+   */
+  substitutionSources?: ReadonlyMap<string, string> | undefined
 }
 
 interface Resolved {
@@ -409,6 +475,21 @@ interface Resolved {
   typeClass: TypeClass
   width: WidthClass
   display: string
+  /** For a `%#@name@` or `%arg`, the conversion its declaration names: `lld`. */
+  declared?: string
+}
+
+/**
+ * How to name the two sides of a type or width mismatch. A substitution
+ * retyped in the translation reads `%#@photos@` on both, so each is named
+ * with its declared type -- "expected %#@photos@ (%lld) ..., found
+ * %#@photos@ (%@)" -- or the message names no difference at all.
+ */
+function spellings(reference: Resolved, occurrence: Resolved): [string, string] {
+  if (reference.display !== occurrence.display) return [reference.display, occurrence.display]
+  const typed = ({ display, declared }: Resolved): string =>
+    declared === undefined ? display : `${display} (%${declared})`
+  return [typed(reference), typed(occurrence)]
 }
 
 /**
@@ -417,7 +498,7 @@ interface Resolved {
  */
 function resolve(
   specifier: FormatSpecifier,
-  substitutions: Record<string, { formatSpecifier?: string }> | undefined,
+  substitutions: SubstitutionTable | undefined,
   argument: string | undefined,
 ): Resolved {
   if (specifier.kind === 'substitution' || specifier.kind === 'argument') {
@@ -433,6 +514,7 @@ function resolve(
           typeClass: parsed.typeClass ?? 'unknown',
           width: parsed.width ?? 'default',
           display: specifier.raw,
+          declared,
         }
       }
     }
@@ -455,7 +537,7 @@ function resolve(
  */
 function byPosition(
   specifiers: FormatSpecifier[],
-  substitutions: Record<string, { formatSpecifier?: string }> | undefined,
+  substitutions: SubstitutionTable | undefined,
   argument?: string,
 ): Map<number, Resolved[]> {
   const map = new Map<number, Resolved[]>()
@@ -525,7 +607,7 @@ function malformedIn(source: FormatScan, target: FormatScan): FormatMismatch[] {
       severity: 'error',
       position: token.position,
       found: token.raw,
-      message: `found ${token.raw}, which is not a format specifier: it prints as text and reads no argument`,
+      message: `found ${token.raw}, which is not a format specifier: Foundation drops the % and reads no argument`,
     })
   }
   return out
@@ -546,12 +628,44 @@ export function compareFormatSpecifiers(
   // which the source decides: a translator's unescaped `% d` in a formatted
   // string reads an argument that was never passed.
   const formatted = options.formatted ?? isFormatString(source)
-  const scanOptions = { literalPercents: !formatted }
-  const sourceScan = scanFormatSpecifiers(source, scanOptions)
-  const targetScan = scanFormatSpecifiers(target, scanOptions)
   const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options
+  const prose = !formatted
+  const sourceScan = scanFormatSpecifiers(source, {
+    literalPercents: prose,
+    wordSuffixes: prose,
+    substitutions: sourceSubstitutions,
+  })
+  const targetScan = scanFormatSpecifiers(target, {
+    literalPercents: prose,
+    wordSuffixes: prose,
+    substitutions: targetSubstitutions,
+  })
   const sourceMap = byPosition(sourceScan.specifiers, sourceSubstitutions, sourceArgument)
   const targetMap = byPosition(targetScan.specifiers, targetSubstitutions, targetArgument)
+
+  // The arguments each source substitution reads, by name.
+  const sourceReads = new Map<string, number[]>()
+  for (const { kind, substitutionName: name, position } of sourceScan.specifiers) {
+    if (kind !== 'substitution' || name === undefined) continue
+    sourceReads.set(name, [...(sourceReads.get(name) ?? []), position])
+  }
+  /**
+   * Whether a translation's `%#@name@` stands at an argument the source
+   * substitution it translates does not read. Two variables of one type
+   * swapped without positions pass the type check, and each shows the
+   * other's count -- "In 1 Ordner: 5 Dateien" for 1 file in 5 folders.
+   */
+  const readsAnother = (occurrence: Resolved, position: number): boolean => {
+    const name = occurrence.specifier.substitutionName
+    if (occurrence.specifier.kind !== 'substitution' || name === undefined) return false
+    const from = options.substitutionSources?.get(name) ?? name
+    const reads = sourceReads.get(from)
+    if (reads === undefined || reads.includes(position)) return false
+    // Two argNums that differ are the rule's argNum check to report.
+    const argNum = targetSubstitutions?.[name]?.argNum
+    const sourceArgNum = sourceSubstitutions?.[from]?.argNum
+    return argNum === undefined || sourceArgNum === undefined || argNum === sourceArgNum
+  }
 
   // Reported first because it explains the shifted positions that follow.
   const mismatches: FormatMismatch[] = formatted ? malformedIn(sourceScan, targetScan) : []
@@ -584,40 +698,61 @@ export function compareFormatSpecifiers(
       continue
     }
 
+    if (!expected || !found) continue
+
     const expectation = expectationFor(sourceMap.get(position) ?? [])
-    if (!expectation) continue
-    const { reference, widthKnown } = expectation
+    const occurrences = targetMap.get(position) ?? []
 
     // An unknown type in the translation is an unresolved substitution or
     // `%arg`; do not invent a mismatch we cannot stand behind.
-    const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown')
+    const comparable = occurrences.filter((o) => o.typeClass !== 'unknown')
 
-    const wrongType = distinctByDisplay(
-      comparable.filter((o) => o.typeClass !== reference.typeClass),
-    )
-    for (const occurrence of wrongType) {
+    if (expectation) {
+      const { reference } = expectation
+      const wrongType = distinctByDisplay(
+        comparable.filter((o) => o.typeClass !== reference.typeClass),
+      )
+      for (const occurrence of wrongType) {
+        const [want, got] = spellings(reference, occurrence)
+        mismatches.push({
+          kind: 'type',
+          severity: 'error',
+          position,
+          expected: want,
+          found: got,
+          message: `expected ${want} at position ${position}, found ${got}`,
+        })
+      }
+      // A crash at this position outranks anything else at the same one.
+      if (wrongType.length > 0) continue
+    }
+
+    const swapped = distinctByDisplay(occurrences.filter((o) => readsAnother(o, position)))
+    for (const occurrence of swapped) {
       mismatches.push({
-        kind: 'type',
+        kind: 'substitution',
         severity: 'error',
         position,
-        expected: reference.display,
+        expected: expected.display,
         found: occurrence.display,
-        message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
+        message: `expected ${expected.display} at position ${position}, found ${occurrence.display}`,
       })
     }
-    // A crash at this position outranks a width change at the same one.
-    if (wrongType.length > 0 || !widthKnown) continue
+    // A count shown in the wrong place outranks a width change.
+    if (swapped.length > 0 || !expectation?.widthKnown) continue
+    const { reference } = expectation
 
     for (const occurrence of distinctByDisplay(
       comparable.filter((o) => o.width !== reference.width),
     )) {
+      const [want, got] = spellings(reference, occurrence)
       mismatches.push({
         kind: 'width',
         severity: 'warn',
         position,
-        expected: reference.display,
-        found: occurrence.display,
-        message: `expected ${reference.display} at position ${position}, found ${occurrence.display} (same type, different width)`,
+        expected: want,
+        found: got,
+        message: `expected ${want} at position ${position}, found ${got} (same type, different width)`,
       })
     }
   }

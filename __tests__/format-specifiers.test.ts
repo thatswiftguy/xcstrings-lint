@@ -62,6 +62,10 @@ describe('tokenising', () => {
 
   it('does not treat a trailing lone %% as a specifier', () => {
     expect(raws('discount %')).toEqual([])
+    // It reads nothing, and Foundation drops it.
+    expect(scanFormatSpecifiers('discount %').malformed).toEqual([
+      { raw: '%', offset: 9, position: 1 },
+    ])
   })
 })
 
@@ -79,6 +83,96 @@ describe('String Catalog extensions', () => {
     const parsed = parseFormatSpecifiers('%#@count@')
     expect(parsed[0]!.substitutionName).toBe('count')
     expect(parsed[0]!.explicitPosition).toBe(false)
+  })
+
+  it('reads an unpositioned %#@name@ at the argument its substitution declares', () => {
+    // xcstringstool writes `%#@photos@ von %@` with argNum 2 as
+    // `%2$#@photos@ von %@`: positioned, so the %@ still reads argument 1.
+    const at = (value: string, argNum?: number) =>
+      parseFormatSpecifiers(value, { substitutions: { photos: { argNum } } }).map((f) => [
+        f.raw,
+        f.position,
+        f.explicitPosition,
+      ])
+    expect(at('%#@photos@ von %@', 2)).toEqual([
+      ['%#@photos@', 2, true],
+      ['%@', 1, false],
+    ])
+    expect(at('%#@photos@ von %@', 1)).toEqual([
+      ['%#@photos@', 1, true],
+      ['%@', 1, false],
+    ])
+    // With no argNum -- and in a stringsdict, which has none -- it reads the
+    // next argument, and a position written out wins over argNum.
+    expect(at('%#@photos@ von %@')).toEqual([
+      ['%#@photos@', 1, false],
+      ['%@', 2, false],
+    ])
+    expect(at('%1$#@photos@ by %@', 2)).toEqual([
+      ['%1$#@photos@', 1, true],
+      ['%@', 1, false],
+    ])
+  })
+
+  it('compares an unpositioned %#@name@ at the argument it reads', () => {
+    const photos = (argNum: number) => ({ photos: { argNum, formatSpecifier: 'lld' } })
+    const compare = (source: string, target: string, argNum: number) =>
+      compareFormatSpecifiers(source, target, {
+        sourceSubstitutions: photos(argNum),
+        targetSubstitutions: photos(argNum),
+      })
+    // Compiled, de reads "%2$#@photos@ von %@": "5 Fotos von Anna".
+    expect(compare('%@ has %#@photos@', '%#@photos@ von %@', 2)).toEqual([])
+    expect(compare('%@ has %#@photos@', '%#@photos@枚の写真（%@）', 2)).toEqual([])
+    // Compiled, de reads "%1$#@photos@ von %@", and its %@ reads the Int.
+    expect(compare('%1$#@photos@ by %2$@', '%#@photos@ von %@', 1)).toEqual([
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%1$#@photos@', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2, expected: '%2$@' }),
+    ])
+  })
+
+  it('reports two substitutions of one type that swap arguments', () => {
+    // A stringsdict "In %#@folders@: %#@files@" reads folders from the files
+    // count: "In 1 Ordner: 5 Dateien" for 1 file in 5 folders.
+    const d = { files: { formatSpecifier: 'd' }, folders: { formatSpecifier: 'd' } }
+    const compare = (target: string, options = {}) =>
+      compareFormatSpecifiers('%#@files@ in %#@folders@', target, {
+        sourceSubstitutions: d,
+        targetSubstitutions: d,
+        ...options,
+      })
+    expect(compare('In %#@folders@: %#@files@')).toEqual([
+      expect.objectContaining({
+        kind: 'substitution',
+        severity: 'error',
+        position: 1,
+        message: 'expected %#@files@ at position 1, found %#@folders@',
+      }),
+      expect.objectContaining({ kind: 'substitution', position: 2, found: '%#@files@' }),
+    ])
+    expect(compare('In %2$#@folders@: %1$#@files@')).toEqual([])
+    // Undeclared types do not hide it.
+    expect(compareFormatSpecifiers('%#@a@ %#@b@', '%#@b@ %#@a@').map((m) => m.kind)).toEqual([
+      'substitution',
+      'substitution',
+    ])
+    // A variable the translator renamed is held to the one it translates.
+    const renamed = new Map([
+      ['ordner', 'folders'],
+      ['dateien', 'files'],
+    ])
+    expect(compare('In %#@ordner@: %#@dateien@', { substitutionSources: renamed })).toHaveLength(2)
+    expect(compare('In %2$#@ordner@: %1$#@dateien@', { substitutionSources: renamed })).toEqual([])
+  })
+
+  it('leaves a substitution whose argNum differs to the argNum check', () => {
+    // xcstringstool compiles each to its argNum, which the rule compares.
+    expect(
+      compareFormatSpecifiers('%#@files@ in %#@folders@', 'In %#@folders@: %#@files@', {
+        sourceSubstitutions: { files: { argNum: 1 }, folders: { argNum: 2 } },
+        targetSubstitutions: { files: { argNum: 2 }, folders: { argNum: 1 } },
+      }),
+    ).toEqual([])
   })
 
   it('reads %arg as the substituted argument, not as %a followed by "rg"', () => {
@@ -170,6 +264,37 @@ describe('comparison', () => {
     ).toEqual([])
   })
 
+  it('names the declared types when the two tokens read the same', () => {
+    const files = (formatSpecifier: string) => ({ files: { formatSpecifier } })
+    expect(
+      compareFormatSpecifiers('%#@files@', '%#@files@', {
+        sourceSubstitutions: files('lld'),
+        targetSubstitutions: files('@'),
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        kind: 'type',
+        message: 'expected %#@files@ (%lld) at position 1, found %#@files@ (%@)',
+      }),
+    ])
+    expect(
+      compareFormatSpecifiers('%arg files', '%arg Dateien', {
+        sourceArgument: 'lld',
+        targetArgument: 'd',
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        kind: 'width',
+        message: 'expected %arg (%lld) at position 1, found %arg (%d) (same type, different width)',
+      }),
+    ])
+    // Different tokens say it already.
+    expect(
+      compareFormatSpecifiers('%#@files@', '%@ Dateien', { sourceSubstitutions: files('lld') })[0]!
+        .message,
+    ).toBe('expected %#@files@ at position 1, found %@')
+  })
+
   it('says nothing about strings with no specifiers', () => {
     expect(compareFormatSpecifiers('Hello', 'Hallo')).toEqual([])
   })
@@ -196,7 +321,7 @@ describe('a % that is not a format specifier', () => {
         kind: 'malformed',
         severity: 'error',
         found: '%lI',
-        message: 'found %lI, which is not a format specifier: it prints as text and reads no argument',
+        message: 'found %lI, which is not a format specifier: Foundation drops the % and reads no argument',
       }),
       expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
       expect.objectContaining({ kind: 'missing', position: 2 }),
@@ -235,6 +360,37 @@ describe('a % that is not a format specifier', () => {
     expect(compareFormatSpecifiers('%lld', '%l l d')).toEqual([])
   })
 
+  it('reports a % at the end of a formatted string, which Foundation drops', () => {
+    // "Akku bei %lld%" shows "Akku bei 42", the same loss as `%)` mid-string.
+    expect(compareFormatSpecifiers('Battery at %lld%%', 'Akku bei %lld%')).toEqual([
+      expect.objectContaining({
+        kind: 'malformed',
+        severity: 'error',
+        found: '%',
+        message: 'found %, which is not a format specifier: Foundation drops the % and reads no argument',
+      }),
+    ])
+    expect(compareFormatSpecifiers('Battery at %lld%%', 'Batterie à %lld %')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%', position: 2 }),
+    ])
+    // So does one that runs out of string before its conversion.
+    expect(compareFormatSpecifiers('%lld%% done.', '%lld%.')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%.' }),
+    ])
+    expect(compareFormatSpecifiers('%lld%%', '%lld %5')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%5' }),
+    ])
+    expect(compareFormatSpecifiers('%lld%% done.', '%lld%.')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%.' }),
+    ])
+    expect(compareFormatSpecifiers('%lld', '%lld %1$')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%1$', position: 1 }),
+    ])
+    // A string nothing formats shows it, and a slip the source makes is its own.
+    expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu 50%')).toEqual([])
+    expect(compareFormatSpecifiers('Battery at %lld%', 'Akku bei %lld%')).toEqual([])
+  })
+
   it('does not report a slip the source makes too', () => {
     expect(compareFormatSpecifiers('%lld: 100% Bio', '%lld: 100% Bio')).toEqual([])
   })
@@ -247,6 +403,27 @@ describe('a % that is not a format specifier', () => {
 
   it('counts %P as reading an argument, as Foundation does', () => {
     expect(parseFormatSpecifiers('%P %@').map((f) => f.position)).toEqual([1, 2])
+  })
+
+  it("reads no argument for a ' flag or a Z length, which Foundation does not know", () => {
+    // String(format: "%'d|%lld", n, n) prints "'d|1234567", and "%Zd|%lld"
+    // prints "Zd|1234567": both are glibc's, and Foundation shows them as
+    // text. So the %@ after `%'lld` reads the Int and crashes.
+    expect(compareFormatSpecifiers('%lld steps by %@', "%'lld Schritte von %@")).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: "%'" }),
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2 }),
+    ])
+    expect(compareFormatSpecifiers('%lld steps by %@', '%Zd Schritte von %@')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%Z' }),
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2 }),
+    ])
+    expect(scanFormatSpecifiers("%10'd|%1$'d|%-'d").malformed.map((m) => m.raw)).toEqual([
+      "%10'",
+      "%1$'",
+      "%-'",
+    ])
   })
 })
 
@@ -292,10 +469,47 @@ describe('a literal percent sign in a string nothing formats', () => {
     )
   })
 
+  it('accepts Turkish, which joins a suffix to the number with an apostrophe', () => {
+    // Shown exactly as written: nothing formats these strings.
+    expect(compareFormatSpecifiers('More than 10% faster', "%10'dan daha hızlı")).toEqual([])
+    expect(compareFormatSpecifiers('A 50% discount', "%50'lik indirim")).toEqual([])
+    expect(compareFormatSpecifiers('Up to 70% off', "%70'e varan indirim")).toEqual([])
+    expect(compareFormatSpecifiers('Half (50%) of it', "Bunun %50'si")).toEqual([])
+  })
+
+  it('accepts German, which runs the % into a suffix', () => {
+    // Duden spells it `50%ig`; nothing formats the string, so it shows as is.
+    expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu 50%iger Rabatt')).toEqual([])
+    expect(compareFormatSpecifiers('100% secure', '100%ige Sicherheit')).toEqual([])
+    expect(compareFormatSpecifiers('Fully secure', '100%ig sicher')).toEqual([])
+    expect(compareFormatSpecifiers('Up to 50% off', 'Hasta 50%de descuento')).toEqual([])
+  })
+
   it('still reports a real specifier a translation invents', () => {
     expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu %@ Rabatt')).toEqual([
       expect.objectContaining({ kind: 'extra', position: 1, found: '%@' }),
     ])
+    // A placeholder, not a suffix: it has a length, a position, or no word after it.
+    for (const [target, found] of [
+      ['%@s Rabatt', '%@'],
+      ['%lldx Rabatt', '%lld'],
+      ['%1$dx Rabatt', '%1$d'],
+      ['%d Rabatt', '%d'],
+      ['Rabatt: %d', '%d'],
+    ]) {
+      expect(compareFormatSpecifiers('Discount', target!), target).toEqual([
+        expect.objectContaining({ kind: 'extra', position: 1, found }),
+      ])
+    }
+  })
+
+  it('still reads a % run into a word as an argument in a string that is formatted', () => {
+    expect(compareFormatSpecifiers('%lld%% off', '%lld %ige Ermäßigung')).toEqual([
+      expect.objectContaining({ kind: 'extra', position: 2, found: '%i' }),
+    ])
+    // And whether the source is formatted is still read strictly: `%dh %dm`
+    // is a duration with two arguments, not prose.
+    expect(isFormatString('%dh %dm')).toBe(true)
   })
 
   it('still reads `% d` as an argument in a string that is formatted', () => {
@@ -534,8 +748,39 @@ describe('through the whole check', () => {
     expect(issues.length).toBeGreaterThan(0)
     expect(issues.every((issue) => issue.severity === 'error')).toBe(true)
     expect(issues[0]!.message).toBe(
-      'de: found %lI, which is not a format specifier: it prints as text and reads no argument',
+      'de: found %lI, which is not a format specifier: Foundation drops the % and reads no argument',
     )
+  })
+
+  it("blocks a ' that Foundation shows as text, and passes Turkish prose that has one", () => {
+    const issues = formatIssues({
+      '%lld steps by %@': { localizations: { de: unit("%'lld Schritte von %@") } },
+      'More than 10% faster': { localizations: { tr: unit("%10'dan daha hızlı") } },
+      'A 50% discount': { localizations: { tr: unit("%50'lik indirim") } },
+    })
+    expect(issues.map((issue) => [issue.key, issue.severity, issue.message])).toEqual([
+      ['%lld steps by %@', 'error', expect.stringMatching(/^de: found %', which is not a format specifier/)],
+      ['%lld steps by %@', 'error', 'de: expected %lld at position 1, found %@'],
+      ['%lld steps by %@', 'error', 'de: expected %@ at position 2, found nothing'],
+    ])
+  })
+
+  it('blocks a %% written back as a lone % at the end, which Foundation drops', () => {
+    const issues = formatIssues({
+      'Battery at %lld%%': {
+        localizations: {
+          de: unit('Akku bei %lld%'),
+          fr: unit('Batterie à %lld %'),
+          es: unit('Batería al %lld%)'),
+          it: unit('Batteria al %lld%%'),
+        },
+      },
+    })
+    expect(issues.map((issue) => `${issue.severity} ${issue.message}`)).toEqual([
+      'error de: found %, which is not a format specifier: Foundation drops the % and reads no argument',
+      'error es: found %), which is not a format specifier: Foundation drops the % and reads no argument',
+      'error fr: found %, which is not a format specifier: Foundation drops the % and reads no argument',
+    ])
   })
 
   it('passes translations of a string with a literal percent sign', () => {
@@ -544,6 +789,8 @@ describe('through the whole check', () => {
       'Up to 50% off': {
         localizations: { de: unit('Bis zu 50 % Rabatt'), ru: unit('Скидка до 50%') },
       },
+      'Save 50% now': { localizations: { de: unit('Jetzt 50%ige Ersparnis') } },
+      'Fully secure': { localizations: { de: unit('100%ig sicher') } },
       sale_banner: {
         localizations: {
           en: unit('Save 50% today'),
