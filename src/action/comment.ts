@@ -28,6 +28,8 @@ export interface PostCommentOptions {
  * under review, so it degrades to a notice and the annotations and job summary
  * carry the result. Switching to `pull_request_target` to get a writable token
  * would run untrusted code with secrets, which is not a trade worth making.
+ * The same 403 on a pull request from the repository itself means the workflow
+ * lacks `pull-requests: write`, which its author can fix, so that one warns.
  */
 export async function postComment(body: string, options: PostCommentOptions): Promise<void> {
   const context = options.context ?? github.context
@@ -68,15 +70,37 @@ export async function postComment(body: string, options: PostCommentOptions): Pr
     }
   } catch (error) {
     const status = (error as { status?: number }).status
-    if (status === 403 || status === 404) {
+    const message = error instanceof Error ? error.message : String(error)
+    if ((status === 403 || status === 404) && fromFork(context)) {
       log.info(
-        'Cannot comment on this pull request (the token is read-only, which is normal for ' +
-          'forks). Results are in the annotations and the job summary.',
+        'Cannot comment on a pull request from a fork: GitHub gives its workflow a read-only ' +
+          'token. Results are in the annotations and the job summary.',
       )
       return
     }
-    log.warning(`Could not post the comment: ${(error as Error).message}`)
+    if (status === 403 || status === 404) {
+      // Not a fork, so the workflow was not given the permission. Since 2023
+      // that is GitHub's default for new repositories and organisations.
+      log.warning(
+        `Could not post the PR comment (HTTP ${status}: ${message}). Give the workflow ` +
+          '"permissions: pull-requests: write"; the default GITHUB_TOKEN is read-only in many ' +
+          'repositories. Results are in the annotations and the job summary.',
+      )
+      return
+    }
+    log.warning(`Could not post the comment: ${message}`)
   }
+}
+
+/**
+ * Whether the PR comes from another repository. A fork that has since been
+ * deleted arrives with a null head repo, and is still a fork.
+ */
+function fromFork(context: CommentContext): boolean {
+  const head: unknown = context.payload.pull_request?.head?.repo?.full_name
+  const base = context.payload.repository?.full_name
+  if (typeof head !== 'string' || typeof base !== 'string') return true
+  return head.toLowerCase() !== base.toLowerCase()
 }
 
 type Author = { login: string; type: string } | null | undefined

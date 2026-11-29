@@ -172,6 +172,24 @@ describe('postComment', () => {
     expect(log.infos.join('\n')).toMatch(/fork/)
   })
 
+  it('treats a deleted fork, whose head repo is null, as a fork', async () => {
+    const { log } = await post(report('passed'), { refuse: { [CREATE]: 403 } }, { context: prContext(null) })
+    expect(log.warnings).toEqual([])
+    expect(log.infos.join('\n')).toMatch(/fork/)
+  })
+
+  it.each([
+    ['creating the comment', CREATE, 403],
+    ['listing comments', LIST, 404],
+  ])('warns on a same-repo PR refused when %s: the workflow lacks the permission', async (_, call, status) => {
+    const { log } = await post(report('passed'), { refuse: { [call]: status } })
+    expect(log.infos.join('\n')).not.toMatch(/fork/)
+    expect(log.warnings).toHaveLength(1)
+    expect(log.warnings[0]).toContain('pull-requests: write')
+    expect(log.warnings[0]).toContain('Resource not accessible by integration')
+    expect(log.warnings[0]).toContain(`HTTP ${status}`)
+  })
+
   it('warns, and does not throw, on any other API error', async () => {
     const { log } = await post(report('passed'), { refuse: { [LIST]: 500 } })
     expect(log.warnings.join('\n')).toMatch(/Could not post the comment/)
