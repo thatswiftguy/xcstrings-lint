@@ -247,14 +247,18 @@ function madeWorse(
     const kept = stillUntranslated.get(pair)
     if (kept === undefined || severity > kept.rank) continue
     const left = texts(kept.issue)
-    const branch = mismatchBranch(issue)
+    const branch = issueBranch(issue)
     const emptied = branch !== undefined && !left.some((leaf) => leafLabel(leaf) === branch)
     if (left.length === 0 || emptied) worse.add(issue)
   }
   return worse
 }
 
-/** The strings with text in them at head, for the pair an issue is on. */
+/**
+ * The translated strings at head, for the pair an issue is on. An untranslated
+ * `new` placeholder is no text kept: a branch reset to one lost its problems
+ * with its translation.
+ */
 function headTexts(head: AnalysisResult): (issue: Issue) => Leaf[] {
   const entries = new Map<string, Map<string, CatalogEntry>>()
   for (const catalog of head.catalogs) {
@@ -265,7 +269,25 @@ function headTexts(head: AnalysisResult): (issue: Issue) => Leaf[] {
   return (issue) => {
     const entry = entries.get(issue.catalog)?.get(issue.key)
     if (entry === undefined || issue.language === undefined) return []
-    return localizationLeaves(entry, issue.language).filter((leaf) => leaf.unit.value !== '')
+    return localizationLeaves(entry, issue.language).filter(
+      (leaf) => leaf.unit.value !== '' && leaf.unit.state !== 'new',
+    )
+  }
+}
+
+/**
+ * The branch an issue is in, when its fingerprint says: a format mismatch's
+ * and a copy of the source's. Undefined for any other issue.
+ */
+function issueBranch(issue: Issue): string | undefined {
+  if (issue.class !== 'identicalToSource') return mismatchBranch(issue)
+  const [label] = parts(issue.fingerprint)
+  if (label === undefined) return undefined
+  try {
+    const parsed: unknown = JSON.parse(label)
+    return typeof parsed === 'string' ? parsed : undefined
+  } catch {
+    return undefined
   }
 }
 

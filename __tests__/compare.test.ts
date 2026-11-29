@@ -405,6 +405,46 @@ describe('a change that makes an existing problem worse', () => {
       expect(input.fixed).toEqual([])
     })
 
+    it('credits nothing in a branch reset to an untranslated placeholder', () => {
+      // A placeholder Xcode wrote is no translation kept.
+      const input = ratchet({
+        base: files({ de: partial }),
+        head: files({ de: branches({ one: unit('%lld file', 'new'), other: unit('%lld files', 'new') }) }),
+      })
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed).toEqual([])
+    })
+
+    const copies = parseConfig('identicalToSource: warn\n')
+
+    it('credits no copy of the source in a branch it removes', () => {
+      // `one` pasted from English, removed; few and many keep their Russian.
+      const ru = (one: Record<string, ReturnType<typeof unit>>) =>
+        branches({
+          ...one,
+          few: unit('%lld файла'),
+          many: unit('%lld файлов'),
+          other: unit('', 'new'),
+        })
+      const input = ratchet(
+        { base: files({ ru: ru({ one: unit('%lld file') }) }), head: files({ ru: ru({}) }) },
+        copies,
+      )
+      expect(input.fixed).toEqual([])
+    })
+
+    it('still credits a copy of the source translated in a branch that keeps its text', () => {
+      const de = (one: string) => branches({ one: unit(one), other: unit('%lld files', 'new') })
+      const input = ratchet(
+        { base: files({ de: de('%lld file') }), head: files({ de: de('%lld Datei') }) },
+        copies,
+      )
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed.map((issue) => issue.message)).toEqual([
+        'de [plural.one] is identical to the en source string',
+      ])
+    })
+
     it('still credits a fix in a branch that keeps its text', () => {
       const input = ratchet({
         base: files({ de: partial }),

@@ -46,6 +46,9 @@ export const identicalToSourceRule: Rule = {
             loc: leaf.loc,
             message: `${pair.language}${where} is identical to the ${assessment.sourceLanguage} source string`,
             detail: `both say ${JSON.stringify(leaf.unit.value)}`,
+            // The branch, so the ratchet tells two copies on one pair apart
+            // and knows which went with a branch the change removed.
+            fingerprint: JSON.stringify([label]),
           })
         }
       }
