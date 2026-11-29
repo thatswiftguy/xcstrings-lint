@@ -79,6 +79,8 @@ function readThreshold(get: InputReader): number {
 export interface BaseRefSource {
   /** `payload.pull_request.base.ref`, when the event has one. */
   pullRequestBase?: unknown
+  /** `payload.pull_request.base.sha`: the base tip the event's merge commit was built on. */
+  pullRequestBaseSha?: unknown
   /** `$GITHUB_BASE_REF`. */
   environment?: unknown
   /** `payload.merge_group.base_ref`, e.g. `refs/heads/main`. */
@@ -102,7 +104,10 @@ export interface BaseRefSource {
  */
 export function detectBaseRef(source: BaseRefSource): BaseTarget | undefined {
   const pullRequestBranch = text(source.pullRequestBase) ?? text(source.environment)
-  if (pullRequestBranch) return { branch: pullRequestBranch }
+  if (pullRequestBranch) {
+    const mergeParent = commitId(source.pullRequestBaseSha)
+    return { branch: pullRequestBranch, ...(mergeParent ? { mergeParent } : {}) }
+  }
 
   const mergeGroupBranch = text(source.mergeGroupBase)?.replace(/^refs\/heads\//, '')
   const mergeGroupCommit = commitId(source.mergeGroupBaseSha)

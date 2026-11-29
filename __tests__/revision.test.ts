@@ -120,6 +120,130 @@ describe('a push compares against the commit it replaced', () => {
   })
 })
 
+describe('a pull request in a shallow clone', () => {
+  const both = (en: string, de: string) => ({
+    localizations: { en: unit('translated', en), de: unit('translated', de) },
+  })
+  const enOnly = (en: string) => ({ localizations: { en: unit('translated', en) } })
+
+  interface Origin {
+    root: string
+    origin: string
+    /** main's tip when the pull request event fired. */
+    base: string
+    /** The pull request's own commit. */
+    head: string
+    /** refs/pull/1/merge from that event: head merged into `base`. */
+    staleMerge: string
+    /** main's tip now. */
+    moved: string
+    /** The merge commit a fresh event would build, onto `moved`. */
+    freshMerge: string
+  }
+
+  /**
+   * A docs-only pull request whose merge commit was built on main's tip -- and
+   * then main moved on: Goodbye got its German, and Hello lost it.
+   */
+  const withMovedBase = (body: (origin: Origin) => void) =>
+    withTempDir((root) => {
+      const source = join(root, 'source')
+      initRepo(source)
+      for (let i = 0; i < 30; i++) commit(source, { [`docs/${i}.md`]: `${i}\n` })
+      const base = commit(source, {
+        'App/L.xcstrings': catalog({ Hello: both('Hello', 'Hallo'), Goodbye: enOnly('Goodbye') }),
+      })
+      git(source, 'checkout', '--quiet', '-b', 'feature')
+      const head = commit(source, { 'README.md': 'docs only\n' })
+      const mergeInto = (target: string, ref: string): string => {
+        git(source, 'checkout', '--quiet', '--detach', target)
+        git(source, 'merge', '--quiet', '--no-ff', '--no-edit', 'feature')
+        git(source, 'update-ref', ref, 'HEAD')
+        return git(source, 'rev-parse', 'HEAD')
+      }
+      const staleMerge = mergeInto(base, 'refs/pull/1/merge')
+      git(source, 'checkout', '--quiet', 'main')
+      const moved = commit(source, {
+        'App/L.xcstrings': catalog({ Hello: enOnly('Hello'), Goodbye: both('Goodbye', 'Tschüss') }),
+      })
+      const freshMerge = mergeInto(moved, 'refs/pull/2/merge')
+      const origin = join(root, 'origin.git')
+      git(root, 'clone', '--quiet', '--mirror', source, origin)
+      body({ root, origin, base, head, staleMerge, moved, freshMerge })
+    })
+
+  /** A depth-1 checkout of one commit, the way actions/checkout makes it. */
+  const checkout = (origin: Origin, commitId: string): string => {
+    const dir = join(origin.root, `checkout-${commitId.slice(0, 8)}`)
+    initRepo(dir)
+    git(dir, 'remote', 'add', 'origin', `file://${origin.origin}`)
+    git(dir, 'fetch', '--quiet', '--no-tags', '--depth=1', 'origin', `+${commitId}:refs/remotes/pull/checkout`)
+    git(dir, 'checkout', '--quiet', '--detach', commitId)
+    return dir
+  }
+
+  const event = (base: string) =>
+    detectBaseRef({ pullRequestBase: 'main', pullRequestBaseSha: base })
+
+  it('compares a re-run against the base its merge commit was built on', () => {
+    withMovedBase((origin) => {
+      const dir = checkout(origin, origin.staleMerge)
+      const result = run(dir, { mode: 'ratchet', base: event(origin.base), allowFetch: true })
+      // Against main's tip, Goodbye read as new and Hello as fixed by a
+      // pull request that only touched the README.
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.fixed).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Goodbye', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
+      // One commit fetched, not the base branch's whole history.
+      expect(() => git(dir, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main')).toThrow()
+    })
+  })
+
+  it('still compares a fresh run against the current base', () => {
+    withMovedBase((origin) => {
+      const dir = checkout(origin, origin.freshMerge)
+      const result = run(dir, { mode: 'ratchet', base: event(origin.moved), allowFetch: true })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.fixed).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Hello', 'de']])
+    })
+  })
+
+  it('deepens a checkout of the pull request head until it finds the merge base', () => {
+    withMovedBase((origin) => {
+      const dir = checkout(origin, origin.head)
+      const warnings: string[] = []
+      const result = run(dir, {
+        mode: 'ratchet',
+        base: event(origin.moved),
+        allowFetch: true,
+        onWarning: (message) => warnings.push(message),
+      })
+      expect(result.report.baseLabel).toBe(origin.base)
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Goodbye', 'de']])
+      expect(warnings).toEqual([])
+    })
+  })
+
+  it('warns, rather than notes, when it can only compare against the tip', () => {
+    withMovedBase((origin) => {
+      const dir = checkout(origin, origin.head)
+      git(dir, 'fetch', '--quiet', '--no-tags', '--depth=1', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+      const warnings: string[] = []
+      const result = run(dir, {
+        mode: 'ratchet',
+        baseRef: 'main',
+        onWarning: (message) => warnings.push(message),
+      })
+      expect(result.report.baseLabel).toBe('origin/main')
+      expect(warnings).toEqual([expect.stringMatching(/compares against the tip of origin\/main/)])
+      expect(result.notices.join('\n')).not.toMatch(/tip of/)
+    })
+  })
+})
+
 describe('a merge group compares against the commit it was built on', () => {
   const event = (dir: string) =>
     detectBaseRef({

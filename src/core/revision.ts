@@ -355,8 +355,7 @@ function hasCommit(cwd: string, commit: string): boolean {
  */
 function fetchCommit(cwd: string, commit: string): void {
   if (!COMMIT_ID.test(commit)) return
-  const shallow = git(['rev-parse', '--is-shallow-repository'], cwd) === 'true'
-  git(['fetch', '--no-tags', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', commit], cwd)
+  git(['fetch', '--no-tags', '--quiet', ...(isShallow(cwd) ? ['--depth=1'] : []), 'origin', commit], cwd)
 }
 
 /** A full or abbreviated commit id, SHA-1 or SHA-256. Never an option or a refspec. */
@@ -454,6 +453,13 @@ export interface BaseTarget {
    * when this commit cannot be had.
    */
   commit?: string | undefined
+  /**
+   * The base tip a pull request event was computed against
+   * (`pull_request.base.sha`). Used, instead of a merge base, only when HEAD
+   * is the merge commit GitHub built on top of it -- the default checkout of
+   * a pull request.
+   */
+  mergeParent?: string | undefined
 }
 
 export interface BaseRevisionOptions {
@@ -462,6 +468,11 @@ export interface BaseRevisionOptions {
   /** Attempt a fetch when the ref is missing. On in CI, off locally. */
   allowFetch?: boolean
   onNotice?: ((message: string) => void) | undefined
+  /**
+   * For a comparison that is only approximate, which the user should see
+   * rather than find in a log. Falls back to `onNotice`.
+   */
+  onWarning?: ((message: string) => void) | undefined
 }
 
 export interface BaseResolution {
@@ -509,8 +520,35 @@ export function resolveBaseRevision(options: BaseRevisionOptions): BaseResolutio
     )
   }
 
+  // The default checkout of a pull request is the merge commit GitHub built
+  // on the base tip the event names, and that tip *is* the comparison. It is
+  // exact in a depth-1 clone, where no merge base can be found, and still
+  // right on a re-run after the base branch has moved on -- where comparing
+  // against the current tip blamed the base's own changes on this pull
+  // request, and credited it with the base's regressions as fixes.
+  if (base.mergeParent && firstParentOfMerge(cwd) === base.mergeParent.toLowerCase()) {
+    const commit = loadCommit(cwd, base.mergeParent, allowFetch, onNotice)
+    if (commit) return { revision: commit }
+  }
+
   if (!base.branch) return { problem: 'no base to compare against' }
-  return resolveBranch(cwd, base.branch, allowFetch, onNotice)
+  return resolveBranch(cwd, base.branch, allowFetch, onNotice, options.onWarning ?? onNotice)
+}
+
+/**
+ * HEAD's first parent, when HEAD is a merge commit. Read from the raw commit,
+ * because in a shallow clone the parents are grafted away and `HEAD^1` does
+ * not resolve at all.
+ */
+function firstParentOfMerge(cwd: string): string | undefined {
+  const raw = git(['cat-file', 'commit', 'HEAD'], cwd)
+  if (!raw) return undefined
+  const parents: string[] = []
+  for (const line of raw.split('\n')) {
+    if (line === '') break
+    if (line.startsWith('parent ')) parents.push(line.slice('parent '.length).trim().toLowerCase())
+  }
+  return parents.length >= 2 ? parents[0] : undefined
 }
 
 /** A commit by its id, fetching just that commit when the clone lacks it. */
@@ -536,11 +574,15 @@ function abbreviate(commit: string): string {
   return commit.slice(0, 12)
 }
 
+/** How far to deepen a shallow clone, step by step, looking for a merge base. */
+const DEEPEN_STEPS = [50, 250, 1000]
+
 function resolveBranch(
   cwd: string,
   branch: string,
   allowFetch: boolean,
   onNotice: BaseRevisionOptions['onNotice'],
+  onWarning: BaseRevisionOptions['onWarning'],
 ): BaseResolution {
   // Branch names cannot start with a dash; one that does would reach git as
   // an option.
@@ -549,15 +591,20 @@ function resolveBranch(
   const candidates = [`origin/${branch}`, branch, `refs/remotes/origin/${branch}`]
   const verify = (ref: string): boolean =>
     git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], cwd) !== undefined
+  const refspec = `+refs/heads/${branch}:refs/remotes/origin/${branch}`
+  const shallow = isShallow(cwd)
 
   let resolved = candidates.find(verify)
 
   if (!resolved && allowFetch) {
     onNotice?.(`base branch "${branch}" is not in this clone; fetching it`)
-    git(
-      ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
-      cwd,
-    )
+    // In a shallow clone HEAD's own history stops at the graft, so the base
+    // branch's entire history would still not reach a merge base -- it was a
+    // full clone's worth of download for nothing. Fetch a slice, and deepen
+    // both sides together below when that is not enough. A full clone
+    // negotiates against what it has and only transfers what is missing.
+    const depth = shallow ? [`--depth=${DEEPEN_STEPS[0]}`] : []
+    git(['fetch', '--no-tags', '--quiet', ...depth, 'origin', refspec], cwd)
     resolved = candidates.find(verify)
   }
 
@@ -565,14 +612,37 @@ function resolveBranch(
     return { problem: `could not resolve the base branch "${branch}".\n\n${FETCH_DEPTH_HINT}` }
   }
 
-  const mergeBase = git(['merge-base', resolved, 'HEAD'], cwd)
+  let mergeBase = git(['merge-base', resolved, 'HEAD'], cwd)
+  if (!mergeBase && shallow && allowFetch) mergeBase = deepenToMergeBase(cwd, resolved, refspec)
   if (mergeBase) return { revision: mergeBase }
 
-  // Shallow clones often have the branch tip but not enough history to find a
-  // merge base. Comparing against the tip is still far better than nothing.
-  onNotice?.(
-    `no merge base between ${resolved} and HEAD (likely a shallow clone); ` +
-      `comparing against ${resolved} directly. Set fetch-depth: 0 for an exact comparison.`,
+  // Comparing against the tip is still far better than nothing, but it is not
+  // what the report claims, so say so where people look -- not in the log.
+  onWarning?.(
+    `no merge base between ${resolved} and HEAD (likely a shallow clone), so this compares ` +
+      `against the tip of ${resolved}: changes that landed there since this branch forked may ` +
+      'be attributed to it, either way. Set fetch-depth: 0 for an exact comparison.',
   )
   return { revision: resolved }
+}
+
+function isShallow(cwd: string): boolean {
+  return git(['rev-parse', '--is-shallow-repository'], cwd) === 'true'
+}
+
+/**
+ * Deepen a shallow clone a bounded step at a time until HEAD and the base
+ * branch meet. Both sides: the merge base is as far back as the older fork.
+ */
+function deepenToMergeBase(cwd: string, base: string, refspec: string): string | undefined {
+  const head = git(['rev-parse', 'HEAD'], cwd)
+  if (!head) return undefined
+  for (const step of DEEPEN_STEPS) {
+    const fetched = git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', head, refspec], cwd)
+    if (fetched === undefined) return undefined
+    const mergeBase = git(['merge-base', base, 'HEAD'], cwd)
+    if (mergeBase) return mergeBase
+    if (!isShallow(cwd)) return undefined
+  }
+  return undefined
 }

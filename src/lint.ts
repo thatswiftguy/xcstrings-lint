@@ -42,6 +42,11 @@ export interface LintOptions {
   /** Allow a git fetch when the base ref is missing. On in CI, off locally. */
   allowFetch?: boolean
   onNotice?: ((message: string) => void) | undefined
+  /**
+   * For something the reader should see, not just find in the log: a base
+   * comparison that is only approximate. Falls back to `onNotice`.
+   */
+  onWarning?: ((message: string) => void) | undefined
   /** Injected for tests; defaults to loading from disk. */
   config?: ResolvedConfig | undefined
 }
@@ -171,7 +176,8 @@ function resolveBaseline(
     cwd: options.cwd,
     base,
     allowFetch: options.allowFetch ?? false,
-    ...(options.onNotice ? { onNotice: options.onNotice } : {}),
+    onNotice: options.onNotice,
+    onWarning: options.onWarning ?? options.onNotice,
   })
 
   if (!revision) {

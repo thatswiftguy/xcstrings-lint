@@ -24,6 +24,7 @@ async function runAction(): Promise<void> {
     threshold: inputs.threshold,
     base: detectBaseRef({
       pullRequestBase: github.context.payload.pull_request?.base?.ref,
+      pullRequestBaseSha: github.context.payload.pull_request?.base?.sha,
       environment: process.env.GITHUB_BASE_REF,
       mergeGroupBase: github.context.payload.merge_group?.base_ref,
       mergeGroupBaseSha: github.context.payload.merge_group?.base_sha,
@@ -31,6 +32,7 @@ async function runAction(): Promise<void> {
     }),
     allowFetch: true,
     onNotice: (message) => core.info(message),
+    onWarning: (message) => core.warning(message),
   })
 
   if (result.parseErrors.length > 0) {

@@ -84,6 +84,17 @@ describe('finding a base to compare against', () => {
     ).toEqual({ branch: 'develop' })
   })
 
+  it('carries the base commit a pull request event was computed against', () => {
+    expect(detectBaseRef({ pullRequestBase: 'main', pullRequestBaseSha: sha('c') })).toEqual({
+      branch: 'main',
+      mergeParent: sha('c'),
+    })
+    expect(detectBaseRef({ environment: 'main', pullRequestBaseSha: sha('c') })).toEqual({
+      branch: 'main',
+      mergeParent: sha('c'),
+    })
+  })
+
   it('falls back to the environment, then to the previous push', () => {
     expect(detectBaseRef({ environment: 'main', pushBefore: 'abc123' })).toEqual({ branch: 'main' })
     // A push compares against the commit it replaced, not against a branch.
