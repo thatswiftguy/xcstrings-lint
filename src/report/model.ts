@@ -334,7 +334,9 @@ export function renderCoverageTable(input: ReportInput): string {
       if (!isGated(input, row.language)) return [...standing(row), '—', 'not gated']
       return [
         ...standing(row),
-        percent(input.threshold),
+        // As configured, as the comment quotes it: percent() rounds to one
+        // place, and 99.95 read as a tick against "100.0%".
+        `${input.threshold}%`,
         shortfalls.has(row.language) ? '✕ below' : '✓',
       ]
     }),

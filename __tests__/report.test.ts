@@ -1161,6 +1161,15 @@ describe('job summary', () => {
     expect(summary).toContain('| `ja` | 50% | 10 / 20 | 50% | ✓ |')
   })
 
+  it('quotes the threshold in the coverage table as configured, unrounded', () => {
+    // Regression: 99.95 rounded to one place is "100.0%", so a language that
+    // passed it read as ticked against a threshold of 100.
+    const summary = renderSummary(thresholdScenario(99.95))
+    expect(summary).toContain('| `de` | 100% | 2 / 2 | 99.95% | ✓ |')
+    expect(summary).toContain('| `fr` | 50% | 1 / 2 | 99.95% | ✕ below |')
+    expect(summary).not.toContain('100.0%')
+  })
+
   it('notes annotations the cap discarded', () => {
     const input = { ...failingScenario(), annotationsDropped: 23 }
     expect(renderSummary(input)).toContain('23 annotations were not shown inline')
