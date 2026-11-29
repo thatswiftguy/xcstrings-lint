@@ -423,3 +423,69 @@ describe('a table with no development-language file', () => {
     })
   })
 })
+
+describe('where a legacy key is anchored', () => {
+  const locOf = (result: LintResult, key: string, language?: string) => {
+    const issue = result.report.issues.find(
+      (i) => i.key === key && (language === undefined || i.language === language),
+    )!
+    return `${issue.loc.file}:${issue.loc.line}`
+  }
+
+  it('points a missing translation at the source file, not the first one read', () => {
+    // Regression: de.lproj sorts before en.lproj, so "no fr translation" was
+    // annotated on a German line.
+    check(
+      {
+        'App/en.lproj/L.strings': strings({ greeting: 'Hello', new_title: 'New' }),
+        'App/de.lproj/L.strings': `/* German */\n\n${strings({ greeting: 'Hallo', new_title: 'Neu' })}`,
+        'App/fr.lproj/L.strings': strings({ greeting: 'Bonjour' }),
+      },
+      '',
+      (result) => {
+        expect(locOf(result, 'new_title', 'fr')).toBe('App/en.lproj/L.strings:2')
+      },
+    )
+  })
+
+  it('names the source file line of the first duplicate', () => {
+    check(
+      {
+        'App/en.lproj/L.strings': strings({ x1: 'X1', x2: 'X2', x3: 'X3', ok_a: 'OK', ok_b: 'OK' }),
+        'App/de.lproj/L.strings': strings({ x1: 'Y1', x2: 'Y2', x3: 'Y3', ok_a: 'Gut', ok_b: 'Gut' }),
+        'App/ar.lproj/L.strings': strings({ ok_a: 'حسنا' }),
+      },
+      '',
+      (result) => {
+        const duplicate = result.report.issues.find((i) => i.class === 'duplicateValue')!
+        expect(duplicate.detail).toMatch(/also on line 4$/)
+      },
+    )
+  })
+
+  it('anchors a key only translations have on the first of them', () => {
+    check(
+      {
+        'App/en.lproj/L.strings': strings({ greeting: 'Hello' }),
+        'App/de.lproj/L.strings': strings({ greeting: 'Hallo', gone: 'Weg' }),
+      },
+      '',
+      (result) => {
+        expect(locOf(result, 'gone')).toBe('App/de.lproj/L.strings:2')
+      },
+    )
+  })
+
+  it('anchors on the configured source language', () => {
+    check(
+      {
+        'App/de.lproj/L.strings': strings({ title: 'Titel', extra: 'Mehr' }),
+        'App/en.lproj/L.strings': strings({ title: 'Title' }),
+      },
+      'sourceLanguage: de',
+      (result) => {
+        expect(locOf(result, 'extra', 'en')).toBe('App/de.lproj/L.strings:2')
+      },
+    )
+  })
+})

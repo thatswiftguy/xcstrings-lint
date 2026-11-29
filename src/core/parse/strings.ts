@@ -797,7 +797,12 @@ export function assembleLegacyCatalogs(
     languages: Set<string>
     /** key -> language -> localization */
     keys: Map<string, Map<string, Localization>>
-    /** key -> first location seen, for the entry anchor */
+    /** key -> language -> where that language's file declares it */
+    declared: Map<string, Map<string, SourceLocation>>
+    /**
+     * key -> first location seen: the entry's anchor when its source
+     * language does not declare it, as for an orphan key.
+     */
     anchors: Map<string, SourceLocation>
     order: string[]
     duplicateKeys: DuplicateKey[]
@@ -817,6 +822,7 @@ export function assembleLegacyCatalogs(
         table: info.table,
         languages: new Set(),
         keys: new Map(),
+        declared: new Map(),
         anchors: new Map(),
         order: [],
         duplicateKeys: [],
@@ -841,6 +847,9 @@ export function assembleLegacyCatalogs(
       }
 
       byLanguage.set(info.language, localization)
+      const where = table.declared.get(key) ?? new Map<string, SourceLocation>()
+      where.set(info.language, loc)
+      table.declared.set(key, where)
       if (!table.anchors.has(key)) table.anchors.set(key, loc)
     }
 
@@ -883,7 +892,11 @@ export function assembleLegacyCatalogs(
           dictionary<Localization>(),
           Object.fromEntries(table.keys.get(key) ?? []),
         ),
-        loc: table.anchors.get(key) ?? { file: table.baseDir, line: 1 },
+        // The source file's line, where the key is defined, rather than the
+        // first file read: de.lproj sorts before en.lproj, and "no fr
+        // translation" belongs on the English line, not on a German one.
+        loc: table.declared.get(key)?.get(sourceLanguage) ??
+          table.anchors.get(key) ?? { file: table.baseDir, line: 1 },
       }))
 
       return {
