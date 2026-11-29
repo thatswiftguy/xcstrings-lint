@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
 import { compareIssues, issueIdentity, unifiedLanguages } from '../src/core/compare.js'
 import { defaultConfig, parseConfig, type ResolvedConfig } from '../src/core/config.js'
+import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { buildReport } from '../src/lint.js'
 import { renderComment } from '../src/report/comment.js'
@@ -363,6 +364,59 @@ describe('a change that makes an existing problem worse', () => {
     const { comparison } = compareText({ base: declare(2), head: declare(3) })
     expect(comparison.newIssues.map(describeIssue)).toEqual(['error:duplicateKey:Save:undefined'])
     expect(comparison.preExisting).toHaveLength(1)
+  })
+
+  it('calls the second name repeated under one key and language new, not the first', () => {
+    // de's `value` was already declared twice; this change repeats `state` too,
+    // above it. Both are duplicateKey on (Save, de), so without a fingerprint
+    // the first one in the file took the base's match and the old one was
+    // reported as what this change did.
+    const save = (unit: string) =>
+      '{ "sourceLanguage": "en", "strings": {\n' +
+      '  "Save": { "localizations": {\n' +
+      '    "en": { "stringUnit": { "state": "translated", "value": "Save" } },\n' +
+      `    "de": { "stringUnit": { ${unit} } }\n` +
+      '  } }\n} }'
+    const { comparison } = compareText({
+      base: save('"state": "translated", "value": "Sichern", "value": "Speichern"'),
+      head: save(
+        '"state": "translated", "state": "translated", "value": "Sichern", "value": "Speichern"',
+      ),
+    })
+    const duplicates = (issues: Issue[]) =>
+      issues.filter((issue) => issue.class === 'duplicateKey').map((issue) => issue.message)
+    expect(duplicates(comparison.newIssues)).toEqual([
+      expect.stringContaining('(localizations.de.stringUnit.state)'),
+    ])
+    expect(duplicates(comparison.preExisting)).toEqual([
+      expect.stringContaining('(localizations.de.stringUnit.value)'),
+    ])
+    expect(comparison.fixed).toEqual([])
+  })
+
+  it('tells a key repeated in a .strings file from the same key repeated in its .stringsdict', () => {
+    // Both are duplicateKey on (n, en) in one table. Only the file differs,
+    // and a file is not part of an issue's identity -- a move changes it.
+    const rule =
+      '<key>n</key><dict><key>NSStringLocalizedFormatKey</key><string>%#@c@</string>' +
+      '<key>c</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+      '<key>NSStringFormatValueTypeKey</key><string>d</string>' +
+      '<key>one</key><string>%d file</string><key>other</key><string>%d files</string></dict></dict>\n'
+    const table = (flat: number) =>
+      assembleLegacyCatalogs([
+        { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"n" = "%d files";\n'.repeat(flat)) },
+        {
+          path: 'App/en.lproj/L.stringsdict',
+          buffer: Buffer.from(`<?xml version="1.0"?>\n<plist version="1.0"><dict>\n${rule.repeat(2)}</dict></plist>\n`),
+        },
+      ])
+    const comparison = compareIssues(analyze(table(2), config), analyze(table(1), config), {
+      baseLabel: 'origin/main',
+    })
+    const files = (issues: Issue[]) =>
+      issues.filter((issue) => issue.class === 'duplicateKey').map((issue) => issue.loc.file)
+    expect(files(comparison.newIssues)).toEqual(['App/en.lproj/L.strings'])
+    expect(files(comparison.preExisting)).toEqual(['App/en.lproj/L.stringsdict'])
   })
 
   it('does not call an existing problem new because the lines around it moved', () => {
