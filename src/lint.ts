@@ -413,12 +413,7 @@ function resolveBaseline(
 ): Baseline | undefined {
   const base = options.base ?? (options.baseRef ? { branch: options.baseRef } : undefined)
   if (!base?.branch && !base?.commit) {
-    if (mode === 'ratchet') {
-      throw new BaseRefError(
-        'Ratchet mode needs a base to compare against, and this run has none.\n\n' +
-          'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.',
-      )
-    }
+    if (mode === 'ratchet') throw new BaseRefError(noBase(base))
     return undefined
   }
 
@@ -478,6 +473,26 @@ function resolveBaseline(
   }
   for (const message of approximate) warn(message, 'comparison')
   return { label: revision, scan: scanned }
+}
+
+/**
+ * Why ratchet mode cannot run without a base, and what to do instead. A push
+ * that created its branch or tag is a push already, so "run it on push" --
+ * the advice for an event with no base at all -- could not help it.
+ */
+function noBase(base: BaseTarget | undefined): string {
+  if (base?.createdByPush) {
+    return (
+      'Ratchet mode needs a base to compare against, and this push has none: it created its ' +
+      'branch or tag, so no commit came before it.\n\n' +
+      'Run ratchet on `pull_request` or `merge_group`, limit its `push` trigger to branches that ' +
+      'already exist (such as `branches: [main]`), or use the default `mode: full`.'
+    )
+  }
+  return (
+    'Ratchet mode needs a base to compare against, and this run has none.\n\n' +
+    'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.'
+  )
 }
 
 export interface BuildReportOptions {

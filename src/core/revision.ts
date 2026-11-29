@@ -477,6 +477,12 @@ export interface BaseTarget {
    * a pull request.
    */
   mergeParent?: string | undefined
+  /**
+   * Set, with nothing else, by a push that created its branch or tag: its
+   * `before` is all zeros, so no commit came before it. Never a base; only
+   * why there is none, which ratchet mode's error has to say.
+   */
+  createdByPush?: boolean | undefined
 }
 
 export interface BaseRevisionOptions {

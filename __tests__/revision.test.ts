@@ -331,6 +331,28 @@ describe('a merge group compares against the commit it was built on', () => {
       )
     })
   })
+
+  it('says a push that created its branch has nothing before it, rather than to run on push', () => {
+    // Regression: the first push of a branch was told to "Run it on ... push".
+    withQueue(added, (dir) => {
+      const base = detectBaseRef({ pushBefore: '0'.repeat(40) })
+      let thrown: unknown
+      try {
+        run(dir, { mode: 'ratchet', base })
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(BaseRefError)
+      const message = (thrown as BaseRefError).message
+      expect(message).toMatch(/this push has none: it created its branch or tag/)
+      expect(message).not.toMatch(/or `push`/)
+
+      // Full mode has no split to lose, so it says nothing.
+      const full = run(dir, { mode: 'full', base })
+      expect(full.report.comparedToBase).toBe(false)
+      expect(full.notices).toEqual([])
+    })
+  })
 })
 
 describe('a base whose files cannot be listed', () => {
