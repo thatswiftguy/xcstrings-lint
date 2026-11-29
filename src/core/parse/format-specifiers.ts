@@ -29,7 +29,12 @@ export type TypeClass =
   | 'count'
   | 'unknown'
 
-/** Argument width implied by the length modifier. Only meaningful for integers. */
+/**
+ * Argument width implied by the length modifier. It matters for integers
+ * (`%lld` vs `%d`), for wide strings and characters (`%ls` vs `%s`), and for
+ * `L` on a floating conversion (long double). `l` on a floating conversion is
+ * a no-op in C, so `%lf` is `default` -- the same double as `%f`.
+ */
 export type WidthClass = 'default' | 'char' | 'short' | 'long' | 'longlong' | 'size' | 'intmax'
 
 export type SpecifierKind = 'conversion' | 'substitution' | 'argument'
@@ -96,6 +101,18 @@ const WIDTHS: Record<string, WidthClass> = {
 }
 
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9'
+
+/**
+ * C makes `l` a no-op on a/e/f/g, and Swift extracts every interpolated Double
+ * as `%lf`, so a translator's `%.2f` would otherwise draw a width warning on
+ * every price in the app. `L` (long double) really is a different size and
+ * keeps its width.
+ */
+function widthOf(typeClass: TypeClass, length: string | undefined): WidthClass {
+  if (length === undefined) return 'default'
+  if (typeClass === 'float' && length === 'l') return 'default'
+  return WIDTHS[length] ?? 'default'
+}
 
 export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
   const out: FormatSpecifier[] = []
@@ -192,6 +209,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
     if (conversion === undefined) break
     i++
 
+    const typeClass = TYPE_CLASSES[conversion] ?? 'unknown'
     out.push({
       kind: 'conversion',
       raw: value.slice(start, i),
@@ -200,8 +218,8 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       offset: start,
       conversion,
       ...(length === undefined ? {} : { length }),
-      typeClass: TYPE_CLASSES[conversion] ?? 'unknown',
-      width: length === undefined ? 'default' : (WIDTHS[length] ?? 'default'),
+      typeClass,
+      width: widthOf(typeClass, length),
       ...(consumesExtraArgs ? { consumesExtraArgs } : {}),
     })
   }

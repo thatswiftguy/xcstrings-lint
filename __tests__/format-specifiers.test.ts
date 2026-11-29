@@ -150,3 +150,53 @@ describe('comparison', () => {
     expect(compareFormatSpecifiers('%1$@ and %1$@', '%1$@')).toEqual([])
   })
 })
+
+describe('width on floating conversions', () => {
+  // Swift extracts an interpolated Double as `%lf`, and C makes `l` a no-op on
+  // a/e/f/g -- `%lf` and `%.2f` read the same double and print the same text.
+  it('does not warn when a translation writes %lf as %f or %.2f', () => {
+    expect(compareFormatSpecifiers('Total: %lf', 'Gesamt: %.2f')).toEqual([])
+    expect(compareFormatSpecifiers('%lf', '%f')).toEqual([])
+    expect(compareFormatSpecifiers('%le', '%E')).toEqual([])
+    expect(compareFormatSpecifiers('%lg', '%g')).toEqual([])
+    expect(compareFormatSpecifiers('%la', '%a')).toEqual([])
+    expect(compareFormatSpecifiers('%f', '%lg')).toEqual([])
+    expect(compareFormatSpecifiers('%1$lf and %2$lld', '%2$lld und %1$.1f')).toEqual([])
+  })
+
+  it('treats a substitution declared as lf like any other %lf', () => {
+    const mismatches = compareFormatSpecifiers('%#@d@', '%.1f km', {
+      sourceSubstitutions: { d: { formatSpecifier: 'lf' } },
+    })
+    expect(mismatches).toEqual([])
+  })
+
+  it('keeps the raw text and length so messages still quote %lf', () => {
+    expect(parseFormatSpecifiers('%lf')[0]).toMatchObject({
+      raw: '%lf',
+      length: 'l',
+      width: 'default',
+    })
+  })
+
+  it('still warns on widths that do change the argument', () => {
+    // long double, wide string and 64-bit integer are all real size changes.
+    for (const [source, target] of [
+      ['%Lf', '%f'],
+      ['%ls', '%s'],
+      ['%lld', '%d'],
+      ['%ld', '%d'],
+    ] as const) {
+      const mismatches = compareFormatSpecifiers(source, target)
+      expect(mismatches, `${source} vs ${target}`).toHaveLength(1)
+      expect(mismatches[0]).toMatchObject({ kind: 'width', severity: 'warn' })
+    }
+  })
+
+  it('still errors when a double becomes an integer', () => {
+    expect(compareFormatSpecifiers('%lf', '%lld')[0]).toMatchObject({
+      kind: 'type',
+      severity: 'error',
+    })
+  })
+})
