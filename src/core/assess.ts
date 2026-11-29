@@ -359,6 +359,11 @@ function absentBranches(
  *
  * A translation whose format string does not use the substitution at all said
  * it another way; that is a plain string, as far as this goes.
+ *
+ * A substitution the translation uses and the source does not -- under a
+ * plain source string, or in a table with no source file -- has no source
+ * branches to be held to, but its plural still needs `other`, as one on the
+ * localization does.
  */
 function absentSubstitutionBranches(
   source: SourceReference,
@@ -369,22 +374,31 @@ function absentSubstitutionBranches(
 ): string[] {
   const translating = new Map<string, string>()
   for (const [target, from] of substitutionSources) translating.set(from, target)
-  const referenced = new Set(
-    referencedSubstitutions(direct, localization.substitutions).map(({ name }) => name),
-  )
+  const references = referencedSubstitutions(direct, localization.substitutions)
+  const referenced = new Set(references.map(({ name }) => name))
 
   const absent: string[] = []
+  const checked = new Set<string>()
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
   for (const { name: from } of referencedSubstitutions(sourceRoot, source.substitutions)) {
     const name = translating.get(from)
     // Referenced but not defined: reported as such, not branch by branch.
     if (name === undefined && referenced.has(from)) continue
+    if (name !== undefined) checked.add(name)
     const node = name === undefined ? undefined : localization.substitutions?.[name]
     const paths = node ? collectLeaves(node).map((leaf) => leaf.path) : [[]]
     const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from)
     for (const label of absentBranches(sourceLeaves, paths, node, language)) {
       absent.push(`${name ?? from} / ${label}`)
     }
+  }
+
+  // Only the ones the format string uses: a substitution nothing references
+  // is never shown, so its forms cannot be missing from anything.
+  for (const { name, defined } of references) {
+    if (!defined || checked.has(name)) continue
+    const node = localization.substitutions?.[name]
+    for (const label of absentBranches([], [], node, language)) absent.push(`${name} / ${label}`)
   }
   return absent
 }

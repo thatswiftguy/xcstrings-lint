@@ -928,6 +928,46 @@ describe('a substitution that is not all there', () => {
     }
   })
 
+  it('blocks a substitution without other that only the translation uses', () => {
+    // Regression: the check ran only for substitutions the source's format
+    // string uses. Under a plain English source, German shipped "(null)" for
+    // 5 files at 100%, with a plural-coverage warning -- and a language with
+    // no plural data had nothing at all.
+    for (const en of [undefined, unit('%lld files')]) {
+      const result = analyzeStrings({
+        '%lld files': {
+          localizations: {
+            ...(en ? { en } : {}),
+            de: withFiles('%#@files@', { forms: { one: '%arg Datei' } }),
+            xx: withFiles('%#@files@', { forms: { one: '%arg xx' } }),
+            fr: withFiles('%#@files@', { forms: { one: '%arg fichier', other: '%arg fichiers' } }),
+          },
+        },
+      })
+      expect(described(result.issues)).toEqual([
+        'error missing %lld files de missing files / plural.other',
+        'error missing %lld files xx missing files / plural.other',
+      ])
+      expect(result.coverage.de).toMatchObject({ translated: 0 })
+      expect(result.coverage.fr).toMatchObject({ translated: 1 })
+    }
+  })
+
+  it('leaves alone a substitution the translation defines and does not use', () => {
+    const { issues } = analyzeStrings({
+      '%lld files': {
+        localizations: {
+          en: unit('%lld files'),
+          de: {
+            ...unit('%lld Dateien'),
+            substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one: '%arg Datei' }) } },
+          },
+        },
+      },
+    })
+    expect(described(issues)).toEqual([])
+  })
+
   it('blocks a German substitution without the one form the source has', () => {
     const { issues } = check({ de: withFiles('%#@files@', { forms: { other: '%arg Dateien' } }) })
     expect(issues).toEqual(['error missing %lld files de missing files / plural.one'])
@@ -1139,6 +1179,26 @@ describe('a substitution that is not all there', () => {
     ])
     expect(coverage.de).toMatchObject({ translated: 0 })
     expect(coverage.fr).toMatchObject({ translated: 1 })
+  })
+
+  it('blocks a stringsdict variable without other where the source has no plural', () => {
+    // Regression: a flat English string, or no English file at all, left
+    // the German variable unchecked, at 100%.
+    const de = {
+      path: 'App/de.lproj/L.stringsdict',
+      buffer: Buffer.from(stringsdict(format + files('<key>one</key><string>%d Datei</string>'))),
+    }
+    const fr = {
+      path: 'App/fr.lproj/L.stringsdict',
+      buffer: Buffer.from(stringsdict(format + files(forms('%d fichier', '%d fichiers')))),
+    }
+    const flat = { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"file_count" = "%d files";\n') }
+    for (const table of [[flat, de, fr], [de, fr]]) {
+      const { issues, coverage } = analyze(assembleLegacyCatalogs(table), defaultConfig())
+      expect(described(issues)).toEqual(['error missing file_count de missing files / plural.other'])
+      expect(coverage.de).toMatchObject({ translated: 0 })
+      expect(coverage.fr).toMatchObject({ translated: 1 })
+    }
   })
 
   it('blocks a dropped substitution that a change makes, in ratchet mode', () => {
