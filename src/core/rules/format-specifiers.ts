@@ -7,7 +7,7 @@ import {
   type FormatMismatch,
 } from '../parse/format-specifiers.js'
 import { leafLabel, leafPathLabel } from '../parse/value-node.js'
-import type { LanguageCode, Leaf } from '../types.js'
+import type { CatalogEntry, CatalogFormat, LanguageCode, Leaf } from '../types.js'
 import type { Rule } from './rule.js'
 
 /** One leaf held to a source string. */
@@ -48,6 +48,40 @@ export const formatSpecifierRule: Rule = {
       // as "found %lld, which the source does not have".
       const references = source.leaves.filter((leaf) => leaf.unit.value !== '')
 
+      // The source language's own strings, held to the key where the key is
+      // the argument list the code passes. Comparing translations with them
+      // alone took an English `%@ messages` for the contract: English, which
+      // crashes, went unreported, a correct German `%lld` was blamed, and a
+      // German copy of the English mistake passed.
+      const broken = new Set<Leaf>()
+      if (keyIsTheContract(assessment.catalog.format, entry, source.explicit)) {
+        for (const leaf of references) {
+          if (leaf.substitution !== undefined) continue
+          // A plural branch may say the count in words, and an unused last
+          // argument reads nothing wrong; everything else is a break.
+          const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
+            targetSubstitutions: source.substitutions,
+            formatted: true,
+          }).filter((mismatch) => mismatch.kind !== 'missing')
+          if (mismatches.some((mismatch) => mismatch.kind !== 'width')) broken.add(leaf)
+
+          const label = leafLabel(leaf)
+          const where = label === '' ? '' : ` [${label}]`
+          for (const mismatch of mismatches) {
+            report({
+              class: 'formatSpecifier',
+              key: entry.key,
+              language: assessment.sourceLanguage,
+              loc: leaf.loc,
+              message: `${assessment.sourceLanguage}${where}: ${mismatch.message}`,
+              detail: `key: ${entry.key}`,
+              fingerprint: JSON.stringify([label, mismatch.position, mismatch.kind]),
+              ...(mismatch.severity === 'warn' ? { forceWarn: true } : {}),
+            })
+          }
+        }
+      }
+
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
 
@@ -55,6 +89,14 @@ export const formatSpecifierRule: Rule = {
           if (leaf.substitution === undefined) {
             const reference = specifierReferenceFor(references, leaf)
             if (!reference) return undefined
+            // Held to the key instead of a source string that breaks it.
+            if (broken.has(reference)) {
+              const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
+                targetSubstitutions: substitutions,
+                formatted: true,
+              })
+              return { reference: entry.key, mismatches, detail: `key: ${entry.key}` }
+            }
             const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
               sourceSubstitutions: source.substitutions,
               targetSubstitutions: substitutions,
@@ -222,5 +264,22 @@ function readsTheCount(comparison: Comparison, position: number): boolean {
         ? comparison.argument === undefined ||
           parseFormatSpecifiers(`%${comparison.argument}`)[0]?.typeClass === 'integer'
         : specifier.typeClass === 'integer'),
+  )
+}
+
+/**
+ * Whether the key is the list of arguments the code passes: a format string
+ * Xcode extracted from code, `Text("\(count) messages")` -> `%lld messages`.
+ * A key someone wrote (`manual`), one Xcode took a default value for
+ * (`extracted_with_value`), one migrated from a `.strings` table, one no
+ * longer in code, and every legacy key are names that say nothing about the
+ * arguments.
+ */
+function keyIsTheContract(format: CatalogFormat, entry: CatalogEntry, explicit: boolean): boolean {
+  return (
+    explicit &&
+    format === 'xcstrings' &&
+    entry.extractionState === undefined &&
+    isFormatString(entry.key)
   )
 }

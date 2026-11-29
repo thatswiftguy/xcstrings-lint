@@ -1006,3 +1006,104 @@ describe('a substitution that is not all there', () => {
     })
   })
 })
+
+describe('the source language against the key Xcode extracted', () => {
+  const formatIssues = (strings: Record<string, unknown>) =>
+    analyzeStrings(strings)
+      .issues.filter((i) => i.class === 'formatSpecifier')
+      .map((i) => `${i.severity} ${i.language} ${i.message} | ${i.detail}`)
+  const messages = (en: unknown, de: unknown, extra: Record<string, unknown> = {}) =>
+    formatIssues({ '%lld messages': { ...extra, localizations: { en, de } } })
+
+  it('blames English, not the correct German, for an English branch that breaks the key', () => {
+    // Regression: "de [plural.other]: expected %@ at position 1, found %lld".
+    expect(
+      messages(
+        plural({ one: '%lld message', other: '%@ messages' }),
+        plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
+      ),
+    ).toEqual([
+      'error en en [plural.other]: expected %lld at position 1, found %@ | key: %lld messages',
+    ])
+  })
+
+  it('blocks a German copy of the English mistake, which passed', () => {
+    expect(
+      messages(
+        plural({ one: '%lld message', other: '%@ messages' }),
+        plural({ one: '%lld Nachricht', other: '%@ Nachrichten' }),
+      ),
+    ).toEqual([
+      'error en en [plural.other]: expected %lld at position 1, found %@ | key: %lld messages',
+      'error de de [plural.other]: expected %lld at position 1, found %@ | key: %lld messages',
+    ])
+  })
+
+  it('checks a plain English override too', () => {
+    expect(messages(unit('%@ new messages'), unit('%@ neue Nachrichten'))).toEqual([
+      'error en en: expected %lld at position 1, found %@ | key: %lld messages',
+      'error de de: expected %lld at position 1, found %@ | key: %lld messages',
+    ])
+  })
+
+  it('accepts English branches that say the count in words', () => {
+    expect(
+      messages(
+        plural({ zero: 'No messages', one: 'One message', other: '%lld messages' }),
+        plural({ zero: 'Keine Nachrichten', one: 'Eine Nachricht', other: '%lld Nachrichten' }),
+      ),
+    ).toEqual([])
+  })
+
+  it('accepts substitutions and reordered arguments in English', () => {
+    const photos = (root: string) => ({
+      ...unit(root),
+      substitutions: { photos: { argNum: 2, formatSpecifier: 'lld', ...plural({ one: '%arg photo', other: '%arg photos' }) } },
+    })
+    expect(
+      formatIssues({
+        '%@ has %lld photos': {
+          localizations: { en: photos('%1$@ has %2$#@photos@'), de: photos('%1$@ hat %2$#@photos@') },
+        },
+        '%@ sent %lld photos': {
+          localizations: { en: unit('%2$lld photos sent by %1$@'), de: unit('%1$@ hat %2$lld Fotos gesendet') },
+        },
+      }),
+    ).toEqual([])
+  })
+
+  it('leaves alone a key that is not the argument list', () => {
+    for (const extractionState of ['manual', 'extracted_with_value', 'migrated', 'stale']) {
+      expect(messages(unit('%@ messages'), unit('%@ Nachrichten'), { extractionState })).toEqual([])
+    }
+    const legacy = assembleLegacyCatalogs([
+      { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"%d items" = "%@ items";\n') },
+      { path: 'App/de.lproj/L.strings', buffer: Buffer.from('"%d items" = "%@ Artikel";\n') },
+    ])
+    expect(analyze(legacy, defaultConfig()).issues).toEqual([])
+  })
+
+  it('blocks the change that breaks the English string, in ratchet mode, and names English', () => {
+    withTempDir((dir) => {
+      const strings = (other: string) =>
+        json({
+          '%lld messages': {
+            localizations: {
+              en: plural({ one: '%lld message', other }),
+              de: plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
+            },
+          },
+        })
+      branchRepo(dir, { 'App/L.xcstrings': strings('%lld messages') }, { 'App/L.xcstrings': strings('%@ messages') })
+      const result = lint({
+        cwd: dir,
+        configPath: '.xcstrings-lint.yml',
+        config: defaultConfig(),
+        baseRef: 'main',
+        mode: 'ratchet',
+      })
+      expect(result.report.newIssues.map((i) => `${i.class} ${i.language}`)).toEqual(['formatSpecifier en'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+})
