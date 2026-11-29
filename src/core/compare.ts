@@ -1,9 +1,13 @@
 import type { AnalysisResult } from './analyze.js'
+import { localizationLeaves } from './assess.js'
+import { leafLabel } from './parse/value-node.js'
 import {
   STATE_ISSUE_CLASSES,
   STRUCTURAL_ISSUE_CLASSES,
+  type CatalogEntry,
   type Issue,
   type IssueClass,
+  type Leaf,
   type ReportedSeverity,
 } from './types.js'
 
@@ -141,7 +145,7 @@ export function compareIssues(
 
   const newIssues = head.issues.filter((issue) => !matched.has(issue))
   const leftOver = [...unmatched.values()].flat()
-  const worse = madeWorse(newIssues, leftOver, options.renames)
+  const worse = madeWorse(newIssues, leftOver, head, options.renames)
   const fixed = new Set(leftOver.filter((issue) => !worse.has(issue)))
   return {
     baseLabel: options.baseLabel,
@@ -174,10 +178,17 @@ export function compareIssues(
  * them, since they all went at once. A crash whose translation is removed is
  * not credited either; nothing was repaired. A translation that is now
  * needs_review or stale is still there, and what was fixed in it counts.
+ *
+ * A translation that was partly untranslated on the base keeps its
+ * untranslated issue, which is then not new. Its problems went with the text
+ * the change removed or emptied all the same: each of them is not credited
+ * where head has no text left for the pair, nor, for a format mismatch, in
+ * the branch it was in. A fix in a branch that keeps its text still counts.
  */
 function madeWorse(
   newIssues: Issue[],
   leftOver: Issue[],
+  head: AnalysisResult,
   renames: ReadonlyMap<string, string> | undefined,
 ): Set<Issue> {
   const pools = new Map<string, Issue[]>()
@@ -210,18 +221,71 @@ function madeWorse(
     if (base) worse.add(base)
   }
 
+  const fresh = new Set(newIssues)
   const untranslated = new Map<string, number>()
-  for (const issue of newIssues) {
+  const stillUntranslated = new Map<string, { rank: number; issue: Issue }>()
+  for (const issue of head.issues) {
     if (!INCOMPLETE_CLASSES.has(issue.class)) continue
     const pair = issuePair(issue)
-    untranslated.set(pair, Math.max(untranslated.get(pair) ?? 0, SEVERITY_RANK[issue.severity]))
+    const rank = SEVERITY_RANK[issue.severity]
+    if (fresh.has(issue)) untranslated.set(pair, Math.max(untranslated.get(pair) ?? 0, rank))
+    else if (rank > (stillUntranslated.get(pair)?.rank ?? 0)) stillUntranslated.set(pair, { rank, issue })
   }
+  const texts = headTexts(head)
   for (const issue of leftOver) {
     if (!STRUCTURAL_CLASSES.has(issue.class)) continue
-    const rank = untranslated.get(issuePair(issue, renames?.get(issue.catalog)))
-    if (rank !== undefined && SEVERITY_RANK[issue.severity] <= rank) worse.add(issue)
+    const pair = issuePair(issue, renames?.get(issue.catalog))
+    const severity = SEVERITY_RANK[issue.severity]
+    const rank = untranslated.get(pair)
+    if (rank !== undefined && severity <= rank) {
+      worse.add(issue)
+      continue
+    }
+    const kept = stillUntranslated.get(pair)
+    if (kept === undefined || severity > kept.rank) continue
+    const left = texts(kept.issue)
+    const branch = mismatchBranch(issue)
+    const gone =
+      left.length === 0 || (branch !== undefined && !left.some((leaf) => leafLabel(leaf) === branch))
+    if (gone) worse.add(issue)
   }
   return worse
+}
+
+/** The strings with text in them at head, for the pair an issue is on. */
+function headTexts(head: AnalysisResult): (issue: Issue) => Leaf[] {
+  const entries = new Map<string, Map<string, CatalogEntry>>()
+  for (const catalog of head.catalogs) {
+    const byKey = new Map<string, CatalogEntry>()
+    for (const entry of catalog.entries) if (!byKey.has(entry.key)) byKey.set(entry.key, entry)
+    entries.set(catalog.path, byKey)
+  }
+  return (issue) => {
+    const entry = entries.get(issue.catalog)?.get(issue.key)
+    if (entry === undefined || issue.language === undefined) return []
+    return localizationLeaves(entry, issue.language).filter((leaf) => leaf.unit.value !== '')
+  }
+}
+
+const MISMATCH_KINDS = new Set(['missing', 'extra', 'type', 'width', 'malformed', 'substitution'])
+
+/**
+ * The branch a format mismatch is in, by the label its fingerprint starts
+ * with: `["plural.one", 1, "width"]` is in `plural.one`, and `["", 1,
+ * "type"]` in the string itself. Undefined for any other issue.
+ */
+function mismatchBranch(issue: Issue): string | undefined {
+  if (issue.class !== 'formatSpecifier' || issue.fingerprint === undefined) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(issue.fingerprint)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 3) return undefined
+  const [label, position, kind] = parsed as unknown[]
+  const mismatch = typeof position === 'number' && typeof kind === 'string' && MISMATCH_KINDS.has(kind)
+  return mismatch && typeof label === 'string' ? label : undefined
 }
 
 const INCOMPLETE_CLASSES: ReadonlySet<IssueClass> = new Set(['missing', 'empty', 'new'])

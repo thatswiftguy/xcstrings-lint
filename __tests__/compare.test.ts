@@ -353,6 +353,70 @@ describe('a change that makes an existing problem worse', () => {
     expect(input.fixed.map(describeIssue)).toEqual(['warn:formatSpecifier:items:de'])
   })
 
+  describe('in a translation that was already partly untranslated', () => {
+    // Its untranslated issue is the same one at head, so it is not new, and
+    // what went with the removed or emptied text was "fixed by this change".
+    const branches = (forms: Record<string, ReturnType<typeof unit>>) => ({ variations: { plural: forms } })
+    const files = (localizations: Record<string, unknown>) =>
+      text({ files: { en: plural({ one: '%lld file', other: '%lld files' }), ...localizations } })
+    // A width warning in `one`, and `other` not translated yet, as Xcode leaves it.
+    const partial = branches({ one: unit('%d Datei'), other: unit('%lld files', 'new') })
+
+    it.each([
+      ['removed', {}],
+      ['emptied', { de: branches({ one: unit('', 'new'), other: unit('', 'new') }) }],
+    ])('credits nothing in one that is %s', (_, de) => {
+      const input = ratchet({ base: files({ de: partial }), head: files(de) })
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed).toEqual([])
+    })
+
+    it('credits nothing in a unit marked new that is removed', () => {
+      const input = ratchet({
+        base: text({ items: { en: unit('%lld items'), de: unit('%d Elemente', 'new'), fr: unit('%lld') } }),
+        head: text({ items: { en: unit('%lld items'), fr: unit('%lld') } }),
+      })
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed).toEqual([])
+    })
+
+    it('credits nothing in a language the change drops', () => {
+      const input = ratchet({
+        base: files({ de: partial, fr: plural({ one: '%lld fichier', other: '%lld fichiers' }) }),
+        head: files({ fr: plural({ one: '%lld fichier', other: '%lld fichiers' }) }),
+      })
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed).toEqual([])
+    })
+
+    it('credits nothing in a branch it empties beside ones that keep their text', () => {
+      const ru = (one: ReturnType<typeof unit>) =>
+        branches({
+          one,
+          few: unit('%lld файла'),
+          many: unit('%lld файлов'),
+          other: unit('', 'new'),
+        })
+      const input = ratchet({
+        base: files({ ru: ru(unit('%d файл')) }),
+        head: files({ ru: ru(unit('', 'new')) }),
+      })
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed).toEqual([])
+    })
+
+    it('still credits a fix in a branch that keeps its text', () => {
+      const input = ratchet({
+        base: files({ de: partial }),
+        head: files({ de: branches({ one: unit('%lld Datei'), other: unit('%lld files', 'new') }) }),
+      })
+      expect(input.newIssues).toEqual([])
+      expect(input.fixed.map((issue) => issue.message)).toEqual([
+        'de [plural.one]: expected %lld at position 1, found %d (same type, different width)',
+      ])
+    })
+  })
+
   it('credits the branch that was fixed, not the one that was made worse', () => {
     const files = (one: string, other: string) =>
       text({
