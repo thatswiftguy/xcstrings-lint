@@ -3,6 +3,12 @@ name: Self-check
 # The action runs against its own fixtures on every change. This is the best
 # smoke test available -- it exercises the real bundle in a real runner -- and
 # it doubles as a live, always-current usage example.
+#
+# Every output reaches a script through `env:`, never as `${{ }}` inside
+# `run:`. The runner pastes expressions into the script as text before bash
+# parses it, and the `report` output carries catalog text: a translation that
+# puts a line reading REPORT into it would end a heredoc and run whatever
+# follows as shell commands.
 
 on:
   push:
@@ -28,12 +34,16 @@ jobs:
           comment: false
 
       - name: Assert it reported a pass
+        env:
+          PASSED: ${{ steps.check.outputs.passed }}
+          ISSUE_COUNT: ${{ steps.check.outputs.issue-count }}
+          FILES_SCANNED: ${{ steps.check.outputs.files-scanned }}
         run: |
-          test "${{ steps.check.outputs.passed }}" = "true" \
-            || { echo "::error::expected passed=true, got '${{ steps.check.outputs.passed }}'"; exit 1; }
-          test "${{ steps.check.outputs.issue-count }}" = "0" \
-            || { echo "::error::expected 0 issues, got '${{ steps.check.outputs.issue-count }}'"; exit 1; }
-          test "${{ steps.check.outputs.files-scanned }}" -gt 0 \
+          test "$PASSED" = "true" \
+            || { echo "::error::expected passed=true, got '$PASSED'"; exit 1; }
+          test "$ISSUE_COUNT" = "0" \
+            || { echo "::error::expected 0 issues, got '$ISSUE_COUNT'"; exit 1; }
+          test "$FILES_SCANNED" -gt 0 \
             || { echo "::error::the globs matched nothing; the check was a no-op"; exit 1; }
 
   finds-every-issue-class:
@@ -53,21 +63,26 @@ jobs:
           fail: false
 
       - name: Assert it caught them
+        env:
+          PASSED: ${{ steps.check.outputs.passed }}
+          ISSUE_COUNT: ${{ steps.check.outputs.issue-count }}
+          WARNING_COUNT: ${{ steps.check.outputs.warning-count }}
+          COVERAGE: ${{ steps.check.outputs.coverage }}
         run: |
-          test "${{ steps.check.outputs.passed }}" = "false" \
+          test "$PASSED" = "false" \
             || { echo "::error::expected passed=false"; exit 1; }
-          test "${{ steps.check.outputs.issue-count }}" -gt 0 \
+          test "$ISSUE_COUNT" -gt 0 \
             || { echo "::error::expected issues to be found"; exit 1; }
-          test "${{ steps.check.outputs.warning-count }}" -gt 0 \
+          test "$WARNING_COUNT" -gt 0 \
             || { echo "::error::expected warnings to be found"; exit 1; }
-          echo '${{ steps.check.outputs.coverage }}' | grep -q '"de"' \
+          printf '%s' "$COVERAGE" | grep -q '"de"' \
             || { echo "::error::coverage output is missing German"; exit 1; }
 
       - name: Assert the report names each kind of problem
+        env:
+          REPORT: ${{ steps.check.outputs.report }}
         run: |
-          cat <<'REPORT' > report.md
-          ${{ steps.check.outputs.report }}
-          REPORT
+          printf '%s\n' "$REPORT" > report.md
           grep -q 'xcstrings-lint' report.md || { echo "::error::report is empty"; exit 1; }
           for pattern in 'format specifier\|expected %lld' 'Missing translations' 'Duplicate keys'; do
             grep -qi "$pattern" report.md \
@@ -92,10 +107,13 @@ jobs:
           annotations: false
 
       - name: Assert it failed loudly
+        env:
+          OUTCOME: ${{ steps.check.outcome }}
+          PASSED: ${{ steps.check.outputs.passed }}
         run: |
-          test "${{ steps.check.outcome }}" = "failure" \
+          test "$OUTCOME" = "failure" \
             || { echo "::error::a scan that matched no files reported success"; exit 1; }
-          test "${{ steps.check.outputs.passed }}" != "true" \
+          test "$PASSED" != "true" \
             || { echo "::error::a scan that matched no files set passed=true"; exit 1; }
 
   ratchet-separates-new-from-pre-existing:
@@ -117,11 +135,12 @@ jobs:
           fail: false
 
       - name: Assert the backlog is reported, not blamed on this PR
+        env:
+          PRE_EXISTING_COUNT: ${{ steps.check.outputs.pre-existing-count }}
+          REPORT: ${{ steps.check.outputs.report }}
         run: |
-          test "${{ steps.check.outputs.pre-existing-count }}" -gt 0 \
+          test "$PRE_EXISTING_COUNT" -gt 0 \
             || { echo "::error::ratchet mode found no pre-existing issues in the broken fixtures"; exit 1; }
-          cat <<'REPORT' > report.md
-          ${{ steps.check.outputs.report }}
-          REPORT
+          printf '%s\n' "$REPORT" > report.md
           grep -q 'Pre-existing issues' report.md \
             || { echo "::error::the report did not separate pre-existing issues"; cat report.md; exit 1; }
