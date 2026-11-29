@@ -1,4 +1,4 @@
-import { specifierReferenceFor } from '../assess.js'
+import { specifierReferenceFor, undefinedSubstitutions } from '../assess.js'
 import { integersShownWith } from '../cldr-plurals.js'
 import {
   compareFormatSpecifiers,
@@ -47,6 +47,29 @@ export const formatSpecifierRule: Rule = {
       // by the state rule. Compared against it, a correct German string read
       // as "found %lld, which the source does not have".
       const references = source.leaves.filter((leaf) => leaf.unit.value !== '')
+
+      // A `%#@name@` in the source language's own format string with no
+      // substitution behind it shows as typed to the people using the app in
+      // that language, and xcstringstool refuses the catalog. Only a
+      // translation that copied it was reported. Reported once, under the
+      // source: a translation that copied it is still reported for its own
+      // gap, which fixing the source does not fill.
+      if (source.explicit) {
+        const root = source.leaves.filter((leaf) => leaf.substitution === undefined)
+        for (const { name, reference, leaf } of undefinedSubstitutions(root, source.substitutions)) {
+          const label = leafLabel(leaf)
+          const where = label === '' ? '' : ` [${label}]`
+          report({
+            class: 'formatSpecifier',
+            key: entry.key,
+            language: assessment.sourceLanguage,
+            loc: leaf.loc,
+            message: `${assessment.sourceLanguage}${where}: %#@${reference}@ names no substitution`,
+            detail: `source: ${leaf.unit.value}`,
+            fingerprint: JSON.stringify([name, 'undefinedSubstitution']),
+          })
+        }
+      }
 
       // The source language's own strings, held to the key where the key is
       // the argument list the code passes. Comparing translations with them

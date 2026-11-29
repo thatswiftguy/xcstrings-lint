@@ -947,6 +947,86 @@ describe('a substitution that is not all there', () => {
     expect(result.issues.map((i) => `${i.class} ${i.language}`)).toEqual(['pluralCoverage pl'])
   })
 
+  describe('in the source language itself', () => {
+    const dateien = { one: '%arg Datei', other: '%arg Dateien' }
+    const sourceIssues = (localizations: Record<string, unknown>, key = 'files.count') =>
+      analyzeStrings({ [key]: { localizations } }).issues.map((i) => [
+        i.severity,
+        i.class,
+        i.language,
+        i.message,
+        i.fingerprint ?? null,
+      ])
+
+    it('blocks a source format string whose substitution is not there', () => {
+      // English users see "%#@files@" as typed, and nothing said so: only a
+      // translation that copied it was checked.
+      const de = withFiles('%#@files@', { forms: dateien })
+      expect(sourceIssues({ en: withFiles('%#@files@'), de })).toEqual([
+        [
+          'error',
+          'formatSpecifier',
+          'en',
+          'en: %#@files@ names no substitution',
+          JSON.stringify(['files', 'undefinedSubstitution']),
+        ],
+      ])
+    })
+
+    it('reports it once for the source, and each translation that copied it for its own gap', () => {
+      // German shows the token too, and still lacks its plural forms once
+      // English is fixed, so its own `missing` stays; the source's problem is
+      // not repeated per language.
+      expect(sourceIssues({ en: withFiles('%#@files@'), de: withFiles('%#@files@') })).toEqual([
+        [
+          'error',
+          'formatSpecifier',
+          'en',
+          'en: %#@files@ names no substitution',
+          JSON.stringify(['files', 'undefinedSubstitution']),
+        ],
+        ['error', 'missing', 'de', 'no de translation (%#@files@ names no substitution)', null],
+      ])
+    })
+
+    it('names the branch and the reference, and leaves a key-as-source alone', () => {
+      const en = {
+        variations: {
+          device: {
+            iphone: unit('%#@files@ on iPhone'),
+            other: unit('%#@files@'),
+          },
+        },
+        substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural(dateien) } },
+      }
+      expect(sourceIssues({ en, de: en })).toEqual([])
+      const iphone = unit('%#@fils@ on iPhone')
+      const misspelt = { ...en, variations: { device: { ...en.variations.device, iphone } } }
+      expect(sourceIssues({ en: misspelt, de: en }).map((i) => i[3])).toEqual([
+        'en [device.iphone]: %#@fils@ names no substitution',
+      ])
+      // No source block: the key is what English shows, and it names nothing.
+      const de = withFiles('%#@files@', { forms: dateien })
+      expect(sourceIssues({ de }, '%#@files@')).toEqual([])
+    })
+
+    it('blocks it in a stringsdict source too', () => {
+      const issues = analyze(
+        assembleLegacyCatalogs([
+          { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(format)) },
+          {
+            path: 'App/de.lproj/L.stringsdict',
+            buffer: Buffer.from(stringsdict(format + files(forms('%d Datei', '%d Dateien')))),
+          },
+        ]),
+        defaultConfig(),
+      ).issues
+      expect(issues.map((i) => [i.severity, i.class, i.language, i.message])).toEqual([
+        ['error', 'formatSpecifier', 'en', 'en: %#@files@ names no substitution'],
+      ])
+    })
+  })
+
   it('blocks substitutions with no format string to use them', () => {
     // xcstringstool refuses this, and the parser reads it as no string at
     // all; the stringsdict form is below.

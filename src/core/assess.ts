@@ -190,7 +190,7 @@ function assessPair(
     ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
     ...(noFormat ? ['no format string for its substitutions'] : []),
     ...undefinedSubstitutions(direct, localization.substitutions).map(
-      (name) => `%#@${name}@ names no substitution`,
+      ({ name }) => `%#@${name}@ names no substitution`,
     ),
   ]
   if (gaps.length > 0) {
@@ -393,8 +393,8 @@ function absentSubstitutionBranches(
 function referencedSubstitutions(
   leaves: Leaf[],
   substitutions: Record<string, Substitution> | undefined,
-): Array<{ name: string; defined: boolean }> {
-  const seen = new Map<string, boolean>()
+): SubstitutionReference[] {
+  const seen = new Map<string, SubstitutionReference>()
   for (const leaf of leaves) {
     const depth = leaf.path.length
     const label = leafPathLabel(leaf.path)
@@ -412,10 +412,28 @@ function referencedSubstitutions(
       const filed = depth > 0 && Object.hasOwn(table, scoped) ? scoped : name
       const node = Object.hasOwn(table, filed) ? table[filed] : undefined
       const defined = variesByPlural || (node !== undefined && collectLeaves(node).length > 0)
-      seen.set(filed, (seen.get(filed) ?? false) || defined)
+      const first = seen.get(filed)
+      seen.set(filed, {
+        name: filed,
+        reference: name,
+        leaf: first?.leaf ?? leaf,
+        defined: (first?.defined ?? false) || defined,
+      })
     }
   }
-  return [...seen].map(([name, defined]) => ({ name, defined }))
+  return [...seen.values()]
+}
+
+/** A substitution some format string references. */
+export interface SubstitutionReference {
+  /** The name it is filed under, device-scoped for a stringsdict device branch. */
+  name: string
+  /** The name as the format string writes it, in `%#@name@`. */
+  reference: string
+  /** The first string that references it. */
+  leaf: Leaf
+  /** Whether there is a substitution with something in it behind the reference. */
+  defined: boolean
 }
 
 /**
@@ -423,13 +441,11 @@ function referencedSubstitutions(
  * as typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
  * stringsdict variable whose branches it cannot read is the same.
  */
-function undefinedSubstitutions(
+export function undefinedSubstitutions(
   direct: Leaf[],
   substitutions: Record<string, Substitution> | undefined,
-): string[] {
-  return referencedSubstitutions(direct, substitutions)
-    .filter(({ defined }) => !defined)
-    .map(({ name }) => name)
+): SubstitutionReference[] {
+  return referencedSubstitutions(direct, substitutions).filter(({ defined }) => !defined)
 }
 
 /** A leaf's label with its width steps left out, which every language sets for itself. */
