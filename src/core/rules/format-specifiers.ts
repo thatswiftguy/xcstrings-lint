@@ -127,6 +127,7 @@ export const formatSpecifierRule: Rule = {
               sourceSubstitutions: source.substitutions,
               targetSubstitutions: substitutions,
               formatted,
+              substitutionSources: pair.substitutionSources,
             })
             return {
               reference: reference.unit.value,

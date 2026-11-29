@@ -416,7 +416,11 @@ export function isFormatString(value: string): boolean {
   return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0
 }
 
-export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed'
+/**
+ * `substitution`: a `%#@name@` at an argument its source counterpart does not
+ * read, though the type there matches -- it shows another argument's count.
+ */
+export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed' | 'substitution'
 
 export interface FormatMismatch {
   kind: MismatchKind
@@ -458,6 +462,12 @@ export interface FormatComparisonOptions {
    */
   sourceArgument?: string | undefined
   targetArgument?: string | undefined
+  /**
+   * For each of the translation's substitutions, the source substitution it
+   * translates, when a translator renamed a stringsdict variable. Any other
+   * is held to the source's of the same name.
+   */
+  substitutionSources?: ReadonlyMap<string, string> | undefined
 }
 
 interface Resolved {
@@ -603,11 +613,43 @@ export function compareFormatSpecifiers(
   // string reads an argument that was never passed.
   const formatted = options.formatted ?? isFormatString(source)
   const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options
-  const scanOptions = { literalPercents: !formatted, wordSuffixes: !formatted }
-  const sourceScan = scanFormatSpecifiers(source, { ...scanOptions, substitutions: sourceSubstitutions })
-  const targetScan = scanFormatSpecifiers(target, { ...scanOptions, substitutions: targetSubstitutions })
+  const prose = !formatted
+  const sourceScan = scanFormatSpecifiers(source, {
+    literalPercents: prose,
+    wordSuffixes: prose,
+    substitutions: sourceSubstitutions,
+  })
+  const targetScan = scanFormatSpecifiers(target, {
+    literalPercents: prose,
+    wordSuffixes: prose,
+    substitutions: targetSubstitutions,
+  })
   const sourceMap = byPosition(sourceScan.specifiers, sourceSubstitutions, sourceArgument)
   const targetMap = byPosition(targetScan.specifiers, targetSubstitutions, targetArgument)
+
+  // The arguments each source substitution reads, by name.
+  const sourceReads = new Map<string, number[]>()
+  for (const { kind, substitutionName: name, position } of sourceScan.specifiers) {
+    if (kind !== 'substitution' || name === undefined) continue
+    sourceReads.set(name, [...(sourceReads.get(name) ?? []), position])
+  }
+  /**
+   * Whether a translation's `%#@name@` stands at an argument the source
+   * substitution it translates does not read. Two variables of one type
+   * swapped without positions pass the type check, and each shows the
+   * other's count -- "In 1 Ordner: 5 Dateien" for 1 file in 5 folders.
+   */
+  const readsAnother = (occurrence: Resolved, position: number): boolean => {
+    const name = occurrence.specifier.substitutionName
+    if (occurrence.specifier.kind !== 'substitution' || name === undefined) return false
+    const from = options.substitutionSources?.get(name) ?? name
+    const reads = sourceReads.get(from)
+    if (reads === undefined || reads.includes(position)) return false
+    // Two argNums that differ are the rule's argNum check to report.
+    const argNum = targetSubstitutions?.[name]?.argNum
+    const sourceArgNum = sourceSubstitutions?.[from]?.argNum
+    return argNum === undefined || sourceArgNum === undefined || argNum === sourceArgNum
+  }
 
   // Reported first because it explains the shifted positions that follow.
   const mismatches: FormatMismatch[] = formatted ? malformedIn(sourceScan, targetScan) : []
@@ -640,29 +682,48 @@ export function compareFormatSpecifiers(
       continue
     }
 
+    if (!expected || !found) continue
+
     const expectation = expectationFor(sourceMap.get(position) ?? [])
-    if (!expectation) continue
-    const { reference, widthKnown } = expectation
+    const occurrences = targetMap.get(position) ?? []
 
     // An unknown type in the translation is an unresolved substitution or
     // `%arg`; do not invent a mismatch we cannot stand behind.
-    const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown')
+    const comparable = occurrences.filter((o) => o.typeClass !== 'unknown')
 
-    const wrongType = distinctByDisplay(
-      comparable.filter((o) => o.typeClass !== reference.typeClass),
-    )
-    for (const occurrence of wrongType) {
+    if (expectation) {
+      const { reference } = expectation
+      const wrongType = distinctByDisplay(
+        comparable.filter((o) => o.typeClass !== reference.typeClass),
+      )
+      for (const occurrence of wrongType) {
+        mismatches.push({
+          kind: 'type',
+          severity: 'error',
+          position,
+          expected: reference.display,
+          found: occurrence.display,
+          message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
+        })
+      }
+      // A crash at this position outranks anything else at the same one.
+      if (wrongType.length > 0) continue
+    }
+
+    const swapped = distinctByDisplay(occurrences.filter((o) => readsAnother(o, position)))
+    for (const occurrence of swapped) {
       mismatches.push({
-        kind: 'type',
+        kind: 'substitution',
         severity: 'error',
         position,
-        expected: reference.display,
+        expected: expected.display,
         found: occurrence.display,
-        message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
+        message: `expected ${expected.display} at position ${position}, found ${occurrence.display}`,
       })
     }
-    // A crash at this position outranks a width change at the same one.
-    if (wrongType.length > 0 || !widthKnown) continue
+    // A count shown in the wrong place outranks a width change.
+    if (swapped.length > 0 || !expectation?.widthKnown) continue
+    const { reference } = expectation
 
     for (const occurrence of distinctByDisplay(
       comparable.filter((o) => o.width !== reference.width),

@@ -533,6 +533,78 @@ describe('substitution branches', () => {
     ])
   })
 
+  it('blocks a stringsdict that swaps two variables of one type without positions', () => {
+    // Each %#@var@ reads the argument at its own place in the format key:
+    // "In %#@folders@: %#@files@" shows "In 1 Ordner: 5 Dateien" for 1 file
+    // in 5 folders. Writing the positions out is the fix.
+    const en = (type: string) => ({
+      k:
+        format('%#@files@ in %#@folders@') +
+        variable('files', type, `%${type} file`, `%${type} files`) +
+        variable('folders', type, `%${type} folder`, `%${type} folders`),
+    })
+    const de = (value: string, type: string, files = 'files') => ({
+      k:
+        format(value) +
+        variable(files, type, `%${type} Datei`, `%${type} Dateien`) +
+        variable('folders', type, `%${type} Ordner`, `%${type} Ordnern`),
+    })
+    for (const type of ['d', 'lld']) {
+      const swapped = legacy(en(type), de('In %#@folders@: %#@files@', type)).issues
+      expect(swapped.map((i) => [i.severity, i.message, i.fingerprint])).toEqual([
+        [
+          'error',
+          'de: expected %#@files@ at position 1, found %#@folders@',
+          JSON.stringify(['', 1, 'substitution']),
+        ],
+        [
+          'error',
+          'de: expected %#@folders@ at position 2, found %#@files@',
+          JSON.stringify(['', 2, 'substitution']),
+        ],
+      ])
+      expect(legacy(en(type), de('In %2$#@folders@: %1$#@files@', type)).issues).toEqual([])
+    }
+    // A variable the translator renamed in place reads the same argument.
+    expect(legacy(en('d'), de('%#@dateien@ in %#@folders@', 'd', 'dateien')).issues).toEqual([])
+  })
+
+  it('blocks a catalog reorder that is not the one xcstringstool compiles', () => {
+    const files = { one: '%arg file', other: '%arg files' }
+    const folders = { one: '%arg folder', other: '%arg folders' }
+    const dateien = { one: '%arg Datei', other: '%arg Dateien' }
+    const ordner = { one: '%arg Ordner', other: '%arg Ordnern' }
+    const both = (root: string, argNums: [number, number] | [], german = false) =>
+      substituted(root, {
+        files: { formatSpecifier: 'lld', forms: german ? dateien : files, argNum: argNums[0] },
+        folders: { formatSpecifier: 'lld', forms: german ? ordner : folders, argNum: argNums[1] },
+      })
+    const messages = (en: unknown, de: unknown) =>
+      formatIssues({ '%lld files in %lld folders': { localizations: { en, de } } }).map((i) => i.message)
+    const swapped = [
+      'de: expected %#@files@ at position 1, found %#@folders@',
+      'de: expected %#@folders@ at position 2, found %#@files@',
+    ]
+    // With argNum, an unpositioned reorder compiles to "In %2$#@folders@:
+    // %1$#@files@" and renders "In 5 Ordnern: 1 Datei".
+    const en = both('%#@files@ in %#@folders@', [1, 2])
+    expect(messages(en, both('In %#@folders@: %#@files@', [1, 2], true))).toEqual([])
+    // Without it, the reorder stays as written: "In 1 Ordner: 5 Dateien".
+    const bare = both('%#@files@ in %#@folders@', [])
+    expect(messages(bare, both('In %#@folders@: %#@files@', [], true))).toEqual(swapped)
+    // A position written out is kept whatever argNum says, and picks the
+    // plural form from that argument: "In 5 Ordner: 1 Dateien".
+    expect(messages(en, both('In %1$#@folders@: %2$#@files@', [1, 2], true))).toEqual([
+      'de: expected %#@files@ at position 1, found %1$#@folders@',
+      'de: expected %#@folders@ at position 2, found %2$#@files@',
+    ])
+    // argNums that swap are reported once each, by the argNum check.
+    expect(messages(en, both('In %#@folders@: %#@files@', [2, 1], true))).toEqual([
+      "de [files]: the substitution reads argument 2, but the source's reads argument 1",
+      "de [folders]: the substitution reads argument 1, but the source's reads argument 2",
+    ])
+  })
+
   it('checks every branch of the substitutions xcstringstool writes under each device', () => {
     // Regression: an identical German copy of this read as eight errors.
     const device = (body: string) =>

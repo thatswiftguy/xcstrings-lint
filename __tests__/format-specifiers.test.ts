@@ -131,6 +131,50 @@ describe('String Catalog extensions', () => {
     ])
   })
 
+  it('reports two substitutions of one type that swap arguments', () => {
+    // A stringsdict "In %#@folders@: %#@files@" reads folders from the files
+    // count: "In 1 Ordner: 5 Dateien" for 1 file in 5 folders.
+    const d = { files: { formatSpecifier: 'd' }, folders: { formatSpecifier: 'd' } }
+    const compare = (target: string, options = {}) =>
+      compareFormatSpecifiers('%#@files@ in %#@folders@', target, {
+        sourceSubstitutions: d,
+        targetSubstitutions: d,
+        ...options,
+      })
+    expect(compare('In %#@folders@: %#@files@')).toEqual([
+      expect.objectContaining({
+        kind: 'substitution',
+        severity: 'error',
+        position: 1,
+        message: 'expected %#@files@ at position 1, found %#@folders@',
+      }),
+      expect.objectContaining({ kind: 'substitution', position: 2, found: '%#@files@' }),
+    ])
+    expect(compare('In %2$#@folders@: %1$#@files@')).toEqual([])
+    // Undeclared types do not hide it.
+    expect(compareFormatSpecifiers('%#@a@ %#@b@', '%#@b@ %#@a@').map((m) => m.kind)).toEqual([
+      'substitution',
+      'substitution',
+    ])
+    // A variable the translator renamed is held to the one it translates.
+    const renamed = new Map([
+      ['ordner', 'folders'],
+      ['dateien', 'files'],
+    ])
+    expect(compare('In %#@ordner@: %#@dateien@', { substitutionSources: renamed })).toHaveLength(2)
+    expect(compare('In %2$#@ordner@: %1$#@dateien@', { substitutionSources: renamed })).toEqual([])
+  })
+
+  it('leaves a substitution whose argNum differs to the argNum check', () => {
+    // xcstringstool compiles each to its argNum, which the rule compares.
+    expect(
+      compareFormatSpecifiers('%#@files@ in %#@folders@', 'In %#@folders@: %#@files@', {
+        sourceSubstitutions: { files: { argNum: 1 }, folders: { argNum: 2 } },
+        targetSubstitutions: { files: { argNum: 2 }, folders: { argNum: 1 } },
+      }),
+    ).toEqual([])
+  })
+
   it('reads %arg as the substituted argument, not as %a followed by "rg"', () => {
     expect(kinds('%arg files')).toEqual(['argument'])
     expect(raws('%arg files')).toEqual(['%arg'])
