@@ -390,11 +390,12 @@ function noticeSparseCheckout(
  * Load the base revision, if there is one to load.
  *
  * In ratchet mode a missing base is fatal: without it there is nothing to
- * ratchet against and passing everything would be a lie. In full mode it is
- * only a notice -- the check still works, it just cannot say which problems are
- * new, so a local run or a `schedule` event degrades instead of failing. A base
- * with a file that cannot be read is the same: in full mode it costs the split,
- * never the run.
+ * ratchet against and passing everything would be a lie. In full mode it never
+ * fails the run -- the check still works, it just cannot say which problems are
+ * new. A local run or a `schedule` event, with no base, degrades quietly; a
+ * base the event names but this run cannot use gets a warning. A base with a
+ * file that cannot be read is the same: in full mode it costs the split, never
+ * the run.
  */
 function resolveBaseline(
   options: LintOptions,
@@ -425,7 +426,10 @@ function resolveBaseline(
 
   const unavailable = (why: string | undefined): undefined => {
     if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${why}`)
-    options.onNotice?.(`${why} -- reporting every issue without marking which are new`)
+    // A warning, not a notice: this run was given a base, so its reader
+    // expects the split, and in the log alone a run that lost it looked the
+    // same as one that never had a base.
+    warn(`${why} -- reporting every issue without marking which are new`, 'comparison')
     return undefined
   }
 

@@ -440,6 +440,35 @@ describe('a comparison against the base tip instead of the merge base', () => {
   })
 })
 
+describe('full mode with a base it cannot use', () => {
+  it('warns that it dropped the new/pre-existing split', async () => {
+    // Regression: only a log line said so, and a run that had lost the split
+    // looked the same in the checks UI as one that never had a base.
+    await withRepo({ 'App/L.xcstrings': '{ not json' }, { 'App/L.xcstrings': translated }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, baseRef: 'main' })
+      // The repair passes; it only loses the split.
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message)).toEqual([
+        expect.stringMatching(
+          /^could not read 1 catalog file\(s\) at [0-9a-f]{40}, .* -- reporting every issue without marking which are new$/,
+        ),
+      ])
+      expect(seen.infos.join('\n')).not.toContain('could not read')
+      // There is no comparison left to call approximate.
+      expect(seen.comments[0]).not.toContain('Approximate comparison')
+    })
+  })
+
+  it('and still stops in ratchet mode', async () => {
+    await withRepo({ 'App/L.xcstrings': translated }, {}, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'no-such-branch' })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/^Ratchet mode could not resolve the base branch/)
+      expect(seen.warnings).toEqual([])
+    })
+  })
+})
+
 describe('annotations', () => {
   /** `count` keys with no German, and one that has it so German is a target. */
   function backlog(count: number, extra: Record<string, unknown> = {}): string {

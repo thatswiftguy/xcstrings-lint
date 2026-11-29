@@ -660,11 +660,18 @@ describe('comparing against a base branch', () => {
   it('degrades to no comparison in full mode when the base cannot be resolved', () => {
     withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
       const notices: string[] = []
-      const { report } = run(dir, { baseRef: 'no-such-branch', onNotice: (m) => notices.push(m) })
-      // Still a complete check; it just cannot say which problems are new.
+      const warnings: string[] = []
+      const { report } = run(dir, {
+        baseRef: 'no-such-branch',
+        onNotice: (m) => notices.push(m),
+        onWarning: (m) => warnings.push(m),
+      })
+      // Still a complete check; it just cannot say which problems are new --
+      // and says so as a warning, since the reader is expecting the split.
       expect(report.comparedToBase).toBe(false)
       expect(report.blocking.map((i) => i.key).sort()).toEqual(['fresh_gap', 'old_gap'])
-      expect(notices.join(' ')).toMatch(/could not resolve the base branch/)
+      expect(warnings.join(' ')).toMatch(/could not resolve the base branch/)
+      expect(notices.join(' ')).not.toMatch(/could not resolve the base branch/)
     })
   })
 
@@ -725,13 +732,23 @@ describe('a base with a catalog that cannot be read', () => {
       branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': translatedOnly })
       const base = gitIn(dir, 'rev-parse', 'main')
       const notices: string[] = []
-      const result = run(dir, { baseRef: 'main', onNotice: (m) => notices.push(m) })
+      const warnings: Array<[string, string]> = []
+      const result = run(dir, {
+        baseRef: 'main',
+        onNotice: (m) => notices.push(m),
+        onWarning: (m, topic) => warnings.push([topic, m]),
+      })
       // The repair this pull request makes is exactly what should pass.
       expect(result.parseErrors).toEqual([])
       expect(result.report.comparedToBase).toBe(false)
       expect(exitCodeFor(result)).toBe(0)
-      expect(notices.join('\n')).toContain(`could not read 1 catalog file(s) at ${base}`)
-      expect(notices.join('\n')).toContain('App/L.xcstrings (invalid JSON')
+      // A warning, not a line in the log: the split the reader expects is gone.
+      expect(warnings).toEqual([
+        ['comparison', expect.stringContaining(`could not read 1 catalog file(s) at ${base}`)],
+      ])
+      expect(warnings[0]?.[1]).toContain('App/L.xcstrings (invalid JSON')
+      expect(warnings[0]?.[1]).toContain('reporting every issue without marking which are new')
+      expect(notices.join('\n')).not.toContain('could not read')
     })
   })
 
