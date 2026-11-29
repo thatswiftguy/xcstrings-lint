@@ -1002,6 +1002,76 @@ describe('job summary', () => {
     expect(summary).not.toMatch(GLUED_HEADING)
   })
 
+  describe('size', () => {
+    /** GitHub drops a step summary over this many UTF-8 bytes -- all of it. */
+    const GITHUB_LIMIT = 1024 * 1024
+    const sentence = 'この文章は利用規約の一部です。'
+
+    /** A ja-source catalog: the keys are the Japanese sentences, three bytes a character. */
+    function japanese(perState: number, repeat: number): ReportInput {
+      const strings: Record<string, unknown> = {}
+      for (const [s, state] of (['missing', 'empty', 'new', 'needs_review'] as const).entries()) {
+        for (let i = 0; i < perState; i++) {
+          const key = `${s}-${i}番目：${sentence.repeat(repeat)}`
+          const ko =
+            state === 'missing' ? {} : { ko: unit(state === 'empty' ? '' : '번역', state === 'empty' ? 'translated' : state) }
+          strings[key] = { extractionState: 'manual', localizations: { ja: unit(key), ...ko } }
+        }
+      }
+      return reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings, 'ja') })
+    }
+
+    it('measures the limit in bytes, not characters', () => {
+      // Regression: 900,000 was compared with body.length. This summary is
+      // about 400,000 characters but over 1.2 MB, so GitHub dropped all of it.
+      const input = japanese(200, 33)
+      const summary = renderSummary(input)
+      expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      // Fewer rows, never fewer sections: every class, its count and the
+      // coverage table are still there, and the summary says what it left out.
+      for (const heading of ['Missing translations', 'Empty values', 'Untranslated (new)']) {
+        expect(summary).toContain(`<b>${heading}</b> · 200</summary>`)
+      }
+      expect(summary).toContain('<summary>Warnings · 200</summary>')
+      expect(summary).toContain('| `ko` | 25% | 200 / 800 | 100% | ✕ below |')
+      expect(summary).toContain("_Each list shows at most 50 rows, to stay under GitHub's 1 MiB limit")
+      expect(summary).toContain('_+ 150 more keys._')
+      expectWellFormed(summary)
+    })
+
+    it('keeps the counts when not even a few rows fit', () => {
+      const input = japanese(1, 40_000)
+      const summary = renderSummary(input)
+      expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      expect(summary).toContain('<b>Missing translations</b> · 1</summary>')
+      expect(summary).toContain('_1 key not listed._')
+      expect(summary).toContain('### Coverage')
+      expectWellFormed(summary)
+
+      const comment = renderComment(input)
+      expect(comment.length).toBeLessThanOrEqual(MAX_COMMENT_LENGTH)
+      expect(comment).toContain('<b>Missing translations</b> · 1</summary>')
+      expectWellFormed(comment)
+    })
+
+    it('cuts parse errors to the same limit, on a line', () => {
+      const huge = Object.assign(new Error(`<key>${sentence.repeat(30_000)}</key> has no value`), {
+        name: 'CatalogParseError',
+        file: 'App/ja.lproj/Localizable.stringsdict',
+      }) as never
+      const rendered = renderParseErrors([huge, huge, huge])
+      expect(Buffer.byteLength(rendered, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      expect(rendered).toContain('could not read 3 files')
+      expect(rendered).toContain("_Truncated to fit GitHub's 1 MiB limit._")
+      expect(rendered).toContain('not a translation gap')
+      expectWellFormed(rendered)
+    })
+
+    it('leaves a summary that fits exactly as it was', () => {
+      expect(renderSummary(failingScenario())).not.toContain('1 MiB')
+    })
+  })
+
   it('renders parse errors as their own kind of problem', () => {
     const rendered = renderParseErrors([
       Object.assign(new Error('invalid JSON at line 4, column 2'), {
