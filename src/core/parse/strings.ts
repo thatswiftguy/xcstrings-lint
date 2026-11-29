@@ -346,6 +346,10 @@ function parsePlist(
   fail: (offset: number, message: string) => never,
 ): PlistValue | undefined {
   let i = 0
+  // Once a search for `]` has come back empty, every later one would too.
+  // Remembering that keeps a file of many `<![` declarations linear instead of
+  // rescanning to the end of the file for each one.
+  let noCloseBracketFrom = Infinity
 
   const skipTrivia = (): void => {
     for (;;) {
@@ -361,11 +365,24 @@ function parsePlist(
         continue
       }
       if (text.startsWith('<!', i)) {
-        // DOCTYPE, possibly with an internal subset in brackets.
-        const bracket = text.indexOf('[', i)
+        // DOCTYPE, possibly with an internal subset in brackets. The `[` only
+        // counts inside this declaration, so look for it no further than its
+        // `>` -- an unbounded search runs to the end of the file every time.
         const close = text.indexOf('>', i)
-        if (bracket !== -1 && close !== -1 && bracket < close) {
-          const endSubset = text.indexOf(']', bracket)
+        const end = close === -1 ? text.length : close
+        let bracket = -1
+        for (let j = i + 2; j < end; j++) {
+          if (text[j] === '[') {
+            bracket = j
+            break
+          }
+        }
+        if (bracket !== -1 && close !== -1) {
+          let endSubset = -1
+          if (bracket < noCloseBracketFrom) {
+            endSubset = text.indexOf(']', bracket)
+            if (endSubset === -1) noCloseBracketFrom = bracket
+          }
           const after = text.indexOf('>', endSubset === -1 ? bracket : endSubset)
           i = after === -1 ? text.length : after + 1
         } else {

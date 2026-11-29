@@ -249,6 +249,41 @@ describe('.stringsdict parsing', () => {
   })
 })
 
+/** A stringsdict with Apple's own header around `body`. */
+const plist = (body: string) =>
+  '<?xml version="1.0" encoding="UTF-8"?>\n' +
+  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+  `<plist version="1.0">\n${body}\n</plist>\n`
+
+const stringsdict = (text: string) =>
+  parseStringsdictFile('App/de.lproj/L.stringsdict', Buffer.from(text))
+
+describe('DOCTYPE declarations', () => {
+  const tail = '<plist version="1.0"><dict><key>a</key><dict></dict></dict></plist>'
+  const timed = (text: string) => {
+    const started = performance.now()
+    stringsdict(text)
+    return performance.now() - started
+  }
+
+  // Each declaration used to search for `[` (and then `]`) all the way to the
+  // end of the file, so many of them took quadratic time: about two seconds
+  // for 800 KB, and hours for a few tens of megabytes.
+  it('skips many declarations in linear time', () => {
+    expect(timed('<!x>'.repeat(400_000) + tail)).toBeLessThan(1000)
+    expect(timed('<![>'.repeat(400_000) + tail)).toBeLessThan(1000)
+  })
+
+  it('still skips an internal subset, including one that contains ">"', () => {
+    const subset = plist('<dict><key>a</key><dict></dict></dict>').replace(
+      '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '[ <!ENTITY x "y"> ]>',
+    )
+    expect(subset).toContain('<!ENTITY')
+    expect(stringsdict(subset).map((e) => e.key)).toEqual(['a'])
+  })
+})
+
 describe('lproj layout', () => {
   it('pulls the language and table out of a path', () => {
     expect(legacyFileInfo('App/Resources/de.lproj/Localizable.strings')).toEqual({
