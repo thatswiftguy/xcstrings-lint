@@ -72,11 +72,28 @@ describe('exit codes', () => {
         expect(await runAction(rt)).toBe(2)
         // The copy here parses; every surface has to say the broken one is
         // the base's, and none may point at a line of this one.
-        const [annotation] = seen.errors.filter((e) => e.properties?.title === 'Unreadable catalog')
-        expect(annotation?.properties).toEqual({ title: 'Unreadable catalog', file: 'App/L.xcstrings' })
+        const [annotation] = seen.errors.filter((e) => e.properties?.file !== undefined)
+        expect(annotation?.properties).toEqual({ title: 'Unreadable on the base', file: 'App/L.xcstrings' })
         for (const text of [annotation?.message, seen.summaries[0], seen.comments[0]]) {
           expect(text).toMatch(/unreadable at [0-9a-f]{40}, the base this change is compared against/)
         }
+      },
+    )
+  })
+
+  it('titles each unreadable copy by whose it is', async () => {
+    // Regression: a catalog broken on the base was titled "Unreadable
+    // catalog" like one broken here, while the copy here parses.
+    await withRepo(
+      { 'App/L.xcstrings': '{ not json', 'App/M.xcstrings': translated },
+      { 'App/L.xcstrings': translated, 'App/M.xcstrings': '{ nope' },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(2)
+        expect(issueAnnotations(seen).map((a) => [a.properties?.file, a.properties?.title])).toEqual([
+          ['App/M.xcstrings', 'Unreadable catalog'],
+          ['App/L.xcstrings', 'Unreadable on the base'],
+        ])
       },
     )
   })

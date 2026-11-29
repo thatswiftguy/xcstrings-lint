@@ -2,7 +2,12 @@ import type { AnnotationProperties } from '@actions/core'
 import { ConfigError } from '../core/config.js'
 import { BaseRefError } from '../core/revision.js'
 import { CatalogParseError, type Issue } from '../core/types.js'
-import { exitCodeFor, type LintResult, type WarningTopic } from '../lint.js'
+import {
+  BaseCatalogParseError,
+  exitCodeFor,
+  type LintResult,
+  type WarningTopic,
+} from '../lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations, type Annotation } from '../report/annotations.js'
 import { renderComment, truncate } from '../report/comment.js'
 import {
@@ -107,8 +112,11 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
     // setFailed below is the tenth error, so nine files get an annotation.
     const shown = result.parseErrors.slice(0, DEFAULT_MAX_PER_LEVEL - 1)
     for (const parseError of shown) {
+      // A base copy's annotation sits on the file here, which may well parse,
+      // so its title says up front whose copy is broken.
+      const onBase = parseError instanceof BaseCatalogParseError
       rt.error(parseError.message, {
-        title: 'Unreadable catalog',
+        title: onBase ? 'Unreadable on the base' : 'Unreadable catalog',
         file: parseError.file,
         ...(parseError.line === undefined ? {} : { startLine: parseError.line }),
       })

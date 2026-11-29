@@ -76,8 +76,8 @@ export interface LintResult {
    * coverage for a file we failed to parse would be worse than stopping.
    *
    * Files in the working tree, plus -- in ratchet mode only -- a file whose
-   * copy on the base could not be read while head still has it: see
-   * `unreadableOnBase`.
+   * copy on the base could not be read while head still has it: a
+   * `BaseCatalogParseError`, see `unreadableOnBase`.
    */
   parseErrors: CatalogParseError[]
 }
@@ -215,6 +215,22 @@ function nothingToCheck(matched: string[], stray: string[], config: ResolvedConf
 }
 
 /**
+ * A catalog the working tree has that cannot be read on the base it is
+ * compared against. The copy here may parse fine, so whatever reports it has
+ * to say whose copy is broken, and `revision` says so without anyone having
+ * to read the message.
+ */
+export class BaseCatalogParseError extends CatalogParseError {
+  readonly revision = 'base'
+
+  constructor(file: string, message: string) {
+    // No line: one would be the base copy's, and read as pointing at this one.
+    super(file, message)
+    this.name = 'BaseCatalogParseError'
+  }
+}
+
+/**
  * Base files ratchet mode could not read, as errors that say the bad copy is
  * the base's.
  *
@@ -230,14 +246,14 @@ function nothingToCheck(matched: string[], stray: string[], config: ResolvedConf
 function unreadableOnBase(
   baseline: Baseline | undefined,
   headFiles: string[],
-): CatalogParseError[] {
+): BaseCatalogParseError[] {
   if (!baseline) return []
   const atHead = new Set(headFiles)
   return baseline.scan.errors
     .filter((error) => atHead.has(error.file))
     .map(
       (error) =>
-        new CatalogParseError(
+        new BaseCatalogParseError(
           error.file,
           `unreadable at ${baseline.label}, the base this change is compared against: ` +
             `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +

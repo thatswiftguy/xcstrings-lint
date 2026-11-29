@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { ConfigError, parseConfig } from '../src/core/config.js'
-import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
+import { CatalogParseError } from '../src/core/types.js'
+import { BaseCatalogParseError, BaseRefError, exitCodeFor, lint } from '../src/lint.js'
 import {
   branchRepo,
   commit,
@@ -684,6 +685,25 @@ describe('comparing against a base branch', () => {
         const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
         expect(result.parseErrors).toHaveLength(1)
         expect(exitCodeFor(result)).toBe(2)
+      },
+    )
+  })
+
+  it('marks which unreadable copy is the base’s, not only in the wording', () => {
+    // Regression: only the message said the broken copy was the base's, so
+    // nothing reporting it could tell without parsing English.
+    withRepo(
+      { 'App/L.xcstrings': '{ not json', 'App/M.xcstrings': after },
+      { 'App/L.xcstrings': after, 'App/M.xcstrings': '{ nope' },
+      (dir) => {
+        const { parseErrors } = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(parseErrors.map((e) => [e.file, e instanceof BaseCatalogParseError])).toEqual([
+          ['App/M.xcstrings', false],
+          ['App/L.xcstrings', true],
+        ])
+        expect(parseErrors[1]).toBeInstanceOf(CatalogParseError)
+        expect(parseErrors[1]).toMatchObject({ revision: 'base' })
+        expect(parseErrors[0]).not.toHaveProperty('revision')
       },
     )
   })
