@@ -37,6 +37,12 @@ export interface ReportInput {
   baseCaveats?: string[] | undefined
   shortfalls: ThresholdShortfall[]
   threshold: number
+  /**
+   * The languages held to the threshold, as configured. Undefined holds every
+   * target language to it. The rest are assessed and reported, never gated,
+   * so a pass says nothing about them.
+   */
+  required?: string[] | undefined
   /** How many files the globs matched. */
   filesScanned: number
   /** Annotations the per-level cap discarded. */
@@ -229,6 +235,45 @@ export function renderBaseCaveats(input: ReportInput): string[] {
   )
 }
 
+/** Whether `language` is held to the threshold: every target is, unless `required` names some. */
+export function isGated(input: ReportInput, language: string): boolean {
+  return input.required === undefined || input.required.includes(language)
+}
+
+/**
+ * What a passing run can say about coverage, worded once so the comment and
+ * the summary cannot disagree. `where` goes after a claim about every string,
+ * e.g. " across 2 files".
+ *
+ * A pass is not the same as complete. With a threshold under 100, or with
+ * `missing` moved to warnOn, a run passes with strings still untranslated, and
+ * "fully translated" would be a claim the coverage table -- and the Warnings
+ * section -- contradicts. And with `required`, only those languages were held
+ * to anything: a language outside it can sit at 50% on a passing run, so the
+ * claim is about the required languages, never every language.
+ */
+export function passingCoverage(input: ReportInput, where = ''): string {
+  const measured = Object.values(input.result.coverage)
+  // Only source languages: nothing was measured, so "every language is fully
+  // translated" would be true of nothing and read as a result.
+  if (measured.length === 0) return `No target languages to check${where}.`
+  const gated = measured.filter((coverage) => isGated(input, coverage.language))
+  // Every required language is a source language, which a pass implies once
+  // something was measured: a required language no catalog has falls short.
+  if (gated.length === 0) return `No required language to check${where}.`
+
+  const subject = input.required === undefined ? 'Every language' : 'Every required language'
+  // Counts, not the rounded percentage, for the same reason the gate uses them.
+  const lowest = gated
+    .filter((coverage) => coverage.translated < coverage.translatable)
+    .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
+  if (!lowest) return `${subject} is fully translated${where}.`
+  return (
+    `${subject} meets the ${input.threshold}% threshold — ` +
+    `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
+  )
+}
+
 export interface CoverageRow {
   language: string
   percent: number
@@ -256,20 +301,45 @@ export function coverageRows(input: ReportInput): CoverageRow[] {
   })
 }
 
+/**
+ * Every target language's standing coverage, and whether it was held to the
+ * threshold.
+ *
+ * Only a language the gate compared gets a threshold and a verdict. Ratchet
+ * mode compares none -- it gates on new issues -- so a `✓` beside "100%" on a
+ * language at 50% claimed a check that never ran; the columns go, and a line
+ * says why. A language outside `required` is reported but never gated, so it
+ * reads "not gated" rather than a tick beside a threshold it is below.
+ */
 export function renderCoverageTable(input: ReportInput): string {
   const rows = coverageRows(input)
   if (rows.length === 0) return '_No target languages found._'
 
+  const standing = (row: CoverageRow) => [
+    code(row.language),
+    percent(row.percent),
+    `${row.translated} / ${row.translatable}`,
+  ]
+  if (input.mode === 'ratchet') {
+    return [
+      table(['Language', 'Coverage', 'Translated'], rows.map(standing)),
+      '_Not gated: ratchet mode blocks on new issues, not on coverage._',
+    ].join('\n\n')
+  }
+
   const shortfalls = new Set(input.shortfalls.map((shortfall) => shortfall.language))
   return table(
     ['Language', 'Coverage', 'Translated', 'Threshold', 'Status'],
-    rows.map((row) => [
-      code(row.language),
-      percent(row.percent),
-      `${row.translated} / ${row.translatable}`,
-      percent(input.threshold),
-      shortfalls.has(row.language) ? '✕ below' : '✓',
-    ]),
+    rows.map((row) => {
+      if (!isGated(input, row.language)) return [...standing(row), '—', 'not gated']
+      return [
+        ...standing(row),
+        // As configured, as the comment quotes it: percent() rounds to one
+        // place, and 99.95 read as a tick against "100.0%".
+        `${input.threshold}%`,
+        shortfalls.has(row.language) ? '✕ below' : '✓',
+      ]
+    }),
   )
 }
 
@@ -319,6 +389,10 @@ export interface LanguageGroup {
  * eight near-identical rows is eight times the reading for the same fact. One
  * row saying `de, es, fr, it, ja, ko, pt-BR, zh-Hans -- 3 missing` is the
  * finding; the per-language split only matters when it actually differs.
+ *
+ * `languages` are the targets. A source language gets rows of its own, never
+ * a share of a target's: an empty English string is fixed in the source, not
+ * by a translator, and `de, en` read as two languages being translated.
  */
 export function groupLanguagesByIssues(languages: string[], issues: Issue[]): LanguageGroup[] {
   const empty = (): Record<IssueClass, number> =>
@@ -340,9 +414,10 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
     counts[issue.class]++
   }
 
+  const targets = new Set(languages)
   const grouped = new Map<string, LanguageGroup>()
   for (const [language, counts] of perLanguage) {
-    const key = JSON.stringify(counts)
+    const key = JSON.stringify([targets.has(language), counts])
     const existing = grouped.get(key)
     if (existing) existing.languages.push(language)
     else {
@@ -359,21 +434,36 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
     .sort((a, b) => b.total - a.total || (a.languages[0] ?? '').localeCompare(b.languages[0] ?? ''))
 }
 
-/** `de, fr, ja`, or `all 12 languages` when the group covers every one. */
+/**
+ * `de, fr, ja`, or `all 12 languages` when the cell covers every target.
+ *
+ * Any other language is a source language -- an empty English string, an
+ * English plural with a broken specifier -- and is named after the targets
+ * and marked as the source. Counted among them, `de, en` in a de/fr project
+ * read as "all 2 languages" with fr fully translated.
+ */
 export function renderLanguageCell(
   languages: string[],
-  totalLanguages: number,
+  targets: readonly string[],
   max = MAX_LANGUAGES_PER_CELL,
 ): string {
   if (languages.length === 0) return '—'
-  if (totalLanguages > 1 && languages.length === totalLanguages) {
-    return `all ${totalLanguages} languages`
+  const isTarget = new Set(targets)
+  const unique = [...new Set(languages)]
+  const translated = unique.filter((language) => isTarget.has(language))
+  const sources = unique
+    .filter((language) => !isTarget.has(language))
+    .map((language) => `${code(language)} (source)`)
+
+  let named: string
+  if (targets.length > 1 && translated.length === targets.length) {
+    named = `all ${targets.length} languages`
+  } else if (translated.length > max) {
+    named = `${translated.slice(0, max).map(code).join(', ')} +${translated.length - max} more`
+  } else {
+    named = translated.map(code).join(', ')
   }
-  if (languages.length > max) {
-    const shown = languages.slice(0, max).map(code).join(', ')
-    return `${shown} +${languages.length - max} more`
-  }
-  return languages.map(code).join(', ')
+  return [named, ...sources].filter(Boolean).join(', ')
 }
 
 /**
@@ -390,12 +480,9 @@ export function renderLanguageTable(languages: string[], issues: Issue[]): strin
   const classes = ALL_ISSUE_CLASSES.filter((c) => groups.some((g) => g.counts[c] > 0))
   if (classes.length === 0) return ''
 
-  // "all N languages" means every row the table could have, source languages
-  // included -- otherwise `de, en` in a de/fr project reads as "all 2".
-  const everyLanguage = new Set([...languages, ...groups.flatMap((g) => g.languages)]).size
   const headers = ['Languages', ...classes.map((c) => CLASS_COLUMNS[c]), 'Total']
   const rows = groups.map((group) => [
-    renderLanguageCell(group.languages, everyLanguage),
+    renderLanguageCell(group.languages, languages),
     ...classes.map((c) => (group.counts[c] === 0 ? '—' : String(group.counts[c]))),
     group.total === 0 ? '✓ clean' : `**${group.total}**`,
   ])
@@ -581,7 +668,7 @@ function renderKeyTable(
   const body = shown.map((row) => [
     ...(options.showCatalog ? [code(row.catalog)] : []),
     code(row.key),
-    renderLanguageCell(row.languages.sort(), languages.length, options.maxLanguages),
+    renderLanguageCell(row.languages.sort(), languages, options.maxLanguages),
     ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
   ])
 

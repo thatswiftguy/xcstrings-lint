@@ -138,6 +138,31 @@ function thresholdScenario(threshold = 100): ReportInput {
   )
 }
 
+/**
+ * Gated on de alone. ja, which is not required, has half of its strings: its
+ * gaps are warnings and it is held to no threshold, so the run passes on de
+ * -- complete, or but for one `new` string.
+ */
+function gatedOnDe(yaml: string, threshold: number, deGap = false): ReportInput {
+  const strings: Record<string, unknown> = {}
+  for (let i = 0; i < 20; i++) {
+    strings[`k${i}`] = {
+      extractionState: 'manual',
+      localizations: {
+        en: unit(`K${i}`),
+        de: unit(`D${i}`, deGap && i === 0 ? 'new' : 'translated'),
+        ...(i % 2 === 0 ? { ja: unit(`J${i}`) } : {}),
+      },
+    }
+  }
+  const resolved = parseConfig(yaml)
+  // lint.ts passes the configured list through; see ReportInput.required.
+  return {
+    ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }, { config: resolved, threshold }),
+    required: resolved.required,
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 
 const ZWJ = String.fromCodePoint(0x200d)
@@ -331,6 +356,17 @@ describe('grouping languages', () => {
     expect(clean.languages).toEqual(['fr', 'ja'])
   })
 
+  it('keeps a source language off the rows of the target languages', () => {
+    // An empty English string counts the same as an empty German one, but en is
+    // not one of the languages being translated: merged, the row read as two
+    // target languages with a gap.
+    const groups = groupLanguagesByIssues(
+      ['de', 'fr'],
+      [issue({ language: 'en', class: 'empty' }), issue({ language: 'de', class: 'empty' })],
+    )
+    expect(groups.filter((g) => g.total > 0).map((g) => g.languages)).toEqual([['de'], ['en']])
+  })
+
   it('sorts the worst-affected group first', () => {
     const groups = groupLanguagesByIssues(
       ['de', 'fr'],
@@ -342,20 +378,29 @@ describe('grouping languages', () => {
 
 describe('language cells', () => {
   it('collapses a full sweep to "all N languages"', () => {
-    expect(renderLanguageCell(['de', 'fr', 'ja'], 3)).toBe('all 3 languages')
+    expect(renderLanguageCell(['de', 'fr', 'ja'], ['de', 'fr', 'ja'])).toBe('all 3 languages')
   })
 
   it('lists them when only some are affected', () => {
-    expect(renderLanguageCell(['de', 'fr'], 3)).toBe('`de`, `fr`')
+    expect(renderLanguageCell(['de', 'fr'], ['de', 'fr', 'ja'])).toBe('`de`, `fr`')
   })
 
   it('truncates a very long list rather than filling the cell', () => {
     const many = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']
-    expect(renderLanguageCell(many, 20)).toBe('`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h` +2 more')
+    const targets = [...many, ...'klmnopqrst']
+    expect(renderLanguageCell(many, targets)).toBe('`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h` +2 more')
   })
 
   it('does not say "all 1 languages" for a single-language project', () => {
-    expect(renderLanguageCell(['de'], 1)).toBe('`de`')
+    expect(renderLanguageCell(['de'], ['de'])).toBe('`de`')
+  })
+
+  it('does not count the source language towards "all" of the targets', () => {
+    // Regression: an empty English string and an empty German one on the same
+    // key made two languages in a de/fr project, and the cell said "all 2".
+    expect(renderLanguageCell(['de', 'en'], ['de', 'fr'])).toBe('`de`, `en` (source)')
+    expect(renderLanguageCell(['de', 'en', 'fr'], ['de', 'fr'])).toBe('all 2 languages, `en` (source)')
+    expect(renderLanguageCell(['en'], ['de', 'fr'])).toBe('`en` (source)')
   })
 })
 
@@ -410,8 +455,18 @@ describe('the summary table', () => {
         issue({ language: 'fr' }),
       ],
     )
-    expect(rendered).toContain('| `de`, `en` |')
+    expect(rendered).toContain('| `de` | — | 1 | **1** |')
+    expect(rendered).toContain('| `en` (source) | — | 1 | **1** |')
     expect(rendered).not.toContain('all 2 languages')
+  })
+
+  it('still says "all" when every target has the same gap as the source', () => {
+    const rendered = renderLanguageTable(
+      ['de', 'fr'],
+      ['de', 'en', 'fr'].map((language) => issue({ language, class: 'empty' })),
+    )
+    expect(rendered).toContain('| all 2 languages | 1 | **1** |')
+    expect(rendered).toContain('| `en` (source) | 1 | **1** |')
   })
 
   it('accounts for issues that belong to no language under the table', () => {
@@ -628,6 +683,50 @@ describe('sticky comment', () => {
     expect(summary).toContain('No target languages to check.')
   })
 
+  describe('with required naming the languages that gate', () => {
+    it('speaks about the required languages, not every language', () => {
+      // Regression: "Every language meets the 90% threshold — the lowest is
+      // `ja` at 50%", a sentence that contradicts itself.
+      const input = gatedOnDe('required: [de]\nfailOn: [missing, empty]\nwarnOn: [new]', 90, true)
+      expect(input.passed).toBe(true)
+      expect(input.result.coverage['ja']?.percent).toBe(50)
+      const expected = 'Every required language meets the 90% threshold — the lowest is `de` at 95%.'
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).not.toContain('Every language')
+        expect(surface).toContain(expected)
+      }
+    })
+
+    it('does not call every language fully translated when only the required ones are', () => {
+      // Regression: "Every language is fully translated" above ja's warnings.
+      const input = gatedOnDe('required: [de]', 100)
+      expect(input.passed).toBe(true)
+      expect(input.nonBlocking.some((issue) => issue.language === 'ja')).toBe(true)
+      expect(renderComment(input)).toContain('Every required language is fully translated across 1 file.')
+      expect(renderSummary(input)).toContain('Every required language is fully translated.')
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).not.toContain('Every language')
+      }
+    })
+
+    it('says so when no required language has anything to translate', () => {
+      // en is the source: nothing is held to the threshold at all.
+      const input = gatedOnDe('required: [en]', 100)
+      expect(input.passed).toBe(true)
+      expect(renderComment(input)).toContain('No required language to check across 1 file.')
+      expect(renderSummary(input)).toContain('No required language to check.')
+    })
+
+    it('words a pass the same way on both surfaces without required', () => {
+      const input = thresholdScenario(50)
+      expect(input.passed).toBe(true)
+      const sentence = 'Every language meets the 50% threshold — the lowest is `fr` at 50%.'
+      expect(renderComment(input)).toContain(sentence)
+      expect(renderSummary(input)).toContain(sentence)
+      expect(renderSummary(cleanScenario())).toContain('Every language is fully translated.')
+    })
+  })
+
   describe('when the run fails on issues and on the threshold', () => {
     // `Count %lld` crashes in de; fr has 2 of 4 strings. Unless missing blocks,
     // the listed issue is not why fr fails, and fixing it alone fails again.
@@ -680,6 +779,30 @@ describe('sticky comment', () => {
       const input = crashAndGap('failOn: [missing, empty, new]')
       expect(input.shortfalls.map((s) => s.language)).toEqual(['fr'])
       expect(renderComment(input)).not.toContain('threshold')
+    })
+
+    it('agrees with the gate when the fix lands exactly on the threshold', () => {
+      // de: 28 of 100 translated, one missing string that blocks, 71 `new` ones
+      // that do not. Fixing the missing one makes 29 of 100, which passes a 29%
+      // gate -- but (29 / 100) * 100 is 28.999999999999996, so the comment said
+      // fixing it would still leave de "at 28%, below the 29% threshold".
+      const strings: Record<string, unknown> = {}
+      for (let i = 0; i < 100; i++) {
+        const de = i < 28 ? unit(`D${i}`) : i === 28 ? undefined : unit(`D${i}`, 'new')
+        strings[`k${i}`] = {
+          extractionState: 'manual',
+          localizations: { en: unit(`K${i}`), ...(de ? { de } : {}) },
+        }
+      }
+      const input = reportFor(
+        { 'App/Localizable.xcstrings': rawCatalog(strings) },
+        { config: parseConfig('failOn: [missing]\nwarnOn: [new]'), threshold: 29 },
+      )
+      expect(input.blocking.map((i) => [i.class, i.key])).toEqual([['missing', 'k28']])
+      expect(input.shortfalls.map((s) => [s.language, s.translated])).toEqual([['de', 28]])
+      const body = renderComment(input)
+      expect(body).toContain('**1 issue** — 1 key across 1 language.')
+      expect(body).not.toContain('still leaves')
     })
   })
 
@@ -763,10 +886,84 @@ describe('sticky comment', () => {
     )
 
     const body = renderComment(input)
-    expect(body).toContain(`**${input.blocking.length} issues** — 2 keys across 2 languages.`)
+    expect(body).toContain(
+      `**${input.blocking.length} issues** — 2 keys across 1 language and the source language.`,
+    )
     const totals = [...body.matchAll(/\| \*\*(\d+)\*\* \|/g)].map((m) => Number(m[1]))
     expect(totals.reduce((a, b) => a + b, 0)).toBe(input.blocking.length)
-    expect(body).toContain('| `en` |')
+    expect(body).toContain('| `en` (source) |')
+  })
+
+  describe('issues in the source language', () => {
+    // An empty English string on `a`, which de leaves empty too, and a German
+    // gap on `b`. de and fr are the languages being translated; en is not.
+    const input = () =>
+      reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          a: { extractionState: 'manual', localizations: { en: unit(''), de: unit(''), fr: unit('Aa') } },
+          b: { extractionState: 'manual', localizations: { en: unit('B'), fr: unit('Be') } },
+        }),
+      })
+
+    it('does not count the source as one more language with a gap', () => {
+      const report = input()
+      expect(report.result.languages).toEqual(['de', 'fr'])
+      expect(report.blocking.map((i) => `${i.class} ${i.key} ${i.language}`).sort()).toEqual([
+        'empty a de',
+        'empty a en',
+        'missing b de',
+      ])
+      // Regression: "2 keys across 2 languages", and the empty key "all 2
+      // languages" -- in a project where fr has every string.
+      const comment = renderComment(report)
+      expect(comment).toContain('**3 issues** — 2 keys across 1 language and the source language.')
+      for (const surface of [comment, renderSummary(report)]) {
+        expect(surface).not.toContain('all 2 languages')
+        expect(surface).toContain('| `a` | `de`, `en` (source) |')
+        expect(surface).toContain('| `de` | 1 | 1 | **2** |')
+        expect(surface).toContain('| `en` (source) | — | 1 | **1** |')
+      }
+    })
+
+    it('keeps the source out of the coverage table', () => {
+      const summary = renderSummary(input())
+      expect(summary).toContain('1 catalog across 2 languages.')
+      const coverage = summary.slice(summary.indexOf('### Coverage'))
+      expect(coverage).toContain('| `de` |')
+      expect(coverage).toContain('| `fr` |')
+      expect(coverage).not.toContain('`en`')
+    })
+
+    it('says where the issues are when only the source has them', () => {
+      const report = reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          a: { extractionState: 'manual', localizations: { en: unit(''), de: unit('Ah') } },
+        }),
+      })
+      expect(report.blocking.map((i) => i.language)).toEqual(['en'])
+      expect(renderComment(report)).toContain('**1 issue** — 1 key in the source language.')
+    })
+
+    it('treats a source branch that disagrees with the extracted key the same way', () => {
+      // English reads an Int64 as %@ in plural.other; de and fr are correct.
+      const report = reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          '%lld messages': {
+            localizations: {
+              en: plural({ one: '%lld message', other: '%@ messages' }),
+              de: plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
+              fr: plural({ one: '%lld message', many: '%lld messages', other: '%lld messages' }),
+            },
+          },
+        }),
+      })
+      expect(report.blocking.map((i) => [i.class, i.language])).toEqual([['formatSpecifier', 'en']])
+      for (const surface of [renderComment(report), renderSummary(report)]) {
+        expect(surface).toContain('| `en` (source) | 1 | **1** |')
+        expect(surface).toContain('- `%lld messages` — en \\[plural.other\\]: expected %lld')
+      }
+      expect(renderComment(report)).toContain('**1 issue** — 1 key in the source language.')
+    })
   })
 
   it('never lets catalog text render as live Markdown', () => {
@@ -970,6 +1167,28 @@ describe('job summary', () => {
 
   it('shows the translated fraction, not only a percentage', () => {
     expect(renderSummary(thresholdScenario())).toContain('| 1 / 2 |')
+  })
+
+  it('does not tick a language outside required that is below the threshold', () => {
+    // Regression: ja at 50% read "100% | ✓" on a run gated on de alone.
+    const summary = renderSummary(gatedOnDe('required: [de]', 100))
+    expect(summary).toContain('| `de` | 100% | 20 / 20 | 100% | ✓ |')
+    expect(summary).toContain('| `ja` | 50% | 10 / 20 | — | not gated |')
+  })
+
+  it('marks every language outside required as not gated, complete or not', () => {
+    const summary = renderSummary(gatedOnDe('required: [ja]\nfailOn: [empty]\nwarnOn: [missing]', 50))
+    expect(summary).toContain('| `de` | 100% | 20 / 20 | — | not gated |')
+    expect(summary).toContain('| `ja` | 50% | 10 / 20 | 50% | ✓ |')
+  })
+
+  it('quotes the threshold in the coverage table as configured, unrounded', () => {
+    // Regression: 99.95 rounded to one place is "100.0%", so a language that
+    // passed it read as ticked against a threshold of 100.
+    const summary = renderSummary(thresholdScenario(99.95))
+    expect(summary).toContain('| `de` | 100% | 2 / 2 | 99.95% | ✓ |')
+    expect(summary).toContain('| `fr` | 50% | 1 / 2 | 99.95% | ✕ below |')
+    expect(summary).not.toContain('100.0%')
   })
 
   it('notes annotations the cap discarded', () => {
@@ -1214,6 +1433,34 @@ describe('against a base branch', () => {
       expect(input.preExisting.length).toBeGreaterThan(0)
       expect(renderComment(input)).toContain('No new localization issues vs `origin/main`.')
       expect(renderSummary(input)).toContain('No new localization issues.')
+    })
+  })
+
+  describe('coverage in ratchet mode', () => {
+    const backlog = rawCatalog({
+      Settings: settings,
+      old_gap: { extractionState: 'manual', localizations: { en: unit('Old') } },
+    })
+
+    it('does not show a threshold that ratchet mode never applies', () => {
+      // Regression: de at 50% sat next to "100% | ✓" -- ratchet gates on new
+      // issues only, so no language was compared with the threshold at all.
+      const input = comparedReport(backlog, backlog, 'ratchet')
+      expect(input.passed).toBe(true)
+      const summary = renderSummary(input)
+      const coverage = summary.slice(summary.indexOf('### Coverage'))
+      expect(coverage).toContain('| Language | Coverage | Translated |\n')
+      expect(coverage).toContain('| `de` | 50% | 1 / 2 |\n')
+      expect(coverage).not.toContain('Threshold')
+      expect(coverage).not.toContain('✓')
+      expect(coverage).toContain('_Not gated: ratchet mode blocks on new issues, not on coverage._')
+    })
+
+    it('keeps the columns in full mode', () => {
+      const summary = renderSummary(comparedReport(backlog, backlog, 'full'))
+      expect(summary).toContain('| Language | Coverage | Translated | Threshold | Status |')
+      expect(summary).toContain('| `de` | 50% | 1 / 2 | 100% | ✕ below |')
+      expect(summary).not.toContain('Not gated')
     })
   })
 

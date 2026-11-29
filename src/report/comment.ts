@@ -1,4 +1,4 @@
-import type { ThresholdShortfall } from '../core/coverage.js'
+import { meetsThreshold, type ThresholdShortfall } from '../core/coverage.js'
 import type { IssueClass } from '../core/types.js'
 import {
   blockingSplit,
@@ -6,6 +6,7 @@ import {
   code,
   cutToFit,
   newWarningCount,
+  passingCoverage,
   percent,
   pluralise,
   renderBaseCaveats,
@@ -150,11 +151,10 @@ function headline(input: ReportInput): string {
         ? `No new blocking issues vs ${base} — ${pluralise(fresh, 'new warning')}.`
         : `No new localization issues vs ${base}.`
     }
-    return passingCoverage(input)
+    return passingCoverage(input, ` across ${pluralise(input.filesScanned, 'file')}`)
   }
 
   const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size
-  const languages = new Set(input.blocking.map((issue) => issue.language).filter(Boolean)).size
   const noun = input.mode === 'ratchet' ? 'new issue' : 'issue'
   const against =
     input.mode === 'ratchet'
@@ -162,9 +162,7 @@ function headline(input: ReportInput): string {
       : input.comparedToBase
         ? ` (${blockingSplit(input).introduced.length} new vs ${base})`
         : ''
-  // A duplicate or stale key belongs to no language; "across 0 languages" is
-  // not a fact anyone needs.
-  const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''
+  const where = languagesAffected(input)
 
   const issues = `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
 
@@ -172,6 +170,30 @@ function headline(input: ReportInput): string {
   if (residual.length === 0) return issues
   const fixing = input.blocking.length === 1 ? 'it' : 'them'
   return `${issues} Fixing ${fixing} still leaves ${belowThresholdSentence(residual, input.threshold)}.`
+}
+
+/**
+ * ` across 2 languages`, ` across 1 language and the source language`, or
+ * ` in the source language`.
+ *
+ * A language that is not a target is a source language: an empty English
+ * string is not one more language waiting on a translator, and counting it
+ * made "across 2 languages" of a project with one. A duplicate or stale key
+ * belongs to no language at all; "across 0 languages" is not a fact anyone
+ * needs, so nothing is said.
+ */
+function languagesAffected(input: ReportInput): string {
+  const targets = new Set(input.result.languages)
+  const affected = new Set<string>()
+  for (const issue of input.blocking) if (issue.language) affected.add(issue.language)
+  const translated = [...affected].filter((language) => targets.has(language)).length
+  const sources = affected.size - translated
+
+  const source =
+    sources === 0 ? '' : sources === 1 ? 'the source language' : `${sources} source languages`
+  if (translated === 0) return source ? ` in ${source}` : ''
+  const across = ` across ${pluralise(translated, 'language')}`
+  return source ? `${across} and ${source}` : across
 }
 
 function belowThresholdSentence(shortfalls: ThresholdShortfall[], threshold: number): string {
@@ -202,33 +224,11 @@ function residualShortfalls(input: ReportInput): ThresholdShortfall[] {
     const fixable = input.blocking.filter(
       (issue) => issue.language === shortfall.language && INCOMPLETE.has(issue.class),
     ).length
-    // The same comparison belowThreshold makes, on the counts after the fix.
-    return ((shortfall.translated + fixable) / shortfall.translatable) * 100 < shortfall.threshold
+    // The gate's own comparison, on the counts after the fix. Dividing first
+    // put 29 of 100 at 28.999...%, so the comment said a fix that clears a 29%
+    // gate would still leave the language below it.
+    return !meetsThreshold(shortfall.translated + fixable, shortfall.translatable, shortfall.threshold)
   })
-}
-
-/**
- * A pass is not the same as complete. With a threshold under 100, or with
- * `missing` moved to warnOn, a run passes with strings still untranslated, and
- * "fully translated" would be a claim the job summary's coverage table -- and
- * the comment's own Warnings section -- contradicts.
- */
-function passingCoverage(input: ReportInput): string {
-  const measured = Object.values(input.result.coverage)
-  // Only source languages: nothing was measured, so "every language is fully
-  // translated" would be true of nothing and read as a result.
-  if (measured.length === 0) {
-    return `No target languages to check across ${pluralise(input.filesScanned, 'file')}.`
-  }
-  // Counts, not the rounded percentage, for the same reason the gate uses them.
-  const lowest = measured
-    .filter((coverage) => coverage.translated < coverage.translatable)
-    .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
-  if (!lowest) return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
-  return (
-    `Every language meets the ${input.threshold}% threshold — ` +
-    `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
-  )
 }
 
 function footer(input: ReportInput): string {
