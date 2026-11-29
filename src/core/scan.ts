@@ -1,3 +1,4 @@
+import { posix } from 'node:path'
 import type { ResolvedConfig } from './config.js'
 import { createPathFilter } from './config.js'
 import { parseXcstrings } from './parse/xcstrings.js'
@@ -13,7 +14,7 @@ import {
   type RevisionFiles,
   type RevisionOptions,
 } from './revision.js'
-import { CatalogParseError, type Catalog } from './types.js'
+import { CatalogParseError, type Catalog, type LanguageCode } from './types.js'
 
 export interface ScanResult {
   catalogs: Catalog[]
@@ -40,13 +41,18 @@ export function isCatalogPath(path: string): boolean {
  */
 export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult {
   const { includes, excludes } = createPathFilter(config)
-  const matched = source
-    .list()
+  const matched: string[] = []
+  const ignoredLegacy: string[] = []
+  for (const path of source.list()) {
     // Only catalog files are ever candidates. A glob broad enough to match
     // source code must not cost a `git show` per Swift file on the base side,
     // nor count a README as a scanned catalog.
-    .filter((path) => isCatalogPath(path) && includes(path) && !excludes(path))
-    .sort()
+    if (!isCatalogPath(path) || !includes(path)) continue
+    if (!excludes(path)) matched.push(path)
+    // Never read, but remembered: see `withIgnoredLanguages`.
+    else if (legacyFileInfo(path)) ignoredLegacy.push(path)
+  }
+  matched.sort()
 
   const catalogs: Catalog[] = []
   const errors: CatalogParseError[] = []
@@ -100,18 +106,70 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     }
   }
 
-  catalogs.push(
-    ...assembleLegacyCatalogs(legacy, {
-      sourceLanguage: config.sourceLanguage,
-      onError: (error) => errors.push(error),
-    }),
-  )
+  const tables = assembleLegacyCatalogs(legacy, {
+    sourceLanguage: config.sourceLanguage,
+    onError: (error) => errors.push(error),
+  })
+  catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, config))
 
   return {
     catalogs: catalogs.sort((a, b) => a.path.localeCompare(b.path)),
     errors,
     matched,
   }
+}
+
+/**
+ * Record ignored legacy files on the tables they belong to.
+ *
+ * A legacy table is one file per language, so ignoring one of those files has
+ * to mean "do not check this table in that language". Simply leaving the file
+ * out meant the opposite: the language was gone from the table but still a
+ * target through every other catalog that has it, so each key in the table
+ * was reported as having no translation -- more noise than before the ignore.
+ *
+ * The language goes on the catalog as `excludedLanguages`, for the analyzer
+ * to skip. A table whose source language's file is ignored is dropped
+ * altogether: there is nothing to compare it against, and keeping it would
+ * promote another language to source and report the real one as missing.
+ *
+ * The ignored files are never read, so ignoring a broken one still works.
+ */
+function withIgnoredLanguages(
+  tables: Catalog[],
+  ignored: string[],
+  config: ResolvedConfig,
+): Catalog[] {
+  const ignoredByTable = new Map<string, Set<LanguageCode>>()
+  for (const path of ignored) {
+    const info = legacyFileInfo(path)
+    if (!info) continue
+    // The same synthetic path assembleLegacyCatalogs gives the table.
+    const table = posix.join(info.baseDir, `${info.table}.strings`)
+    const languages = ignoredByTable.get(table) ?? new Set<LanguageCode>()
+    languages.add(info.language)
+    ignoredByTable.set(table, languages)
+  }
+
+  const result: Catalog[] = []
+  for (const table of tables) {
+    const excluded = ignoredByTable.get(table.path)
+    if (!excluded) {
+      result.push(table)
+      continue
+    }
+    const every = [...new Set([...table.languages, ...excluded])].sort()
+    if (excluded.has(config.sourceLanguage ?? legacySourceLanguage(every))) continue
+    result.push({ ...table, excludedLanguages: [...excluded].sort() })
+  }
+  return result
+}
+
+/** The source of a legacy table, chosen as assembleLegacyCatalogs chooses it. */
+function legacySourceLanguage(languages: LanguageCode[]): LanguageCode {
+  if (languages.includes('Base')) return 'Base'
+  if (languages.includes('en')) return 'en'
+  return languages[0] ?? 'en'
 }
 
 function describeError(error: unknown): string {

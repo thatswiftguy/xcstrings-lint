@@ -274,6 +274,83 @@ describe('a catalog that cannot be read', () => {
   })
 })
 
+describe('ignoring one language of a legacy table', () => {
+  const tables: Files = {
+    'App/en.lproj/Localizable.strings': '"greeting" = "Hello";\n"bye" = "Bye";\n',
+    'App/de.lproj/Localizable.strings': '"greeting" = "Hallo";\n"bye" = "Tschüss";\n',
+    'App/en.lproj/InfoPlist.strings': '"CFBundleDisplayName" = "App";\n',
+    'App/de.lproj/InfoPlist.strings': '"CFBundleDisplayName" = "App DE";\n',
+  }
+  const shape = (catalogs: { path: string; languages: string[]; excludedLanguages?: string[] }[]) =>
+    catalogs.map(({ path, languages, excludedLanguages }) => ({ path, languages, excludedLanguages }))
+
+  it('records the language as excluded from that table, not as absent from it', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, tables)
+      const result = scanWorkingTree(dir, parseConfig('ignore: { files: [App/de.lproj/Localizable.strings] }'))
+      expect(shape(result.catalogs)).toEqual([
+        { path: 'App/InfoPlist.strings', languages: ['de', 'en'], excludedLanguages: undefined },
+        { path: 'App/Localizable.strings', languages: ['en'], excludedLanguages: ['de'] },
+      ])
+    })
+  })
+
+  it('records the same on the base side', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, tables)
+      const config = parseConfig('ignore: { files: ["**/de.lproj/Localizable.strings"] }')
+      expect(shape(scan(gitRevisionFiles('HEAD', dir), config).catalogs)).toEqual(
+        shape(scanWorkingTree(dir, config).catalogs),
+      )
+    })
+  })
+
+  it('leaves a String Catalog in the same language alone', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { ...tables, 'App/Other.xcstrings': app })
+      const result = scanWorkingTree(dir, parseConfig('ignore: { files: ["**/de.lproj/**"] }'))
+      expect(shape(result.catalogs)).toEqual([
+        { path: 'App/InfoPlist.strings', languages: ['en'], excludedLanguages: ['de'] },
+        { path: 'App/Localizable.strings', languages: ['en'], excludedLanguages: ['de'] },
+        { path: 'App/Other.xcstrings', languages: ['de', 'en'], excludedLanguages: undefined },
+      ])
+    })
+  })
+
+  it('drops a table whose source language file is ignored, rather than report the source missing', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, tables)
+      const config = parseConfig('ignore: { files: [App/en.lproj/Localizable.strings] }')
+      const result = run(dir, config)
+      expect(result.report.result.catalogs.map((c) => c.path)).toEqual(['App/InfoPlist.strings'])
+      expect(result.report.issues.filter((i) => i.language === 'en')).toEqual([])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('never reads an ignored file, so ignoring a broken one clears the error', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { ...tables, 'App/de.lproj/Localizable.strings': '"greeting" = ' })
+      const result = run(dir, parseConfig('ignore: { files: [App/de.lproj/Localizable.strings] }'))
+      expect(result.parseErrors).toEqual([])
+    })
+  })
+
+  it('emits no table at all when every file of it is ignored', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, tables)
+      const result = scanWorkingTree(dir, parseConfig('ignore: { files: ["**/Localizable.strings"] }'))
+      expect(result.catalogs.map((c) => c.path)).toEqual(['App/InfoPlist.strings'])
+    })
+  })
+
+  // The analyzer side lives in analyze.ts: assessCatalog has to be given
+  // `targets` without the catalog's excludedLanguages. Until it is, the
+  // ignored language is still reported missing for every key of the table.
+  it.todo('passes, with de coverage counting only InfoPlist, once analyze() skips excludedLanguages')
+})
+
 describe('a "./" in front of a glob', () => {
   const gap = catalog({
     Hello: translated('en', 'de'),
