@@ -951,6 +951,48 @@ describe('which state a pair is reported in', () => {
     ])
   })
 
+  it('reports the class the config blocks on when a higher one is only a warning', () => {
+    // Regression: `empty` won the pair at warn, so the `new` the user still
+    // fails on never blocked -- {new, ""} passed where {new, "x"} failed.
+    const { issues } = reported('warnOn: [empty]')
+    expect(issues).toContain('error new Hello world')
+    expect(issues).toContain('error new %lld items plural.other')
+    expect(issues).not.toContain('warn empty Hello world')
+  })
+
+  it('reports a branch marked new over a missing branch that is only a warning', () => {
+    // The README's own `warnOn: [missing]`: a plural short of `one` with its
+    // `other` marked new passed, where one with every branch new failed.
+    const { issues } = reported('warnOn: [missing]')
+    expect(issues).toContain('error new %lld files plural.other')
+    expect(issues).not.toContain('warn missing %lld files missing plural.one')
+  })
+
+  it('still reports a warning-only pair as its most important class', () => {
+    // Within one severity, precedence still decides.
+    expect(reported('failOn: []\nwarnOn: [missing, new]').issues).toContain(
+      'warn missing %lld files missing plural.one',
+    )
+  })
+
+  it('blocks a change that adds a new, empty string with empty only a warning, in ratchet mode', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, {
+        'App/L.xcstrings': catalog({ Hello: { localizations: { en: unit('translated', 'Hello'), de: unit('translated', 'Hallo') } } }),
+      })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, {
+        'App/L.xcstrings': catalog({ Hello: { localizations: { en: unit('translated', 'Hello'), de: unit('new', '') } } }),
+      })
+      const result = run(dir, 'warnOn: [empty]', { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.newIssues.map((i) => `${i.severity} ${i.class} ${i.key}`)).toEqual([
+        'error new Hello',
+      ])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
   it('counts coverage the same with every class off', () => {
     const { issues, coverage } = reported('failOn: []\nwarnOn: []')
     expect(issues).toEqual([])

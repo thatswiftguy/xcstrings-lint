@@ -45,11 +45,15 @@ export const stateRule: Rule = {
       }
 
       for (const pair of pairs) {
-        // Still one issue per pair, but the most important class the config
-        // has switched on: with `empty` off, a {new, ""} string is `new`.
-        const shown = pair.stateCandidates.find(
-          (candidate) => config.severity[candidate.class] !== 'off',
-        )
+        // Still one issue per pair, but the most severe class the config has
+        // switched on, and the most important of those: with `empty` off, a
+        // {new, ""} string is `new`. Severity before precedence, because with
+        // `empty` only a warning that same string is still the `new` the user
+        // fails on -- taking the first class switched on let it pass where
+        // {new, "x"} failed.
+        const shown =
+          pair.stateCandidates.find((candidate) => config.severity[candidate.class] === 'error') ??
+          pair.stateCandidates.find((candidate) => config.severity[candidate.class] === 'warn')
         if (!shown) continue
         report({
           class: shown.class,

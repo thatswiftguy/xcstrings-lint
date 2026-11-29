@@ -48,9 +48,10 @@ export interface PairAssessment {
   loc: SourceLocation
   /**
    * Every class the pair qualifies for, in precedence order, one each. The
-   * state rule reports the first one the config has switched on: picking the
-   * winner here, blind to the config, let `empty: off` hide a `new` string
-   * the user had asked to fail on.
+   * state rule reports the most severe one the config has switched on, the
+   * first of those in precedence: picking the winner here, blind to the
+   * config, let `empty: off` -- or `empty` at warn -- hide a `new` string the
+   * user had asked to fail on.
    */
   stateCandidates: StateCandidate[]
   /** Whether this pair counts toward coverage. `needs_review` still does. */
