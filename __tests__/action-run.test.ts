@@ -454,9 +454,36 @@ describe('full mode with a base it cannot use', () => {
         ),
       ])
       expect(seen.infos.join('\n')).not.toContain('could not read')
-      // There is no comparison left to call approximate.
-      expect(seen.comments[0]).not.toContain('Approximate comparison')
+      // There is no comparison left to call approximate, but the comment and
+      // the summary say why there is none.
+      for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+        expect(surface).not.toContain('Approximate comparison')
+        expect(surface).toMatch(/> ⚠️ \*\*No base comparison:\*\* could not read 1 catalog file\(s\) at /)
+      }
     })
+  })
+
+  it('does not call a comparison it dropped approximate', async () => {
+    // Regression: no merge base put an "Approximate comparison: ... compares
+    // against the tip" caveat on the run before the base turned out to be
+    // unreadable, so the comment qualified a comparison it never made.
+    await withRepo(
+      { 'App/L.xcstrings': '{ not json' },
+      { 'App/L.xcstrings': translated },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.warnings.map((w) => w.message)).toEqual([
+          expect.stringMatching(/^could not read 1 catalog file\(s\) at main, /),
+        ])
+        for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+          expect(surface).not.toContain('Approximate comparison')
+          expect(surface).not.toContain('no merge base')
+          expect(surface).toContain('**No base comparison:** could not read 1 catalog file(s) at main')
+        }
+      },
+      { unrelated: true },
+    )
   })
 
   it('and still stops in ratchet mode', async () => {

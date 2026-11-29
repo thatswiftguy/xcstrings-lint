@@ -1476,12 +1476,19 @@ describe('against a base branch', () => {
       }
     })
 
-    it('says nothing when no comparison was made after all', () => {
-      // The base resolved to its tip with a warning, then could not be read,
-      // so full mode went on without a split; there is nothing to qualify.
-      const input = { ...cleanScenario(), baseCaveats: [caveat] }
-      expect(renderComment(input)).not.toContain('Approximate')
-      expect(renderSummary(input)).not.toContain('Approximate')
+    it('says why there is no comparison, never that it is approximate', () => {
+      // Full mode was given a base it could not read and went on without the
+      // split. Regression: the comment said nothing, and read like a run that
+      // never had a base.
+      const dropped =
+        'could not read 1 catalog file(s) at abc123, the base this change is compared against: ' +
+        'App/L.xcstrings (invalid JSON) -- reporting every issue without marking which are new'
+      const input = { ...cleanScenario(), baseCaveats: [dropped] }
+      expect(input.comparedToBase).toBe(false)
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).toContain(`> ⚠️ **No base comparison:** ${dropped}`)
+        expect(surface).not.toContain('Approximate')
+      }
     })
   })
 

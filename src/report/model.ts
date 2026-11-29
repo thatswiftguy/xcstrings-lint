@@ -33,6 +33,9 @@ export interface ReportInput {
    * Why that comparison is only approximate, as the base resolution warned --
    * no merge base in a shallow clone, so the base tip stood in for it. Every
    * "new" and "pre-existing" leans on it, so it is said beside them.
+   *
+   * Or, with `comparedToBase` false, why there is none: full mode was given a
+   * base it could not use, and went on without the split.
    */
   baseCaveats?: string[] | undefined
   shortfalls: ThresholdShortfall[]
@@ -222,17 +225,17 @@ export function newWarningCount(input: ReportInput): number {
 }
 
 /**
- * A line per reason the base comparison is approximate, for under the verdict.
+ * A line per reason the base comparison is approximate, or why there is none,
+ * for under the verdict.
  *
  * The runner shows the same warning as an annotation, but the comment and the
- * summary are where the split is read, and they presented it as exact. Nothing
- * when there was no comparison to qualify.
+ * summary are where the split is read, and they presented it as exact. A run
+ * that was given a base and lost the split read just like one that never had
+ * a base, so that says why too -- never as "approximate", which it is not.
  */
 export function renderBaseCaveats(input: ReportInput): string[] {
-  if (!input.comparedToBase) return []
-  return (input.baseCaveats ?? []).map(
-    (caveat) => `> ⚠️ **Approximate comparison:** ${escapeText(caveat)}`,
-  )
+  const label = input.comparedToBase ? 'Approximate comparison' : 'No base comparison'
+  return (input.baseCaveats ?? []).map((caveat) => `> ⚠️ **${label}:** ${escapeText(caveat)}`)
 }
 
 /** Whether `language` is held to the threshold: every target is, unless `required` names some. */

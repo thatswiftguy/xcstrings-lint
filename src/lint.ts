@@ -423,16 +423,22 @@ function resolveBaseline(
   }
 
   const warn = warnAbout(options)
+  // All it warns about is a comparison that is only approximate. Held until
+  // the comparison goes ahead: one dropped below leaves nothing for them to
+  // qualify, and the report put "Approximate comparison: ... compares against
+  // the tip" beside a run that compared against nothing.
+  const approximate: string[] = []
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
     base,
     allowFetch: options.allowFetch ?? false,
     onNotice: options.onNotice,
-    // All it warns about is a comparison that is only approximate.
-    onWarning: (message) => warn(message, 'comparison'),
+    onWarning: (message) => approximate.push(message),
   })
 
   const unavailable = (why: string | undefined): undefined => {
+    // The log keeps them; the reader is told why there is no comparison instead.
+    for (const message of approximate) options.onNotice?.(message)
     if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${why}`)
     // A warning, not a notice: this run was given a base, so its reader
     // expects the split, and in the log alone a run that lost it looked the
@@ -470,6 +476,7 @@ function resolveBaseline(
         `change is compared against: ${which}`,
     )
   }
+  for (const message of approximate) warn(message, 'comparison')
   return { label: revision, scan: scanned }
 }
 

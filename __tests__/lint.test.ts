@@ -820,6 +820,31 @@ describe('a base with a catalog that cannot be read', () => {
     })
   })
 
+  it('does not warn that a comparison it then dropped was approximate', () => {
+    // No merge base, so the base tip stood in -- and then could not be read.
+    // Regression: "compares against the tip" was a 'comparison' warning, so
+    // the report called a comparison it never made approximate.
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, { 'App/L.xcstrings': conflicted }, 'base')
+      gitIn(dir, 'checkout', '--quiet', '--orphan', 'feature')
+      commit(dir, { 'App/L.xcstrings': translatedOnly }, 'head')
+      const notices: string[] = []
+      const warnings: Array<[string, string]> = []
+      const result = run(dir, {
+        baseRef: 'main',
+        onNotice: (m) => notices.push(m),
+        onWarning: (m, topic) => warnings.push([topic, m]),
+      })
+      expect(result.report.comparedToBase).toBe(false)
+      expect(warnings).toEqual([
+        ['comparison', expect.stringMatching(/^could not read 1 catalog file\(s\) at main, /)],
+      ])
+      // The log still has it.
+      expect(notices).toContainEqual(expect.stringMatching(/^no merge base between main and HEAD/))
+    })
+  })
+
   it('still blocks on the gaps in full mode', () => {
     withTempDir((dir) => {
       branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': withGap })
