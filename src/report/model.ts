@@ -289,6 +289,24 @@ export function renderKeySections(
   return sections
 }
 
+/**
+ * A language table and then every class section, flat, for a block that is
+ * already collapsed as a whole.
+ *
+ * The blank lines between the parts are load-bearing. A GFM table runs until a
+ * blank line, so a class heading glued to the row above it renders as one more
+ * row of that table, and after a list it becomes part of the last bullet. Both
+ * surfaces render through here so neither can drop them again.
+ */
+export function renderIssueBreakdown(issues: Issue[], languages: string[], maxRows: number): string {
+  return [
+    renderLanguageTable(languages, issues),
+    ...renderKeySections(issues, languages, maxRows, { collapsed: false }),
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
 /** Key -> the languages it is missing from, so each key appears once. */
 function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): string {
   interface Row {

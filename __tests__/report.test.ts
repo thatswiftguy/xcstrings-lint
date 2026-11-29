@@ -34,6 +34,21 @@ function catalog(entries: Record<string, Record<string, Cell>>): string {
   return JSON.stringify({ sourceLanguage: 'en', strings, version: '1.0' }, null, 2)
 }
 
+/** A catalog written out as-is, for states and variations `catalog()` cannot express. */
+function rawCatalog(strings: Record<string, unknown>, sourceLanguage = 'en'): string {
+  return JSON.stringify({ sourceLanguage, strings, version: '1.0' }, null, 2)
+}
+
+const unit = (value: string, state = 'translated') => ({ stringUnit: { state, value } })
+const plural = (branches: Record<string, string>) => ({
+  variations: {
+    plural: Object.fromEntries(Object.entries(branches).map(([k, v]) => [k, unit(v)])),
+  },
+})
+
+/** A class heading that runs straight on from the line above it, with no blank line. */
+const GLUED_HEADING = /\S\n\*\*[^*\n]+\*\* · \d+/
+
 interface ScenarioOptions {
   threshold?: number
   config?: ResolvedConfig
@@ -447,6 +462,49 @@ describe('job summary', () => {
     const input = { ...failingScenario(), annotationsDropped: 23 }
     expect(renderSummary(input)).toContain('23 annotations were not shown inline')
     expect(renderComment(input)).toContain('23 annotations not shown inline')
+  })
+
+  it('ends each table before the next class heading in a flat section', () => {
+    // Regression: the warning sections joined their class blocks with a single
+    // newline, so GFM read "**Stale keys** · 1" as one more row of the
+    // needs-review table above it.
+    const input = reportFor({
+      'App/Localizable.xcstrings': rawCatalog({
+        'Check out': {
+          extractionState: 'manual',
+          localizations: { en: unit('Check out'), de: unit('Zur Kasse', 'needs_review') },
+        },
+        'Old title': {
+          extractionState: 'stale',
+          localizations: { en: unit('Old title'), de: unit('Alter Titel') },
+        },
+      }),
+    })
+    expect(input.blocking).toEqual([])
+    const summary = renderSummary(input)
+    expect(summary).toContain('| `Check out` | `de` |\n\n**Stale keys** · 1')
+    expect(summary).not.toMatch(GLUED_HEADING)
+  })
+
+  it('ends each list before the next class heading in a flat section', () => {
+    const input = reportFor({
+      'App/Localizable.xcstrings': rawCatalog({
+        '%lld photos': {
+          extractionState: 'manual',
+          localizations: {
+            en: plural({ one: '%lld photo', other: '%lld photos' }),
+            pl: plural({ one: '%lld zdjęcie', other: '%lld zdjęć' }),
+          },
+        },
+        cart_title: { extractionState: 'manual', localizations: { en: unit('Basket'), pl: unit('Koszyk') } },
+        checkout_title: { extractionState: 'manual', localizations: { en: unit('Basket'), pl: unit('Koszyk') } },
+      }),
+    })
+    expect(input.blocking).toEqual([])
+    const summary = renderSummary(input)
+    expect(summary).toContain('**Incomplete plural coverage** · 1')
+    expect(summary).toContain('**Duplicate source strings** · 1')
+    expect(summary).not.toMatch(GLUED_HEADING)
   })
 
   it('renders parse errors as their own kind of problem', () => {

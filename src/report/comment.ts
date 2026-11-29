@@ -2,6 +2,7 @@ import {
   carriedIssues,
   code,
   pluralise,
+  renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
   warningIssues,
@@ -66,14 +67,10 @@ function collapsedSection(
   note: string,
 ): string[] {
   if (issues.length === 0) return []
-  const body = [
-    renderLanguageTable(input.result.languages, issues),
-    ...renderKeySections(issues, input.result.languages, MAX_CONTEXT_ROWS, { collapsed: false }),
-  ].filter(Boolean)
   return [
     `<details><summary><b>${label}</b> · ${issues.length} — ${note}</summary>`,
     '',
-    body.join('\n\n'),
+    renderIssueBreakdown(issues, input.result.languages, MAX_CONTEXT_ROWS),
     '',
     '</details>',
     '',

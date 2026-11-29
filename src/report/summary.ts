@@ -4,6 +4,7 @@ import {
   code,
   pluralise,
   renderCoverageTable,
+  renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
   warningIssues,
@@ -71,9 +72,7 @@ function section(input: ReportInput, issues: Issue[], title: string): string[] {
   return [
     `<details><summary>${title}</summary>`,
     '',
-    renderLanguageTable(input.result.languages, issues),
-    '',
-    ...renderKeySections(issues, input.result.languages, MAX_DETAIL_ROWS, { collapsed: false }),
+    renderIssueBreakdown(issues, input.result.languages, MAX_DETAIL_ROWS),
     '',
     '</details>',
     '',
