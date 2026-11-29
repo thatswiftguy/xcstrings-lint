@@ -9,7 +9,7 @@ import {
   parseStringsFile,
   parseStringsdictFile,
 } from '../src/core/parse/strings.js'
-import { collectLeaves } from '../src/core/parse/value-node.js'
+import { collectLeaves, leafShape } from '../src/core/parse/value-node.js'
 import { CatalogParseError } from '../src/core/types.js'
 import { fixturePath } from './helpers.js'
 
@@ -347,7 +347,10 @@ describe('self-closing plist tags', () => {
 
   it('reads <key/> as the empty key without swallowing the next entry', () => {
     const entries = stringsdict(
-      plist('<dict><key/><dict></dict><key>files</key><dict><key>NSStringLocalizedFormatKey</key><string>x</string></dict></dict>'),
+      plist(
+        '<dict><key/><dict></dict>' +
+          '<key>files</key><dict><key>NSStringLocalizedFormatKey</key><string>x</string></dict></dict>',
+      ),
     )
     expect(entries.map((e) => [e.key, e.localization.unit?.value])).toEqual([
       ['', undefined],
@@ -439,6 +442,140 @@ describe('character references', () => {
   it('names the reference', () => {
     expect(() => other('&#x110000;')).toThrow(/invalid character reference &#x110000;/)
     expect(() => other('a & b')).toThrow(/unescaped "&"/)
+  })
+})
+
+describe('device and width rules', () => {
+  const s = (value: string) => `<string>${value}</string>`
+  const rule = (type: string, branches: Record<string, string>) =>
+    `<dict><key>${type}</key><dict>${Object.entries(branches)
+      .map(([k, v]) => `<key>${k}</key>${v}`)
+      .join('')}</dict></dict>`
+  const device = (branches: Record<string, string>) =>
+    rule('NSStringDeviceSpecificRuleType', branches)
+  const width = (branches: Record<string, string>) =>
+    rule('NSStringVariableWidthRuleType', branches)
+  /** Apple's documented device -> plural nesting, one plural per branch. */
+  const plural = (one: string, other: string, extra = '') =>
+    `<dict><key>NSStringLocalizedFormatKey</key>${s('%#@value@')}<key>value</key><dict>` +
+    `<key>NSStringFormatSpecTypeKey</key>${s('NSStringPluralRuleType')}` +
+    `<key>NSStringFormatValueTypeKey</key>${s('lld')}` +
+    `<key>one</key>${s(one)}${extra}<key>other</key>${s(other)}</dict></dict>`
+  const table = (entries: Record<string, string>) =>
+    plist(
+      `<dict>${Object.entries(entries)
+        .map(([k, v]) => `<key>${k}</key>${v}`)
+        .join('')}</dict>`,
+    )
+  const tables = (byLanguage: Record<string, Record<string, string>>, strings = {}) =>
+    assembleLegacyCatalogs([
+      ...Object.entries(strings).map(([language, text]) => ({
+        path: `App/${language}.lproj/L.strings`,
+        buffer: Buffer.from(text as string),
+      })),
+      ...Object.entries(byLanguage).map(([language, entries]) => ({
+        path: `App/${language}.lproj/L.stringsdict`,
+        buffer: Buffer.from(table(entries)),
+      })),
+    ])
+  const issuesOf = (byLanguage: Record<string, Record<string, string>>, strings = {}) =>
+    analyze(tables(byLanguage, strings), defaultConfig()).issues.map((i) => [
+      i.class,
+      i.key,
+      i.language,
+      i.detail ?? i.message,
+    ])
+
+  const en = {
+    tap_hint: device({ iphone: s('Tap here'), mac: s('Click here') }),
+    welcome: width({ 1: s('Hi'), 20: s('Welcome') }),
+  }
+  const de = {
+    tap_hint: device({ iphone: s('Hier tippen'), mac: s('Hier klicken') }),
+    welcome: width({ 1: s('Hallo'), 20: s('Willkommen') }),
+  }
+
+  it('reads them as device and width variations, the String Catalog model', () => {
+    const [tapHint, welcome] = stringsdict(table(de))
+    expect(tapHint!.localization.variations!.map((g) => g.kind)).toEqual(['device'])
+    expect([...leafShape(tapHint!.localization)]).toEqual(['device.iphone', 'device.mac'])
+    expect([...leafShape(welcome!.localization)]).toEqual(['width.1', 'width.20'])
+  })
+
+  it('passes a complete translation, with no orphan warning', () => {
+    const catalogs = tables({ en, de })
+    const { issues, coverage } = analyze(catalogs, defaultConfig())
+    expect(issues).toEqual([])
+    expect(coverage.de).toMatchObject({ translated: 2, percent: 100 })
+  })
+
+  it('reports the one device a translation leaves out, and nothing for a complete one', () => {
+    const partial = { ...de, tap_hint: device({ iphone: s('Hier tippen') }) }
+    expect(issuesOf({ en, de: partial, fr: { ...de } })).toEqual([
+      ['missing', 'tap_hint', 'de', 'missing device.mac'],
+    ])
+  })
+
+  it('checks each width on its own', () => {
+    const blank = { ...de, welcome: width({ 1: s(''), 20: s('Willkommen') }) }
+    expect(issuesOf({ en, de: blank })).toEqual([['empty', 'welcome', 'de', 'width.1']])
+  })
+
+  it('reads a plural nested in a device branch as that branch varying by plural', () => {
+    const items = (one: string, other: string, extra = '') =>
+      device({ iphone: plural(one, other, extra), mac: s('Items: %lld') })
+    const [entry] = stringsdict(table({ items: items('%lld item', '%lld items') }))
+    expect([...leafShape(entry!.localization)]).toEqual([
+      'device.iphone',
+      'device.iphone / plural.one',
+      'device.iphone / plural.other',
+      'device.mac',
+    ])
+
+    const source = { items: items('%lld item', '%lld items') }
+    expect(issuesOf({ en: source, de: { items: items('%lld Ding', '%lld Dinge') } })).toEqual([])
+    expect(issuesOf({ en: source, de: { items: items('%@ Ding', '%lld Dinge') } })).toEqual([
+      ['formatSpecifier', 'items', 'de', 'source: %lld item'],
+    ])
+    const polish = items('%lld rzecz', '%lld rzeczy')
+    expect(issuesOf({ en: source, pl: { items: polish } })).toEqual([
+      ['pluralCoverage', 'items', 'pl', 'has one, other'],
+    ])
+  })
+
+  it('files a nested branch with several plurals under that branch', () => {
+    // What xcstringstool writes: the same substitution names under each device.
+    const forms = (one: string, other: string) =>
+      `<dict><key>one</key>${s(one)}<key>other</key>${s(other)}</dict>`
+    const twoPlurals =
+      `<dict><key>NSStringLocalizedFormatKey</key>${s('%1$#@a@ in %2$#@b@')}` +
+      `<key>a</key>${forms('%1$lld file', '%1$lld files')}` +
+      `<key>b</key>${forms('%2$lld folder', '%2$lld folders')}</dict>`
+    const files = device({ iphone: twoPlurals, mac: twoPlurals })
+    const [entry] = stringsdict(table({ files }))
+    expect(Object.keys(entry!.localization.substitutions!)).toEqual([
+      'a (device.iphone)',
+      'b (device.iphone)',
+      'a (device.mac)',
+      'b (device.mac)',
+    ])
+    expect([...leafShape(entry!.localization)]).toEqual(['device.iphone', 'device.mac'])
+  })
+
+  it('lets the stringsdict rule win over the flat string, without a duplicate or an orphan', () => {
+    const flat = { en: '"tap_hint" = "Click";\n', de: '"tap_hint" = "Klicken";\n' }
+    const rules = { en: { tap_hint: en.tap_hint }, de: { tap_hint: de.tap_hint } }
+    const catalogs = tables(rules, flat)
+    expect(catalogs[0]!.duplicateKeys).toEqual([])
+    expect(issuesOf(rules, flat)).toEqual([])
+    const german = catalogs[0]!.entries[0]!.localizations.de!
+    expect([...leafShape(german)]).toEqual(['device.iphone', 'device.mac'])
+  })
+
+  it('keeps the flat string when the stringsdict holds a rule this reader cannot read', () => {
+    const unknown = rule('NSStringSomeFutureRuleType', { x: s('y') })
+    const flat = { en: '"hint" = "Hint";\n', de: '"hint" = "Hinweis";\n' }
+    expect(issuesOf({ en: { hint: unknown }, de: { hint: unknown } }, flat)).toEqual([])
   })
 })
 

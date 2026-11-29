@@ -8,9 +8,14 @@ import {
   type DuplicateKey,
   type Localization,
   type SourceLocation,
+  type Substitution,
   type ValueNode,
+  type VariationKind,
+  type VariationNode,
+  type VariationStep,
 } from '../types.js'
 import { type PluralCategory } from '../cldr-plurals.js'
+import { leafPathLabel } from './value-node.js'
 
 const PLURAL_CATEGORIES = new Set<string>(['zero', 'one', 'two', 'few', 'many', 'other'])
 
@@ -371,19 +376,73 @@ function readStringsdict(filePath: string, buffer: Buffer): StringsdictEntry[] {
   return out
 }
 
-function toLocalization(dict: Extract<PlistValue, { type: 'dict' }>, loc: SourceLocation): Localization {
-  const format = dict.entries.find((e) => e.key === 'NSStringLocalizedFormatKey')
-  const localization: Localization = { loc }
-  if (format?.value.type === 'string') {
-    localization.unit = { state: 'translated', value: format.value.value }
-  }
+type PlistDict = Extract<PlistValue, { type: 'dict' }>
 
-  const substitutions = dictionary<{ formatSpecifier?: string } & ValueNode>()
+/** The two stringsdict rule types that vary a string by something other than a number. */
+const RULE_KINDS = new Map<string, VariationKind>([
+  ['NSStringDeviceSpecificRuleType', 'device'],
+  ['NSStringVariableWidthRuleType', 'width'],
+])
+
+function toLocalization(dict: PlistDict, loc: SourceLocation): Localization {
+  const substitutions = dictionary<Substitution>()
+  const localization: Localization = readRuleDict(dict, loc, [], substitutions)
+  if (Object.keys(substitutions).length > 0) localization.substitutions = substitutions
+  return localization
+}
+
+/**
+ * One stringsdict rule dictionary: a format string, the plural substitutions
+ * it names, and device or width rules.
+ *
+ * Device and width rules become `device` and `width` variation groups, the
+ * same model a String Catalog uses, so every source branch is required of the
+ * target. Before, they produced no strings at all, and a fully translated key
+ * read as `missing` in every language. A rule's branch is either a string or,
+ * as Apple documents for device -> plural, a rule dictionary of its own.
+ *
+ * @param path where this dictionary sits, `[]` at the top of an entry
+ * @param substitutions the entry's table, which plural substitutions go into
+ */
+function readRuleDict(
+  dict: PlistDict,
+  loc: SourceLocation,
+  path: VariationStep[],
+  substitutions: Record<string, Substitution>,
+): ValueNode {
+  const node: ValueNode = { loc }
+  const groups: VariationNode[] = []
+  const plurals: Array<[name: string, substitution: Substitution]> = []
+
   for (const entry of dict.entries) {
-    if (entry.key === 'NSStringLocalizedFormatKey' || entry.value.type !== 'dict') continue
+    const { key, value } = entry
+    if (key === 'NSStringLocalizedFormatKey') {
+      if (value.type === 'string') node.unit = { state: 'translated', value: value.value }
+      continue
+    }
+    if (value.type !== 'dict') continue
+
+    const kind = RULE_KINDS.get(key)
+    if (kind) {
+      // Every branch the file has, not an allowlist of device names: one this
+      // reader did not know would otherwise vanish without a word.
+      const branches = dictionary<ValueNode>()
+      for (const child of value.entries) {
+        if (child.key.startsWith('NSString')) continue
+        if (child.value.type === 'string') {
+          const unit = { state: 'translated', value: child.value.value }
+          branches[child.key] = { unit, loc: child.loc }
+        } else if (child.value.type === 'dict') {
+          const step = { kind, branch: child.key }
+          branches[child.key] = readRuleDict(child.value, child.loc, [...path, step], substitutions)
+        }
+      }
+      if (Object.keys(branches).length > 0) groups.push({ kind, branches })
+      continue
+    }
 
     const branches = dictionary<ValueNode>()
-    for (const child of entry.value.entries) {
+    for (const child of value.entries) {
       if (!PLURAL_CATEGORIES.has(child.key) || child.value.type !== 'string') continue
       branches[child.key] = {
         unit: { state: 'translated', value: child.value.value },
@@ -392,16 +451,35 @@ function toLocalization(dict: Extract<PlistValue, { type: 'dict' }>, loc: Source
     }
     if (Object.keys(branches).length === 0) continue
 
-    const valueType = entry.value.entries.find((e) => e.key === 'NSStringFormatValueTypeKey')
-    substitutions[entry.key] = {
-      loc: entry.loc,
-      variations: [{ kind: 'plural', branches }],
-      ...(valueType?.value.type === 'string' ? { formatSpecifier: valueType.value.value } : {}),
+    const valueType = value.entries.find((e) => e.key === 'NSStringFormatValueTypeKey')
+    plurals.push([
+      key,
+      {
+        loc: entry.loc,
+        variations: [{ kind: 'plural', branches }],
+        ...(valueType?.value.type === 'string' ? { formatSpecifier: valueType.value.value } : {}),
+      },
+    ])
+  }
+
+  const [only] = plurals
+  if (path.length > 0 && plurals.length === 1 && only) {
+    // Inside a device or width branch, the one plural is how that branch
+    // varies -- `device.iphone / plural.one`, exactly as a String Catalog
+    // writes it -- so each device's forms are checked against the same
+    // device's source forms.
+    groups.push(...(only[1].variations ?? []))
+  } else {
+    for (const [name, substitution] of plurals) {
+      // Several branches routinely define the same name (xcstringstool
+      // writes the substitutions out again under each device), so a nested
+      // one is filed under its branch rather than replacing the last.
+      substitutions[path.length > 0 ? `${name} (${leafPathLabel(path)})` : name] = substitution
     }
   }
 
-  if (Object.keys(substitutions).length > 0) localization.substitutions = substitutions
-  return localization
+  if (groups.length > 0) node.variations = groups
+  return node
 }
 
 function parsePlist(
@@ -739,6 +817,11 @@ export function assembleLegacyCatalogs(
         for (const entry of parseStringsdictFile(file.path, file.buffer)) {
           // A stringsdict entry supersedes the flat string for the same key: it
           // is the richer, plural-aware definition of the same table entry.
+          // One this reader got nothing out of -- a rule type it does not know
+          // -- must not throw a working flat translation away, though.
+          const { unit, variations, substitutions } = entry.localization
+          const empty = !unit && !variations && !substitutions
+          if (empty && table.keys.get(entry.key)?.has(info.language)) continue
           record(entry.key, entry.localization, entry.loc)
         }
       }
