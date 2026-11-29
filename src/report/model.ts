@@ -37,12 +37,70 @@ export interface ReportInput {
   annotationsDropped?: number | undefined
 }
 
-/** Inline code that survives a Markdown table cell. */
+/**
+ * Catalog text reaches every surface -- keys, values quoted in messages, branch
+ * names, file paths -- and keys in Apple catalogs are routinely the English
+ * text itself: HTML for `NSAttributedString`, SwiftUI Markdown links, a support
+ * `@handle`. Rendered raw, that text becomes live links, pings, closed
+ * `<details>` and `<!--` comments that swallow the rest of the report. So none
+ * of it is ever written into Markdown except through `code()` or `escapeText()`.
+ */
+
+/**
+ * Line terminators as CommonMark and GFM see them. A lone `\r` ends a line just
+ * as `\n` does, and splits a table row in two.
+ */
+const LINE_BREAKS = /\r\n|[\r\n\u2028\u2029]/g
+
+/** Invisible, and enough to stop GitHub linking `@name` or `#123` after rendering. */
+const JOINER = '\u200d'
+
+/**
+ * Inline code: the one context Markdown leaves alone -- no HTML, no links, no
+ * mentions, no issue references -- so keys and paths go in one.
+ *
+ * The fence is one backtick longer than the longest run inside the value. A
+ * fixed fence lets a value containing exactly that run close the span early,
+ * and everything after it renders live.
+ */
 export function code(value: string): string {
   if (value === '') return '``'
-  const fence = value.includes('`') ? '``' : '`'
-  const padded = value.startsWith('`') || value.endsWith('`') ? ` ${value} ` : value
-  return `${fence}${padded.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')}${fence}`
+  const text = value.replace(LINE_BREAKS, ' ')
+  const longestRun = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0)
+  const fence = '`'.repeat(longestRun + 1)
+  // A backtick against the fence would merge with it, and CommonMark strips one
+  // space from each end when both ends are spaces. Padding keeps both intact.
+  const pad =
+    text.startsWith('`') || text.endsWith('`') || (/^ [^]* $/.test(text) && text.trim() !== '')
+      ? ' '
+      : ''
+  return `${fence}${pad}${text}${pad}${fence}`
+}
+
+/**
+ * Catalog text as inert prose, for messages that quote keys and values in
+ * running text.
+ *
+ * Backslash escapes alone are not enough on GitHub: mentions and issue
+ * references are linked from the rendered text, after the escapes are gone, so
+ * `\@octocat` still pings octocat. A zero-width joiner after the `@` or `#`
+ * breaks the pattern without changing what a reader sees.
+ */
+export function escapeText(value: string): string {
+  return value
+    .replace(LINE_BREAKS, ' ')
+    .replace(/[\\`*~[\]$]/g, '\\$&')
+    .replace(/_/g, (match: string, offset: number, all: string) =>
+      // `snake_case` cannot open emphasis, and escaping it would make every key
+      // in a message harder to read in the raw `report` output.
+      isWordChar(all[offset - 1]) && isWordChar(all[offset + 1]) ? match : '\\_',
+    )
+    .replace(/[&<>]/g, (char) => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : '&gt;'))
+    .replace(/@(?=[A-Za-z0-9])|#(?=\d)/g, `$&${JOINER}`)
+}
+
+function isWordChar(char: string | undefined): boolean {
+  return char !== undefined && /[\p{L}\p{N}]/u.test(char)
 }
 
 export function percent(value: number): string {
@@ -50,15 +108,59 @@ export function percent(value: number): string {
 }
 
 export function table(headers: string[], rows: string[][]): string {
+  // GFM splits a row on every unescaped pipe, inside code spans too, and turns
+  // `\|` back into `|` before reading the cell. Escaping here rather than in
+  // code() keeps a key in a list item reading exactly as it is.
+  const cells = (row: string[]) => row.map((cell) => cell.replace(/\|/g, '\\|')).join(' | ')
   return [
-    `| ${headers.join(' | ')} |`,
+    `| ${cells(headers)} |`,
     `|${headers.map(() => '---').join('|')}|`,
-    ...rows.map((row) => `| ${row.join(' | ')} |`),
+    ...rows.map((row) => `| ${cells(row)} |`),
   ].join('\n')
 }
 
 export function pluralise(count: number, singular: string, plural = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : plural}`
+}
+
+/**
+ * Cut Markdown this module rendered down to size, and keep it well formed.
+ *
+ * The last resort when re-rendering with fewer rows was not enough. A cut at an
+ * arbitrary offset lands mid table row, mid code span, or inside an open
+ * `<details>` -- which then swallows the notice saying anything was cut -- and
+ * can split an emoji in half. So the cut is on a line boundary (nothing we
+ * render spans lines: `code()` and `escapeText()` fold every line break), each
+ * `<details>` left open is closed after a blank line that ends any table, and
+ * `ending` -- the notice, and the comment's footer -- goes after all of it.
+ *
+ * `fits` measures in whatever unit the destination limits: characters for a
+ * comment, UTF-8 bytes for the job summary.
+ */
+export function cutToFit(body: string, ending: string, fits: (text: string) => boolean): string {
+  const lines = body.split('\n')
+  const assemble = (count: number): string => {
+    const kept = lines.slice(0, count)
+    // Only our own tags start a line; catalog text inside one is escaped.
+    let open = 0
+    for (const line of kept) {
+      if (line.startsWith('<details>')) open++
+      else if (line === '</details>') open = Math.max(0, open - 1)
+    }
+    const text = kept.join('\n').trimEnd()
+    return text === '' ? ending : `${text}${'\n\n</details>'.repeat(open)}\n\n${ending}`
+  }
+
+  // Most lines that fit. Closing tags make the length not quite monotonic in
+  // the line count, so this can stop a line short -- never a line over.
+  let low = 0
+  let high = lines.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (fits(assemble(mid))) low = mid
+    else high = mid - 1
+  }
+  return assemble(low)
 }
 
 /**
@@ -79,6 +181,32 @@ export function carriedIssues(input: ReportInput): Issue[] {
 export function warningIssues(input: ReportInput): Issue[] {
   const preExisting = new Set(input.preExisting)
   return input.nonBlocking.filter((issue) => !preExisting.has(issue))
+}
+
+/**
+ * Blocking issues, by whether the base branch had them too.
+ *
+ * Full mode blocks on the backlog as well, so without this a change that adds
+ * one gap to a catalog with fifty reads as fifty-one issues with nothing to say
+ * which is the author's -- and past the row cap, their key may not be named at
+ * all. The old ones still block, so they stay out of `carriedIssues`, whose
+ * "not introduced by this change" would read as an excuse for a failure.
+ */
+export function blockingSplit(input: ReportInput): { introduced: Issue[]; carried: Issue[] } {
+  if (!input.comparedToBase) return { introduced: input.blocking, carried: [] }
+  const preExisting = new Set(input.preExisting)
+  return {
+    introduced: input.blocking.filter((issue) => !preExisting.has(issue)),
+    carried: input.blocking.filter((issue) => preExisting.has(issue)),
+  }
+}
+
+/**
+ * How many warnings the change introduced. Zero without a base: then nothing
+ * is known to be new, and the warnings are simply everything non-blocking.
+ */
+export function newWarningCount(input: ReportInput): number {
+  return input.comparedToBase ? warningIssues(input).length : 0
 }
 
 export interface CoverageRow {
@@ -181,8 +309,15 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
   )
   for (const issue of issues) {
     if (!issue.language) continue
-    const counts = perLanguage.get(issue.language)
-    if (counts) counts[issue.class]++
+    let counts = perLanguage.get(issue.language)
+    if (!counts) {
+      // Not a target, so a source language -- but a key declared twice in
+      // en.lproj, or an English plural without `one`, is still a problem in
+      // en, and dropping it here made the totals disagree with the headline.
+      counts = empty()
+      perLanguage.set(issue.language, counts)
+    }
+    counts[issue.class]++
   }
 
   const grouped = new Map<string, LanguageGroup>()
@@ -205,14 +340,18 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
 }
 
 /** `de, fr, ja`, or `all 12 languages` when the group covers every one. */
-export function renderLanguageCell(languages: string[], totalLanguages: number): string {
+export function renderLanguageCell(
+  languages: string[],
+  totalLanguages: number,
+  max = MAX_LANGUAGES_PER_CELL,
+): string {
   if (languages.length === 0) return '—'
   if (totalLanguages > 1 && languages.length === totalLanguages) {
     return `all ${totalLanguages} languages`
   }
-  if (languages.length > MAX_LANGUAGES_PER_CELL) {
-    const shown = languages.slice(0, MAX_LANGUAGES_PER_CELL).map(code).join(', ')
-    return `${shown} +${languages.length - MAX_LANGUAGES_PER_CELL} more`
+  if (languages.length > max) {
+    const shown = languages.slice(0, max).map(code).join(', ')
+    return `${shown} +${languages.length - max} more`
   }
   return languages.map(code).join(', ')
 }
@@ -231,13 +370,23 @@ export function renderLanguageTable(languages: string[], issues: Issue[]): strin
   const classes = ALL_ISSUE_CLASSES.filter((c) => groups.some((g) => g.counts[c] > 0))
   if (classes.length === 0) return ''
 
+  // "all N languages" means every row the table could have, source languages
+  // included -- otherwise `de, en` in a de/fr project reads as "all 2".
+  const everyLanguage = new Set([...languages, ...groups.flatMap((g) => g.languages)]).size
   const headers = ['Languages', ...classes.map((c) => CLASS_COLUMNS[c]), 'Total']
   const rows = groups.map((group) => [
-    renderLanguageCell(group.languages, languages.length),
+    renderLanguageCell(group.languages, everyLanguage),
     ...classes.map((c) => (group.counts[c] === 0 ? '—' : String(group.counts[c]))),
     group.total === 0 ? '✓ clean' : `**${group.total}**`,
   ])
-  return table(headers, rows)
+  const rendered = table(headers, rows)
+
+  // A duplicate key or a stale key belongs to no language, so it has no row.
+  // Say so, or the table totals come up short of the headline count.
+  const unscoped = issues.filter((issue) => !issue.language)
+  if (unscoped.length === 0) return rendered
+  const labels = [...new Set(unscoped.map((issue) => CLASS_LABELS[issue.class]))]
+  return `${rendered}\n\n_+ ${pluralise(unscoped.length, 'issue')} not tied to a language (${labels.join(', ')})._`
 }
 
 /**
@@ -254,6 +403,45 @@ export interface KeySectionOptions {
    * like a filing cabinet inside a filing cabinet.
    */
   collapsed?: boolean
+  /** Said after each section's count, e.g. "new in this change". */
+  note?: string | undefined
+  /**
+   * Name the catalog on every row. Decided once for the whole report -- see
+   * `showsCatalogs` -- because a class whose rows all come from one catalog
+   * says nothing about *which* one when the repository has several.
+   */
+  showCatalog?: boolean | undefined
+  /**
+   * Add each structural issue's `detail` -- the source string, the plural
+   * categories it has, where a duplicate was first declared -- to its line.
+   * Context for the summary; the comment stays compact. The branch a state
+   * issue is about is not optional: it is shown either way.
+   */
+  details?: boolean | undefined
+  /**
+   * Name every language a key is missing from, rather than the first few and
+   * "+4 more". The summary is the complete record; the comment is a glance.
+   */
+  allLanguages?: boolean | undefined
+  /** Where the rows a section leaves out can be found, e.g. "see the job summary". */
+  overflowHint?: string | undefined
+}
+
+/** What every row renderer needs to know, settled once per section list. */
+interface RowOptions {
+  showCatalog: boolean
+  details: boolean
+  maxLanguages: number
+  overflowHint: string
+}
+
+/**
+ * Whether rows need to say which catalog they are in: whenever there is more
+ * than one. An app and its widget extension routinely share literal keys like
+ * "Cancel", and a row naming only the key sends the reviewer to the wrong file.
+ */
+export function showsCatalogs(input: ReportInput): boolean {
+  return input.result.catalogs.length > 1
 }
 
 export function renderKeySections(
@@ -263,6 +451,14 @@ export function renderKeySections(
   options: KeySectionOptions = {},
 ): string[] {
   const collapsed = options.collapsed ?? true
+  const note = options.note ? ` — ${options.note}` : ''
+  const rowOptions: RowOptions = {
+    // A list of fixed issues can still span catalogs the head no longer has.
+    showCatalog: options.showCatalog || new Set(issues.map((issue) => issue.catalog)).size > 1,
+    details: options.details ?? false,
+    maxLanguages: options.allLanguages ? Number.POSITIVE_INFINITY : MAX_LANGUAGES_PER_CELL,
+    overflowHint: options.overflowHint ? ` — ${options.overflowHint}` : '',
+  }
   const sections: string[] = []
 
   for (const issueClass of ALL_ISSUE_CLASSES) {
@@ -270,38 +466,75 @@ export function renderKeySections(
     if (forClass.length === 0) continue
 
     const body = (STATE_ISSUE_CLASSES as readonly string[]).includes(issueClass)
-      ? renderKeyTable(forClass, languages, maxRows)
-      : renderMessageList(forClass, maxRows)
+      ? renderKeyTable(forClass, languages, maxRows, rowOptions)
+      : renderMessageList(forClass, maxRows, rowOptions)
 
     sections.push(
       collapsed
         ? [
-            `<details><summary><b>${CLASS_LABELS[issueClass]}</b> · ${forClass.length}</summary>`,
+            `<details><summary><b>${CLASS_LABELS[issueClass]}</b> · ${forClass.length}${note}</summary>`,
             '',
             body,
             '',
             '</details>',
           ].join('\n')
-        : [`**${CLASS_LABELS[issueClass]}** · ${forClass.length}`, '', body].join('\n'),
+        : [`**${CLASS_LABELS[issueClass]}** · ${forClass.length}${note}`, '', body].join('\n'),
     )
   }
 
   return sections
 }
 
-/** Key -> the languages it is missing from, so each key appears once. */
-function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): string {
+/**
+ * A language table and then every class section, flat, for a block that is
+ * already collapsed as a whole.
+ *
+ * The blank lines between the parts are load-bearing. A GFM table runs until a
+ * blank line, so a class heading glued to the row above it renders as one more
+ * row of that table, and after a list it becomes part of the last bullet. Both
+ * surfaces render through here so neither can drop them again.
+ */
+export function renderIssueBreakdown(
+  issues: Issue[],
+  languages: string[],
+  maxRows: number,
+  options: Omit<KeySectionOptions, 'collapsed'> = {},
+): string {
+  return [
+    renderLanguageTable(languages, issues),
+    ...renderKeySections(issues, languages, maxRows, { ...options, collapsed: false }),
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+/**
+ * Key -> the languages it is missing from, so each key appears once.
+ *
+ * Once per branch, when the issue names one. A plural or device variation can
+ * be half translated, and "`pl` is missing" sends a reviewer to a catalog where
+ * pl plainly has a translation -- what it lacks is `plural.one`. Languages that
+ * lack the same branch still share a row.
+ */
+function renderKeyTable(
+  issues: Issue[],
+  languages: string[],
+  maxRows: number,
+  options: RowOptions,
+): string {
   interface Row {
     catalog: string
     key: string
+    detail: string
     languages: string[]
   }
   const rows = new Map<string, Row>()
   for (const issue of issues) {
-    const id = JSON.stringify([issue.catalog, issue.key])
+    const detail = issue.detail ?? ''
+    const id = JSON.stringify([issue.catalog, issue.key, detail])
     let row = rows.get(id)
     if (!row) {
-      row = { catalog: issue.catalog, key: issue.key, languages: [] }
+      row = { catalog: issue.catalog, key: issue.key, detail, languages: [] }
       rows.set(id, row)
     }
     if (issue.language) row.languages.push(issue.language)
@@ -310,29 +543,67 @@ function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): 
   const all = [...rows.values()]
   // Widest blast radius first: a key missing everywhere matters more than one
   // missing in a single locale.
-  all.sort((a, b) => b.languages.length - a.languages.length || a.key.localeCompare(b.key))
+  all.sort(
+    (a, b) =>
+      b.languages.length - a.languages.length ||
+      a.key.localeCompare(b.key) ||
+      a.detail.localeCompare(b.detail),
+  )
 
-  const showCatalog = new Set(all.map((r) => r.catalog)).size > 1
+  const showDetail = all.some((row) => row.detail !== '')
   const shown = all.slice(0, maxRows)
-  const headers = [...(showCatalog ? ['Catalog'] : []), 'Key', 'Languages']
+  const headers = [
+    ...(options.showCatalog ? ['Catalog'] : []),
+    'Key',
+    'Languages',
+    ...(showDetail ? ['Detail'] : []),
+  ]
   const body = shown.map((row) => [
-    ...(showCatalog ? [code(row.catalog)] : []),
+    ...(options.showCatalog ? [code(row.catalog)] : []),
     code(row.key),
-    renderLanguageCell(row.languages.sort(), languages.length),
+    renderLanguageCell(row.languages.sort(), languages.length, options.maxLanguages),
+    ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
   ])
 
+  const hidden = all.length - shown.length
+  const more = overflowLine(hidden, shown.length, showDetail ? 'row' : 'key', options.overflowHint)
+  if (shown.length === 0) return more
   const rendered = table(headers, body)
-  return all.length > shown.length
-    ? `${rendered}\n\n_+ ${all.length - shown.length} more keys._`
-    : rendered
+  return more ? `${rendered}\n\n${more}` : rendered
+}
+
+/** "+ 3 more keys", or, when a size budget left no room for any, "3 keys not listed". */
+function overflowLine(hidden: number, shown: number, noun: string, hint: string): string {
+  if (hidden === 0) return ''
+  return shown === 0
+    ? `_${pluralise(hidden, noun)} not listed${hint}._`
+    : `_+ ${pluralise(hidden, `more ${noun}`)}${hint}._`
 }
 
 /** Structural issues carry a specific message, so they read better as a list. */
-function renderMessageList(issues: Issue[], maxRows: number): string {
+function renderMessageList(issues: Issue[], maxRows: number, options: RowOptions): string {
   const shown = issues.slice(0, maxRows)
-  const lines = shown.map((issue) => `- ${code(issue.key)} — ${issue.message}`)
-  if (issues.length > shown.length) {
-    lines.push('', `_+ ${issues.length - shown.length} more._`)
-  }
-  return lines.join('\n')
+  // The issue's own file rather than the catalog: for a legacy table that is
+  // the one .lproj file a reviewer has to open, not the table's synthetic name.
+  const where = (issue: Issue) => (options.showCatalog ? ` in ${code(issue.loc.file)}` : '')
+  const extra = (issue: Issue) =>
+    // State messages already end in their detail; saying it twice helps nobody.
+    options.details && issue.detail && !issue.message.includes(issue.detail)
+      ? ` (${escapeText(clip(issue.detail))})`
+      : ''
+  const lines = shown.map(
+    (issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}${extra(issue)}`,
+  )
+  const more = overflowLine(issues.length - shown.length, shown.length, 'issue', options.overflowHint)
+  if (more) lines.push('', more)
+  return lines.join('\n').trimStart()
+}
+
+/** Longest detail worth quoting. Some quote a whole source string. */
+const MAX_DETAIL_LENGTH = 120
+
+/** Shorten by code point, so an emoji at the cut is not split in half. */
+function clip(text: string, max = MAX_DETAIL_LENGTH): string {
+  const chars = Array.from(text)
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
 }

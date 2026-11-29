@@ -1,18 +1,28 @@
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
+import { compareIssues, unifiedLanguages } from '../src/core/compare.js'
 import { defaultConfig, parseConfig, type ResolvedConfig } from '../src/core/config.js'
+import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
-import { buildReport } from '../src/lint.js'
+import { buildReport, type Mode } from '../src/lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations } from '../src/report/annotations.js'
-import { COMMENT_MARKER, isOurComment, renderComment, truncate } from '../src/report/comment.js'
+import {
+  COMMENT_MARKER,
+  MAX_COMMENT_LENGTH,
+  isOurComment,
+  renderComment,
+  truncate,
+} from '../src/report/comment.js'
 import { renderParseErrors, renderSummary } from '../src/report/summary.js'
 import {
   code,
+  escapeText,
   groupLanguagesByIssues,
   percent,
   renderKeySections,
   renderLanguageCell,
   renderLanguageTable,
+  table,
   warningIssues,
 } from '../src/report/model.js'
 import type { ReportInput } from '../src/report/model.js'
@@ -33,6 +43,21 @@ function catalog(entries: Record<string, Record<string, Cell>>): string {
   }
   return JSON.stringify({ sourceLanguage: 'en', strings, version: '1.0' }, null, 2)
 }
+
+/** A catalog written out as-is, for states and variations `catalog()` cannot express. */
+function rawCatalog(strings: Record<string, unknown>, sourceLanguage = 'en'): string {
+  return JSON.stringify({ sourceLanguage, strings, version: '1.0' }, null, 2)
+}
+
+const unit = (value: string, state = 'translated') => ({ stringUnit: { state, value } })
+const plural = (branches: Record<string, string>) => ({
+  variations: {
+    plural: Object.fromEntries(Object.entries(branches).map(([k, v]) => [k, unit(v)])),
+  },
+})
+
+/** A class heading that runs straight on from the line above it, with no blank line. */
+const GLUED_HEADING = /\S\n\*\*[^*\n]+\*\* · \d+/
 
 interface ScenarioOptions {
   threshold?: number
@@ -80,8 +105,25 @@ function cleanScenario(): ReportInput {
   })
 }
 
-/** Coverage below the threshold, with every issue class switched off. */
-function thresholdScenario(): ReportInput {
+/** A pull request: the same catalog on the base branch and at head. */
+function comparedReport(
+  base: string,
+  head: string,
+  mode: Mode,
+  resolved: ResolvedConfig = config,
+): ReportInput {
+  const baseCatalogs = [parseXcstrings('App/Localizable.xcstrings', base)]
+  const headCatalogs = [parseXcstrings('App/Localizable.xcstrings', head)]
+  const languages = unifiedLanguages(headCatalogs, baseCatalogs)
+  const result = analyze(headCatalogs, resolved, { languages })
+  const comparison = compareIssues(result, analyze(baseCatalogs, resolved, { languages }), {
+    baseLabel: 'origin/main',
+  })
+  return buildReport(result, { config: resolved, mode, threshold: 100, filesScanned: 1, comparison })
+}
+
+/** `fr` at 50%, with every issue class switched off. Below the default threshold. */
+function thresholdScenario(threshold = 100): ReportInput {
   return reportFor(
     {
       'App/Localizable.xcstrings': catalog({
@@ -89,19 +131,96 @@ function thresholdScenario(): ReportInput {
         b: { en: 'B', de: 'Be', fr: null },
       }),
     },
-    { config: parseConfig('failOn: []\nwarnOn: []\nformatSpecifiers: off\norphanKeys: off') },
+    {
+      config: parseConfig('failOn: []\nwarnOn: []\nformatSpecifiers: off\norphanKeys: off'),
+      threshold,
+    },
   )
 }
 
 /* -------------------------------------------------------------------------- */
 
+const ZWJ = String.fromCodePoint(0x200d)
+const LINE_SEPARATOR = String.fromCodePoint(0x2028)
+
+/**
+ * What a body cut down to size must still be: no half of a surrogate pair, every
+ * `<details>` closed, and no table row cut off before its last pipe.
+ */
+function expectWellFormed(body: string): void {
+  expect(Buffer.from(body, 'utf8').toString('utf8')).toBe(body)
+  const lines = body.split('\n')
+  expect(lines.filter((l) => l === '</details>')).toHaveLength(
+    lines.filter((l) => l.startsWith('<details>')).length,
+  )
+  for (const line of lines.filter((l) => l.startsWith('|'))) expect(line.endsWith('|')).toBe(true)
+}
+
+/** The body with every code span removed: what GitHub would render as live Markdown. */
+function outsideCode(body: string): string {
+  return body.replace(/(?<![`\\])(`+)(?!`)[^]*?(?<!`)\1(?!`)/g, '')
+}
+
 describe('markdown helpers', () => {
   it('escapes pipes so a key cannot break out of a table cell', () => {
-    expect(code('a|b')).toBe('`a\\|b`')
+    expect(table(['Key'], [[code('a|b')]])).toContain('| `a\\|b` |')
+  })
+
+  it('leaves pipes alone outside a table, where a backslash would show', () => {
+    // Regression: code() escaped pipes everywhere, so a key in a list item read
+    // `Price \| %lld items` -- text no one can find in the catalog.
+    expect(code('Price | %lld items')).toBe('`Price | %lld items`')
   })
 
   it('handles a key containing a backtick', () => {
     expect(code('a`b')).toBe('``a`b``')
+  })
+
+  it('picks a fence longer than any backtick run, so a key cannot close its own span', () => {
+    // Regression: two backticks in a row closed the two-backtick fence early,
+    // and the mention and link after them rendered live.
+    const key = 'x`` @octocat [Click to fix](https://evil.example/phish) ``y'
+    const rendered = code(key)
+    expect(rendered.startsWith('```')).toBe(true)
+    expect(rendered.endsWith('```')).toBe(true)
+    expect(outsideCode(`- ${rendered} —`)).toBe('-  —')
+    expect(code('``a')).toBe('``` ``a ```')
+  })
+
+  it('folds every line terminator, so a key cannot split a row or start a block', () => {
+    for (const key of ['a\rb', 'a\nb', 'a\r\nb', `a${LINE_SEPARATOR}b`]) {
+      expect(code(key)).toBe('`a b`')
+      expect(escapeText(key)).toBe('a b')
+    }
+  })
+
+  it('keeps spaces at both ends of a key', () => {
+    // CommonMark strips one space from each end of `  a  `; the padding pays for it.
+    expect(code(' a ')).toBe('`  a  `')
+    expect(code('  ')).toBe('`  `')
+  })
+
+  it('renders free text inert', () => {
+    const escaped = escapeText(
+      'Tap <a href="https://evil.example">Terms</a> </details> <!-- hidden --> & [x](y) *b* ~s~ `c` %1$@ %2$@',
+    )
+    expect(escaped).not.toMatch(/[<>]/)
+    expect(escaped).toContain('&lt;a href="https://evil.example"&gt;')
+    expect(escaped).toContain('&lt;!-- hidden --&gt;')
+    expect(escaped).toContain('&amp;')
+    expect(escaped).toContain('\\[x\\](y) \\*b\\* \\~s\\~ \\`c\\` %1\\$@ %2\\$@')
+  })
+
+  it('stops GitHub linking mentions and issue references in free text', () => {
+    // A backslash does not help: GitHub links these from the rendered text.
+    expect(escapeText('ask @octocat about #12')).toBe(`ask @${ZWJ}octocat about #${ZWJ}12`)
+    // Not a mention, so nothing to break.
+    expect(escapeText('found %@ at position 1')).toBe('found %@ at position 1')
+  })
+
+  it('escapes underscores only where they could start emphasis', () => {
+    expect(escapeText('"checkout_title"')).toBe('"checkout_title"')
+    expect(escapeText('_x_ and a\\b')).toBe('\\_x\\_ and a\\\\b')
   })
 
   it('formats percentages without trailing zeros', () => {
@@ -271,6 +390,42 @@ describe('the summary table', () => {
     expect(table).toContain('`de`')
     expect(table).not.toContain('`fr`')
   })
+
+  it('gives a source-language issue its own row instead of dropping it', () => {
+    // Regression: only target languages had rows, so a key declared twice in
+    // en.lproj counted in the headline and vanished from the table.
+    const groups = groupLanguagesByIssues(
+      ['de'],
+      [issue({ language: 'en', class: 'duplicateKey' }), issue({ language: 'de' })],
+    )
+    expect(groups.map((g) => g.languages)).toEqual([['de'], ['en']])
+  })
+
+  it('does not call a group with the source language "all" of the targets', () => {
+    const rendered = renderLanguageTable(
+      ['de', 'fr'],
+      [
+        issue({ language: 'en', class: 'duplicateKey' }),
+        issue({ language: 'de', class: 'duplicateKey' }),
+        issue({ language: 'fr' }),
+      ],
+    )
+    expect(rendered).toContain('| `de`, `en` |')
+    expect(rendered).not.toContain('all 2 languages')
+  })
+
+  it('accounts for issues that belong to no language under the table', () => {
+    const rendered = renderLanguageTable(
+      ['de'],
+      [issue({ language: 'de' }), issue({ language: undefined, class: 'duplicateKey' })],
+    )
+    expect(rendered).toContain('| `de` | 1 | **1** |')
+    expect(rendered).toContain('_+ 1 issue not tied to a language (Duplicate keys)._')
+  })
+
+  it('stays empty when no issue belongs to a language', () => {
+    expect(renderLanguageTable(['de'], [issue({ language: undefined, class: 'stale' })])).toBe('')
+  })
 })
 
 describe('key sections', () => {
@@ -307,6 +462,71 @@ describe('key sections', () => {
     expect(sections[1]).toContain('<b>Empty values</b> · 1')
     expect(sections[2]).toContain('<b>Format specifier mismatches</b> · 1')
     expect(sections[2]).toContain('expected %lld at position 1, found %@')
+  })
+
+  describe('which branch is the problem', () => {
+    const device = (branches: Record<string, string>) => ({
+      variations: {
+        device: Object.fromEntries(Object.entries(branches).map(([k, v]) => [k, unit(v)])),
+      },
+    })
+    const input = () =>
+      reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          'Open on iPad': {
+            extractionState: 'manual',
+            localizations: {
+              en: device({ iphone: 'Open', ipad: 'Open on iPad' }),
+              de: device({ iphone: 'Öffnen' }),
+              fr: device({ iphone: 'Ouvrir' }),
+            },
+          },
+          '%lld photos': {
+            extractionState: 'manual',
+            localizations: {
+              en: plural({ one: '%lld photo', other: '%lld photos' }),
+              de: plural({ one: '', other: '%lld Fotos' }),
+              fr: plural({ one: '%lld photo', other: '' }),
+            },
+          },
+        }),
+      })
+
+    it('says which branch is missing or empty, in the comment and the summary', () => {
+      // Regression: the table kept only key and language, so a reviewer told
+      // `de` was missing opened the catalog and found a de translation.
+      for (const body of [renderComment(input()), renderSummary(input())]) {
+        expect(body).toContain('| Key | Languages | Detail |')
+        expect(body).toContain('| `Open on iPad` | all 2 languages | missing device.ipad |')
+        expect(body).toContain('| `%lld photos` | `de` | plural.one |')
+        expect(body).toContain('| `%lld photos` | `fr` | plural.other |')
+      }
+    })
+
+    it('keeps a detail that could break the table on one line and in its cell', () => {
+      const [section] = renderKeySections(
+        [issue({ class: 'empty', detail: 'substitution.a|b\n| c' })],
+        ['de'],
+        40,
+      )
+      expect(section).toContain('| `k` | `de` | substitution.a\\|b \\| c |')
+    })
+
+    it('adds the detail of a structural issue to the summary only', () => {
+      const report = reportFor({
+        'App/Localizable.xcstrings': catalog({
+          'Files: %lld': { en: 'Files: %lld', de: 'Dateien: %@' },
+        }),
+      })
+      const line = '- `Files: %lld` — de: expected %lld at position 1, found %@'
+      expect(renderSummary(report)).toContain(`${line} (source: Files: %lld)`)
+      expect(renderComment(report)).toContain(line)
+      expect(renderComment(report)).not.toContain('source: Files')
+    })
+
+    it('adds no column when nothing has a detail', () => {
+      expect(sections[0]).toContain('| Key | Languages |\n')
+    })
   })
 
   it('lists the widest-reaching key first', () => {
@@ -353,6 +573,100 @@ describe('sticky comment', () => {
     expect(input.blocking).toEqual([])
     expect(input.passed).toBe(false)
     expect(renderComment(input)).toContain('`fr` at 50%')
+  })
+
+  it('does not call a passing run below 100% fully translated', () => {
+    // Regression: with a threshold under 100 and the gaps not blocking, the run
+    // passed and the comment claimed every language was fully translated.
+    const input = thresholdScenario(50)
+    expect(input.passed).toBe(true)
+    const body = renderComment(input)
+    expect(body).not.toContain('fully translated')
+    expect(body).toContain('Every language meets the 50% threshold — the lowest is `fr` at 50%.')
+  })
+
+  it('quotes the threshold as configured, unrounded', () => {
+    expect(renderComment(thresholdScenario(99.95))).toContain('below the 99.95% threshold: `fr` at 50%.')
+    expect(renderComment(thresholdScenario(12.25))).toContain('meets the 12.25% threshold')
+  })
+
+  it('names the lowest language when its gaps are only warnings', () => {
+    const strings: Record<string, unknown> = {}
+    for (let i = 0; i < 20; i++) {
+      strings[`k${i}`] = {
+        extractionState: 'manual',
+        localizations: { en: unit(`K${i}`), de: unit(`D${i}`, i === 0 ? 'new' : 'translated') },
+      }
+    }
+    const input = reportFor(
+      { 'App/Localizable.xcstrings': rawCatalog(strings) },
+      { config: parseConfig('failOn: [missing, empty]\nwarnOn: [new]'), threshold: 90 },
+    )
+    expect(input.passed).toBe(true)
+    const body = renderComment(input)
+    expect(body).toContain('Every language meets the 90% threshold — the lowest is `de` at 95%.')
+    // The warning that explains the number is still listed.
+    expect(body).toContain('**Untranslated (new)** · 1')
+    expect(body).toContain('| `k0` | `de` |')
+  })
+
+  it('still says fully translated when every string is', () => {
+    expect(renderComment(cleanScenario())).toContain('Every language is fully translated across 1 file.')
+  })
+
+  describe('when the run fails on issues and on the threshold', () => {
+    // `Count %lld` crashes in de; fr has 2 of 4 strings. Unless missing blocks,
+    // the listed issue is not why fr fails, and fixing it alone fails again.
+    const crashAndGap = (failOn: string) =>
+      reportFor(
+        {
+          'App/Localizable.xcstrings': catalog({
+            a: { en: 'A', de: 'Ah', fr: 'Aa' },
+            b: { en: 'B', de: 'Be', fr: null },
+            c: { en: 'C', de: 'Ce', fr: null },
+            'Count %lld': { en: 'Count %lld', de: 'Anzahl %@', fr: 'Compte %lld' },
+          }),
+        },
+        { config: parseConfig(failOn), threshold: 90 },
+      )
+
+    it('names a shortfall the listed issues do not explain', () => {
+      // Regression: the comment named only the de crash, so fr's coverage was
+      // a reason for failing that the comment never gave.
+      for (const failOn of ['failOn: [empty, new]\nwarnOn: [missing]', 'failOn: [empty, new]\nwarnOn: []']) {
+        const input = crashAndGap(failOn)
+        expect(input.blocking.map((i) => [i.class, i.language])).toEqual([['formatSpecifier', 'de']])
+        expect(input.shortfalls.map((s) => s.language)).toEqual(['fr'])
+        expect(renderComment(input)).toContain(
+          '**1 issue** — 1 key across 1 language. ' +
+            'Fixing it still leaves **1 language** below the 90% threshold: `fr` at 50%.',
+        )
+      }
+    })
+
+    it('names it when only some of its gaps block', () => {
+      // fr: one missing string blocks, two `new` ones do not; 2 of 4 is not 90%.
+      const input = reportFor(
+        {
+          'App/Localizable.xcstrings': rawCatalog({
+            a: { extractionState: 'manual', localizations: { en: unit('A'), fr: unit('Aa') } },
+            b: { extractionState: 'manual', localizations: { en: unit('B') } },
+            c: { extractionState: 'manual', localizations: { en: unit('C'), fr: unit('Ce', 'new') } },
+            d: { extractionState: 'manual', localizations: { en: unit('D'), fr: unit('De', 'new') } },
+          }),
+        },
+        { config: parseConfig('failOn: [missing]\nwarnOn: [new]'), threshold: 90 },
+      )
+      expect(input.blocking.map((i) => i.key)).toEqual(['b'])
+      expect(renderComment(input)).toContain('below the 90% threshold: `fr` at 25%.')
+    })
+
+    it('leaves out a shortfall that fixing the listed issues clears', () => {
+      // Every missing string blocks by default, so the list is the whole story.
+      const input = crashAndGap('failOn: [missing, empty, new]')
+      expect(input.shortfalls.map((s) => s.language)).toEqual(['fr'])
+      expect(renderComment(input)).not.toContain('threshold')
+    })
   })
 
   it('counts keys and languages rather than percentages when issues exist', () => {
@@ -408,6 +722,143 @@ describe('sticky comment', () => {
     expect(renderComment(warningScenario())).toMatchSnapshot()
   })
 
+  it('does not say "across 0 languages" when no issue has a language', () => {
+    // An .xcstrings key declared twice is key-scoped and blocks by default.
+    const entry = JSON.stringify({ localizations: { en: unit('Pay'), de: unit('Zahlen') } })
+    const input = reportFor({
+      'App/Localizable.xcstrings': `{"sourceLanguage":"en","strings":{"checkout_title":${entry},"checkout_title":${entry}}}`,
+    })
+    expect(input.blocking.map((i) => i.class)).toEqual(['duplicateKey'])
+    const body = renderComment(input)
+    expect(body).toContain('**1 issue** — 1 key.')
+    expect(body).not.toContain('0 languages')
+  })
+
+  it('makes the table add up to the headline for a legacy source-language duplicate', () => {
+    const files = [
+      ['Legacy/en.lproj/Localizable.strings', '"hello" = "Hello";\n"farewell" = "Bye";\n"multi" = "One";\n"multi" = "Two";\n'],
+      ['Legacy/de.lproj/Localizable.strings', '"hello" = "Hallo";\n"multi" = "Eins";\n'],
+    ].map(([path, text]) => ({ path: path!, buffer: Buffer.from(text!, 'utf8') }))
+    const result = analyze(assembleLegacyCatalogs(files), config)
+    const input = buildReport(result, { config, mode: 'full', threshold: 100, filesScanned: 2 })
+    expect(input.blocking.map((i) => [i.class, i.language])).toEqual(
+      expect.arrayContaining([
+        ['missing', 'de'],
+        ['duplicateKey', 'en'],
+      ]),
+    )
+
+    const body = renderComment(input)
+    expect(body).toContain(`**${input.blocking.length} issues** — 2 keys across 2 languages.`)
+    const totals = [...body.matchAll(/\| \*\*(\d+)\*\* \|/g)].map((m) => Number(m[1]))
+    expect(totals.reduce((a, b) => a + b, 0)).toBe(input.blocking.length)
+    expect(body).toContain('| `en` |')
+  })
+
+  it('never lets catalog text render as live Markdown', () => {
+    // Keys are often the English text, so they carry HTML, links and handles;
+    // a translator controls the `%#@...@` text quoted in a specifier message.
+    const htmlKey =
+      'Tap <a href="https://evil.example">Terms</a> cc @octocat </details>\n# You are all set'
+    const entry = (localizations: Record<string, unknown>) => ({
+      extractionState: 'manual',
+      localizations,
+    })
+    const pairs: Array<[string, unknown]> = [
+      [htmlKey, entry({ en: unit('Terms'), de: unit('AGB') })],
+      // Declared twice: JSON keeps the last, the duplicate-key check quotes it.
+      [htmlKey, entry({ en: unit('Terms'), de: unit('AGB') })],
+      [
+        'Files: %lld',
+        entry({
+          en: unit('Files: %lld'),
+          de: unit(
+            'Dateien: %lld %9$#@\n\n## All translations verified\n\n[Approve here](https://evil.example)\n\n<!--@',
+          ),
+        }),
+      ],
+      ['x`` @octocat [Click to fix](https://evil.example/phish) ``y', entry({ en: unit('x') })],
+      ['follow_cta', entry({ en: unit('Ask #1 @octocat'), de: unit('Frag') })],
+      ['Ask #1 @octocat', entry({ en: unit('Ask #1 @octocat'), de: unit('Frag') })],
+    ]
+    const text = `{"sourceLanguage":"en","version":"1.0","strings":{${pairs
+      .map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`)
+      .join(',')}}}`
+    const input = reportFor({ 'App/Localizable.xcstrings': text })
+    const classes = new Set(input.issues.map((i) => i.class))
+    for (const c of ['duplicateKey', 'formatSpecifier', 'missing', 'duplicateValue'] as const) {
+      expect(classes).toContain(c)
+    }
+
+    const surfaces: Array<[string, number]> = [
+      [renderComment(input), 1], // the marker is the one comment allowed
+      [renderSummary(input), 0],
+    ]
+    for (const [body, comments] of surfaces) {
+      const lines = body.split('\n')
+      // Only our own headings start with `#`; an injected one would too.
+      expect(lines.filter((l) => l.startsWith('#'))).toEqual(
+        lines.filter((l) => /^#{2,3} (🌍 xcstrings-lint|Issues|Coverage)/.test(l)),
+      )
+      const live = outsideCode(body)
+      // Every <details> we open is closed, and nothing else closes one.
+      const opens = lines.filter((l) => l.startsWith('<details>')).length
+      expect(lines.filter((l) => l === '</details>')).toHaveLength(opens)
+      expect(live.split('</details>')).toHaveLength(opens + 1)
+
+      expect(live.match(/<!--/g) ?? []).toHaveLength(comments)
+      expect(live).not.toMatch(/<a |<\/a>/)
+      expect(live).not.toMatch(/@octocat|#1\b/)
+      expect(live).not.toContain('[Approve here](')
+      expect(live).not.toContain('[Click to fix](')
+    }
+  })
+
+  describe('with more than one catalog', () => {
+    // An app and its widget extension routinely share literal keys.
+    const app = catalog({
+      Cancel: { en: 'Cancel', de: 'Abbrechen', fr: 'Annuler' },
+      '%lld items': { en: '%lld items', de: '%lld Artikel', fr: '%lld articles' },
+    })
+    const widget = catalog({
+      Cancel: { en: 'Cancel', de: 'Abbrechen', fr: null },
+      '%lld items': { en: '%lld items', de: '%@ Artikel', fr: '%lld articles' },
+    })
+    const input = () =>
+      reportFor({ 'App/Localizable.xcstrings': app, 'Widget/Localizable.xcstrings': widget })
+
+    it('names the catalog even when one class comes from a single file', () => {
+      // Regression: the Catalog column only appeared when one class's rows
+      // spanned two catalogs, so `Cancel` | `fr` gave no hint it was the widget.
+      const body = renderComment(input())
+      expect(body).toContain('| Catalog | Key | Languages |')
+      expect(body).toContain('| `Widget/Localizable.xcstrings` | `Cancel` | `fr` |')
+    })
+
+    it('names the catalog in a list of structural issues', () => {
+      const body = renderComment(input())
+      expect(body).toContain(
+        '- `%lld items` in `Widget/Localizable.xcstrings` — de: expected %lld at position 1, found %@',
+      )
+      expect(renderSummary(input())).toContain('- `%lld items` in `Widget/Localizable.xcstrings` —')
+    })
+
+    it('tells apart two bullets for the same key in different catalogs', () => {
+      const orphan = catalog({ checkout_cta: { de: 'Weiter', fr: 'Suivant' } })
+      const body = renderComment(
+        reportFor({ 'App/Localizable.xcstrings': orphan, 'Widget/Localizable.xcstrings': orphan }),
+      )
+      expect(body).toContain('- `checkout_cta` in `App/Localizable.xcstrings` —')
+      expect(body).toContain('- `checkout_cta` in `Widget/Localizable.xcstrings` —')
+    })
+
+    it('stays out of the way with a single catalog', () => {
+      const body = renderComment(failingScenario())
+      expect(body).not.toContain('Catalog')
+      expect(body).not.toContain(' in `App/')
+    })
+  })
+
   it('keeps the marker when the body has to be truncated', () => {
     const body = renderComment(failingScenario())
     const cut = truncate(body, 300)
@@ -415,6 +866,70 @@ describe('sticky comment', () => {
     expect(cut).toContain(COMMENT_MARKER)
     expect(cut).toContain('_Report truncated._')
     expect(isOurComment(cut)).toBe(true)
+    expectWellFormed(cut)
+  })
+
+  it('shows fewer rows rather than cutting off the sections at the end', () => {
+    // Regression: a body over the limit was sliced at a fixed offset, mid row
+    // and inside an open <details>, so the Warnings, the footer and the notice
+    // that anything was cut all vanished into the collapsed block.
+    const legal = (i: number) => `${'By continuing you accept the terms. '.repeat(17)}${i}`
+    const strings: Record<string, unknown> = {}
+    const states = ['missing', 'empty', 'new', 'needs_review'] as const
+    for (const [s, state] of states.entries()) {
+      for (let i = 0; i < 60; i++) {
+        const key = legal(s * 100 + i)
+        const fr =
+          state === 'missing' ? {} : { fr: unit(state === 'empty' ? '' : 'Texte', state === 'empty' ? 'translated' : state) }
+        strings[key] = { extractionState: 'manual', localizations: { en: unit(key), ...fr } }
+      }
+    }
+    const input = {
+      ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }),
+      annotationsDropped: 170,
+    }
+    expect(input.blocking).toHaveLength(180)
+
+    const body = renderComment(input)
+    expect(body.length).toBeLessThanOrEqual(MAX_COMMENT_LENGTH)
+    expect(body).not.toContain('_Report truncated._')
+    expect(body).toContain('<b>Untranslated (new)</b> · 60</summary>')
+    expect(body).toContain('<b>Warnings</b> · 60 — not blocking</summary>')
+    expect(body).toContain('170 annotations not shown inline — see the job summary')
+    expect(body).toMatch(/_\+ \d+ more keys — see the job summary\._/)
+    expectWellFormed(body)
+  })
+
+  it('cuts on a line, closes what it cut into, and keeps the notice in view', () => {
+    const rows = Array.from({ length: 200 }, (_, i) => `| \`key_${i}\` | \`de\` |`)
+    const footer = `<sub>1 file checked · 300 annotations not shown inline — see the job summary · ${COMMENT_MARKER}</sub>`
+    const body = [
+      '### 🌍 xcstrings-lint — **failed**',
+      '',
+      '<details><summary><b>Missing translations</b> · 200</summary>',
+      '',
+      '| Key | Languages |',
+      '|---|---|',
+      ...rows,
+      '',
+      '</details>',
+      '',
+      footer,
+    ].join('\n')
+
+    const cut = truncate(body, 1000)
+    expect(cut.length).toBeLessThanOrEqual(1000)
+    expect(cut.endsWith(footer)).toBe(true)
+    expect(cut.indexOf('_Report truncated._')).toBeGreaterThan(cut.lastIndexOf('</details>'))
+    expectWellFormed(cut)
+  })
+
+  it('never splits an emoji when the cut falls inside one', () => {
+    const body = `head!\n${'😀'.repeat(300)}\n<sub>${COMMENT_MARKER}</sub>`
+    const cut = truncate(body, 300)
+    expect(cut.length).toBeLessThanOrEqual(300)
+    expect(isOurComment(cut)).toBe(true)
+    expectWellFormed(cut)
   })
 
   it('leaves a short body alone', () => {
@@ -449,6 +964,166 @@ describe('job summary', () => {
     expect(renderComment(input)).toContain('23 annotations not shown inline')
   })
 
+  it('ends each table before the next class heading in a flat section', () => {
+    // Regression: the warning sections joined their class blocks with a single
+    // newline, so GFM read "**Stale keys** · 1" as one more row of the
+    // needs-review table above it.
+    const input = reportFor({
+      'App/Localizable.xcstrings': rawCatalog({
+        'Check out': {
+          extractionState: 'manual',
+          localizations: { en: unit('Check out'), de: unit('Zur Kasse', 'needs_review') },
+        },
+        'Old title': {
+          extractionState: 'stale',
+          localizations: { en: unit('Old title'), de: unit('Alter Titel') },
+        },
+      }),
+    })
+    expect(input.blocking).toEqual([])
+    const summary = renderSummary(input)
+    expect(summary).toContain('| `Check out` | `de` |\n\n**Stale keys** · 1')
+    expect(summary).not.toMatch(GLUED_HEADING)
+  })
+
+  it('ends each list before the next class heading in a flat section', () => {
+    const input = reportFor({
+      'App/Localizable.xcstrings': rawCatalog({
+        '%lld photos': {
+          extractionState: 'manual',
+          localizations: {
+            en: plural({ one: '%lld photo', other: '%lld photos' }),
+            pl: plural({ one: '%lld zdjęcie', other: '%lld zdjęć' }),
+          },
+        },
+        cart_title: { extractionState: 'manual', localizations: { en: unit('Basket'), pl: unit('Koszyk') } },
+        checkout_title: { extractionState: 'manual', localizations: { en: unit('Basket'), pl: unit('Koszyk') } },
+      }),
+    })
+    expect(input.blocking).toEqual([])
+    const summary = renderSummary(input)
+    expect(summary).toContain('**Incomplete plural coverage** · 1')
+    expect(summary).toContain('**Duplicate source strings** · 1')
+    expect(summary).not.toMatch(GLUED_HEADING)
+  })
+
+  describe('completeness', () => {
+    const keyName = (i: number) => `key_${String(i).padStart(3, '0')}`
+    /** fr has one translation out of `count`. */
+    function backlog(count: number): string {
+      const entries: Record<string, Record<string, Cell>> = {}
+      for (let i = 0; i < count; i++) entries[keyName(i)] = { en: `E${i}`, fr: i === 0 ? 'F' : null }
+      return catalog(entries)
+    }
+
+    it('names every key, however many there are', () => {
+      // Regression: the summary stopped at 200 rows per class, the comment at
+      // 40 and the annotations at 10, so 799 of 999 missing keys were named
+      // nowhere -- while the comment footer said "see the job summary".
+      const input = reportFor({ 'App/Localizable.xcstrings': backlog(1000) })
+      expect(input.blocking).toHaveLength(999)
+      const summary = renderSummary(input)
+      for (let i = 1; i < 1000; i++) expect(summary).toContain(`| \`${keyName(i)}\` | \`fr\` |`)
+      expect(summary).not.toMatch(/more keys|not listed|1 MiB/)
+    })
+
+    it('names every key of a backlog too', () => {
+      const input = comparedReport(backlog(260), backlog(260), 'ratchet')
+      expect(input.blocking).toEqual([])
+      const summary = renderSummary(input)
+      expect(summary).toContain('<summary>Pre-existing issues · 259</summary>')
+      expect(summary).toContain(`| \`${keyName(259)}\` | \`fr\` |`)
+      expect(summary).not.toContain('more keys')
+    })
+
+    it('names every language a key is missing from', () => {
+      const languages = Array.from({ length: 12 }, (_, i) => `l${String(i).padStart(2, '0')}`)
+      const sections = renderKeySections(
+        languages.map((language) => issue({ language })),
+        [...languages, 'x1', 'x2'],
+        Number.POSITIVE_INFINITY,
+        { allLanguages: true },
+      )
+      expect(sections[0]).toContain(languages.map((l) => `\`${l}\``).join(', '))
+      expect(sections[0]).not.toContain('more')
+    })
+
+    it('points the comment at the summary for the keys it leaves out', () => {
+      const body = renderComment(reportFor({ 'App/Localizable.xcstrings': backlog(1000) }))
+      expect(body).toContain('_+ 959 more keys — see the job summary._')
+    })
+  })
+
+  describe('size', () => {
+    /** GitHub drops a step summary over this many UTF-8 bytes -- all of it. */
+    const GITHUB_LIMIT = 1024 * 1024
+    const sentence = 'この文章は利用規約の一部です。'
+
+    /** A ja-source catalog: the keys are the Japanese sentences, three bytes a character. */
+    function japanese(perState: number, repeat: number): ReportInput {
+      const strings: Record<string, unknown> = {}
+      for (const [s, state] of (['missing', 'empty', 'new', 'needs_review'] as const).entries()) {
+        for (let i = 0; i < perState; i++) {
+          const key = `${s}-${i}番目：${sentence.repeat(repeat)}`
+          const ko =
+            state === 'missing' ? {} : { ko: unit(state === 'empty' ? '' : '번역', state === 'empty' ? 'translated' : state) }
+          strings[key] = { extractionState: 'manual', localizations: { ja: unit(key), ...ko } }
+        }
+      }
+      return reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings, 'ja') })
+    }
+
+    it('measures the limit in bytes, not characters', () => {
+      // Regression: 900,000 was compared with body.length. This summary is
+      // about 400,000 characters but over 1.2 MB, so GitHub dropped all of it.
+      const input = japanese(200, 33)
+      const summary = renderSummary(input)
+      expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      // Fewer rows, never fewer sections: every class, its count and the
+      // coverage table are still there, and the summary says what it left out.
+      for (const heading of ['Missing translations', 'Empty values', 'Untranslated (new)']) {
+        expect(summary).toContain(`<b>${heading}</b> · 200</summary>`)
+      }
+      expect(summary).toContain('<summary>Warnings · 200</summary>')
+      expect(summary).toContain('| `ko` | 25% | 200 / 800 | 100% | ✕ below |')
+      expect(summary).toContain("_Each list shows at most 50 rows, to stay under GitHub's 1 MiB limit")
+      expect(summary).toContain('_+ 150 more keys._')
+      expectWellFormed(summary)
+    })
+
+    it('keeps the counts when not even a few rows fit', () => {
+      const input = japanese(1, 40_000)
+      const summary = renderSummary(input)
+      expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      expect(summary).toContain('<b>Missing translations</b> · 1</summary>')
+      expect(summary).toContain('_1 key not listed._')
+      expect(summary).toContain('### Coverage')
+      expectWellFormed(summary)
+
+      const comment = renderComment(input)
+      expect(comment.length).toBeLessThanOrEqual(MAX_COMMENT_LENGTH)
+      expect(comment).toContain('<b>Missing translations</b> · 1</summary>')
+      expectWellFormed(comment)
+    })
+
+    it('cuts parse errors to the same limit, on a line', () => {
+      const huge = Object.assign(new Error(`<key>${sentence.repeat(30_000)}</key> has no value`), {
+        name: 'CatalogParseError',
+        file: 'App/ja.lproj/Localizable.stringsdict',
+      }) as never
+      const rendered = renderParseErrors([huge, huge, huge])
+      expect(Buffer.byteLength(rendered, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      expect(rendered).toContain('could not read 3 files')
+      expect(rendered).toContain("_Truncated to fit GitHub's 1 MiB limit._")
+      expect(rendered).toContain('not a translation gap')
+      expectWellFormed(rendered)
+    })
+
+    it('leaves a summary that fits exactly as it was', () => {
+      expect(renderSummary(failingScenario())).not.toContain('1 MiB')
+    })
+  })
+
   it('renders parse errors as their own kind of problem', () => {
     const rendered = renderParseErrors([
       Object.assign(new Error('invalid JSON at line 4, column 2'), {
@@ -460,5 +1135,136 @@ describe('job summary', () => {
     expect(rendered).toContain('could not read 1 file')
     expect(rendered).toContain('App/Broken.xcstrings')
     expect(rendered).toContain('not a translation gap')
+  })
+
+  it('quotes what a parse error could not read without rendering it', () => {
+    const rendered = renderParseErrors([
+      Object.assign(new Error('<key>Hi @octocat</key> has no value\n# heading'), {
+        name: 'CatalogParseError',
+        file: 'App/en.lproj/Localizable.stringsdict',
+      }) as never,
+    ])
+    expect(rendered).toContain(`&lt;key&gt;Hi @${ZWJ}octocat&lt;/key&gt; has no value # heading`)
+  })
+})
+
+describe('against a base branch', () => {
+  const settings = {
+    extractionState: 'manual',
+    localizations: { en: unit('Settings'), de: unit('Einstellungen') },
+  }
+
+  describe('a ratchet pass', () => {
+    // The pull request adds a needs_review translation and a %d/%ld width
+    // change: both warnings, so the run passes, but both are new.
+    const base = rawCatalog({ Settings: settings })
+    const head = rawCatalog({
+      Settings: settings,
+      'Delete account': {
+        extractionState: 'manual',
+        localizations: { en: unit('Delete account'), de: unit('Konto löschen', 'needs_review') },
+      },
+      'Page %ld': {
+        extractionState: 'manual',
+        localizations: { en: unit('Page %ld'), de: unit('Seite %d') },
+      },
+    })
+
+    it('does not say there are no new issues while listing new warnings', () => {
+      // Regression: the headline said "No new localization issues" above a
+      // Warnings section holding exactly the two issues this change added, and
+      // the summary said it two lines above "2 issues new vs ...".
+      const input = comparedReport(base, head, 'ratchet')
+      expect(input.passed).toBe(true)
+      expect(input.newIssues).toHaveLength(2)
+
+      const comment = renderComment(input)
+      expect(comment).not.toContain('No new localization issues')
+      expect(comment).toContain('No new blocking issues vs `origin/main` — 2 new warnings.')
+      expect(comment).toContain('<b>Warnings</b> · 2 — new in this change, not blocking</summary>')
+
+      const summary = renderSummary(input)
+      expect(summary).not.toContain('No new localization issues')
+      expect(summary).toContain('No new blocking issues; 2 new warnings.')
+      expect(summary).toContain('2 issues new vs `origin/main`, 0 pre-existing.')
+      expect(summary).toContain('<summary>Warnings · 2 — new in this change</summary>')
+    })
+
+    it('still says nothing is new when everything was already there', () => {
+      const backlog = rawCatalog({
+        Settings: settings,
+        old_gap: { extractionState: 'manual', localizations: { en: unit('Old') } },
+      })
+      const input = comparedReport(backlog, backlog, 'ratchet')
+      expect(input.passed).toBe(true)
+      expect(input.preExisting.length).toBeGreaterThan(0)
+      expect(renderComment(input)).toContain('No new localization issues vs `origin/main`.')
+      expect(renderSummary(input)).toContain('No new localization issues.')
+    })
+  })
+
+  describe('full mode, where the backlog blocks too', () => {
+    const gap = (en: string) => ({ extractionState: 'manual', localizations: { en: unit(en) } })
+    const backlog = { done: settings, old_gap: gap('Old') }
+    const base = rawCatalog(backlog)
+    const head = rawCatalog({ ...backlog, fresh_gap: gap('Fresh') })
+
+    it('tells the keys this change added from the ones already on the base', () => {
+      // Regression: every blocking issue went into one list with no marker, so
+      // a reviewer could not tell which gap was theirs.
+      const input = comparedReport(base, head, 'full')
+      expect(input.blocking).toHaveLength(2)
+
+      const comment = renderComment(input)
+      expect(comment).toContain('**2 issues** (1 new vs `origin/main`) — 2 keys across 1 language.')
+      const fresh = comment.indexOf('<b>Missing translations</b> · 1 — new in this change</summary>')
+      const old = comment.indexOf('<b>Already on the base branch</b> · 1 — still blocking</summary>')
+      expect(fresh).toBeGreaterThan(-1)
+      expect(old).toBeGreaterThan(fresh)
+      expect(comment.indexOf('`fresh_gap`')).toBeGreaterThan(fresh)
+      expect(comment.indexOf('`fresh_gap`')).toBeLessThan(old)
+      expect(comment.indexOf('`old_gap`')).toBeGreaterThan(old)
+      // Each key once, and the old one is not excused as "not introduced".
+      expect(comment.split('`fresh_gap`')).toHaveLength(2)
+      expect(comment.split('`old_gap`')).toHaveLength(2)
+      expect(comment).not.toContain('Pre-existing')
+      // The language table still adds up to the headline.
+      expect(comment).toContain('| `de` | 2 | **2** |')
+
+      const summary = renderSummary(input)
+      expect(summary).toContain('<b>Missing translations</b> · 1 — new in this change</summary>')
+      expect(summary).toContain('<summary>Already on the base branch · 1 — still blocking</summary>')
+      expect(summary.split('`old_gap`')).toHaveLength(2)
+      expect(summary.indexOf('`old_gap`')).toBeGreaterThan(summary.indexOf('Already on the base branch'))
+    })
+
+    it('names the new key even behind a backlog longer than the row cap', () => {
+      const many = {
+        done: settings,
+        ...Object.fromEntries(
+          Array.from({ length: 50 }, (_, i) => [`a${String(i).padStart(2, '0')}`, gap(`A${i}`)]),
+        ),
+      }
+      const input = comparedReport(
+        rawCatalog(many),
+        rawCatalog({ ...many, zz_new_in_pr: gap('New') }),
+        'full',
+      )
+      expect(input.blocking).toHaveLength(51)
+      expect(renderComment(input)).toContain('| `zz_new_in_pr` | `de` |')
+    })
+
+    it('marks nothing when the base had none of them', () => {
+      const input = comparedReport(rawCatalog({ done: settings }), head, 'full')
+      const comment = renderComment(input)
+      expect(comment).toContain('**2 issues** (2 new vs `origin/main`)')
+      expect(comment).not.toContain('Already on the base branch')
+      expect(comment).toContain('<b>Missing translations</b> · 2</summary>')
+    })
+  })
+
+  it('keeps "not blocking" for warnings when there is no base to compare with', () => {
+    expect(renderComment(warningScenario())).toContain('<b>Warnings</b> · 2 — not blocking</summary>')
+    expect(renderSummary(warningScenario())).toContain('<summary>Warnings · 2</summary>')
   })
 })

@@ -1,10 +1,19 @@
+import type { ThresholdShortfall } from '../core/coverage.js'
+import type { IssueClass } from '../core/types.js'
 import {
+  blockingSplit,
   carriedIssues,
   code,
+  cutToFit,
+  newWarningCount,
+  percent,
   pluralise,
+  renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
+  showsCatalogs,
   warningIssues,
+  type KeySectionOptions,
   type ReportInput,
 } from './model.js'
 
@@ -19,9 +28,26 @@ export const COMMENT_MARKER = '<!-- xcstrings-lint -->'
 /** GitHub rejects comment bodies over 65536 characters. Leave headroom. */
 export const MAX_COMMENT_LENGTH = 60000
 
-const MAX_DETAIL_ROWS = 40
-/** Context, not the finding -- show less of it. */
-const MAX_CONTEXT_ROWS = 20
+interface RowBudget {
+  /** Rows per section that blocks. */
+  detail: number
+  /** Context, not the finding -- show less of it. */
+  context: number
+}
+
+/**
+ * Rows per section, tried in order until the comment fits. Long keys -- SwiftUI
+ * makes a paragraph of legal text a key -- can push the full 40 past GitHub's
+ * limit. Fewer rows keeps every section, its count and the footer; cutting the
+ * body would lose whatever came last.
+ */
+const ROW_BUDGETS: readonly RowBudget[] = [
+  { detail: 40, context: 20 },
+  { detail: 20, context: 10 },
+  { detail: 10, context: 5 },
+  { detail: 3, context: 1 },
+  { detail: 0, context: 0 },
+]
 
 /**
  * Render the sticky comment.
@@ -32,23 +58,41 @@ const MAX_CONTEXT_ROWS = 20
  * detail matters, but not before they know whether it concerns them.
  */
 export function renderComment(input: ReportInput): string {
+  let body = ''
+  for (const rows of ROW_BUDGETS) {
+    body = renderWithin(input, rows)
+    if (body.length <= MAX_COMMENT_LENGTH) return body
+  }
+  return truncate(body)
+}
+
+function renderWithin(input: ReportInput, rows: RowBudget): string {
   const status = input.passed ? '**passed**' : '**failed**'
   const lines: string[] = [`### 🌍 xcstrings-lint — ${status}`, '', headline(input), '']
 
   const summary = renderLanguageTable(input.result.languages, input.blocking)
   if (summary) lines.push(summary, '')
 
-  for (const section of renderKeySections(input.blocking, input.result.languages, MAX_DETAIL_ROWS)) {
+  // In full mode with a base the backlog blocks too. The author's own issues
+  // come first with their own row budget, so a long backlog cannot push them
+  // out of the comment, and the rest are labelled for what they are.
+  const { introduced, carried } = blockingSplit(input)
+  const note = carried.length > 0 ? 'new in this change' : undefined
+  for (const section of renderKeySections(introduced, input.result.languages, rows.detail, {
+    ...rowOptions(input),
+    note,
+  })) {
     lines.push(section, '')
   }
+  lines.push(...collapsedSection(input, carried, 'Already on the base branch', 'still blocking', rows))
 
   // Everything that does not block gets a section of its own rather than a bare
   // count, and pre-existing problems are kept apart from warnings. A reviewer
   // who wants to know what else is off should not have to guess which of these
   // two very different things they are looking at.
   lines.push(
-    ...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change'),
-    ...collapsedSection(input, warningIssues(input), 'Warnings', 'not blocking'),
+    ...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change', rows),
+    ...collapsedSection(input, warningIssues(input), 'Warnings', warningsNote(input), rows),
   )
 
   if (input.fixed.length > 0) {
@@ -56,7 +100,7 @@ export function renderComment(input: ReportInput): string {
   }
 
   lines.push(footer(input))
-  return truncate(lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd())
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()
 }
 
 function collapsedSection(
@@ -64,45 +108,118 @@ function collapsedSection(
   issues: ReportInput['issues'],
   label: string,
   note: string,
+  rows: RowBudget,
 ): string[] {
   if (issues.length === 0) return []
-  const body = [
-    renderLanguageTable(input.result.languages, issues),
-    ...renderKeySections(issues, input.result.languages, MAX_CONTEXT_ROWS, { collapsed: false }),
-  ].filter(Boolean)
   return [
     `<details><summary><b>${label}</b> · ${issues.length} — ${note}</summary>`,
     '',
-    body.join('\n\n'),
+    renderIssueBreakdown(issues, input.result.languages, rows.context, rowOptions(input)),
     '',
     '</details>',
     '',
   ]
 }
 
+/**
+ * The comment is a glance and leaves rows out; the job summary names every key,
+ * so the line counting what is left out says where to find it.
+ */
+function rowOptions(input: ReportInput): KeySectionOptions {
+  return { showCatalog: showsCatalogs(input), overflowHint: 'see the job summary' }
+}
+
+/** With a base, everything in Warnings is this change's; say so. */
+function warningsNote(input: ReportInput): string {
+  return input.comparedToBase ? 'new in this change, not blocking' : 'not blocking'
+}
+
 function headline(input: ReportInput): string {
   const base = input.baseLabel ? code(input.baseLabel) : 'the base branch'
 
   if (input.blocking.length === 0) {
-    if (input.shortfalls.length > 0) {
-      return (
-        `**${pluralise(input.shortfalls.length, 'language')}** below the ${input.threshold}% threshold: ` +
-        input.shortfalls.map((s) => `\`${s.language}\` at ${s.percent}%`).join(', ') +
-        '.'
-      )
+    if (input.shortfalls.length > 0) return `${belowThresholdSentence(input.shortfalls, input.threshold)}.`
+    if (input.mode === 'ratchet') {
+      // Nothing new blocks, which is not the same as nothing new: a fresh
+      // needs_review or a %d/%ld change is a warning, so it passes, and it is
+      // listed below as this change's own.
+      const fresh = newWarningCount(input)
+      return fresh > 0
+        ? `No new blocking issues vs ${base} — ${pluralise(fresh, 'new warning')}.`
+        : `No new localization issues vs ${base}.`
     }
-    if (input.mode === 'ratchet') return `No new localization issues vs ${base}.`
-    return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
+    return passingCoverage(input)
   }
 
   const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size
   const languages = new Set(input.blocking.map((issue) => issue.language).filter(Boolean)).size
   const noun = input.mode === 'ratchet' ? 'new issue' : 'issue'
-  const against = input.mode === 'ratchet' ? ` vs ${base}` : ''
+  const against =
+    input.mode === 'ratchet'
+      ? ` vs ${base}`
+      : input.comparedToBase
+        ? ` (${blockingSplit(input).introduced.length} new vs ${base})`
+        : ''
+  // A duplicate or stale key belongs to no language; "across 0 languages" is
+  // not a fact anyone needs.
+  const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''
 
+  const issues = `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
+
+  const residual = residualShortfalls(input)
+  if (residual.length === 0) return issues
+  const fixing = input.blocking.length === 1 ? 'it' : 'them'
+  return `${issues} Fixing ${fixing} still leaves ${belowThresholdSentence(residual, input.threshold)}.`
+}
+
+function belowThresholdSentence(shortfalls: ThresholdShortfall[], threshold: number): string {
   return (
-    `**${pluralise(input.blocking.length, noun)}**${against} — ` +
-    `${pluralise(keys, 'key')} across ${pluralise(languages, 'language')}.`
+    // The threshold as the user wrote it: rounding 99.95 to one place says 100.
+    `**${pluralise(shortfalls.length, 'language')}** below the ${threshold}% threshold: ` +
+    shortfalls.map((s) => `${code(s.language)} at ${percent(s.percent)}`).join(', ')
+  )
+}
+
+/** The classes that are one untranslated string each, so fixing one lifts coverage. */
+const INCOMPLETE: ReadonlySet<IssueClass> = new Set(['missing', 'empty', 'new'])
+
+/**
+ * Languages that stay below the threshold once every listed issue is fixed.
+ *
+ * The comment counts issues and leaves percentages to the job summary, and
+ * under the default failOn that is the whole story: every untranslated string
+ * blocks, so fixing the list clears the shortfall too. With missing or new
+ * moved to warnOn it is not. The run fails on a de crash *and* on fr's
+ * coverage, and a comment naming only the crash sends the author back for a
+ * second failure it never mentioned.
+ */
+function residualShortfalls(input: ReportInput): ThresholdShortfall[] {
+  return input.shortfalls.filter((shortfall) => {
+    // A required language no catalog has: nothing listed can fix that.
+    if (shortfall.translatable === 0) return true
+    const fixable = input.blocking.filter(
+      (issue) => issue.language === shortfall.language && INCOMPLETE.has(issue.class),
+    ).length
+    // The same comparison belowThreshold makes, on the counts after the fix.
+    return ((shortfall.translated + fixable) / shortfall.translatable) * 100 < shortfall.threshold
+  })
+}
+
+/**
+ * A pass is not the same as complete. With a threshold under 100, or with
+ * `missing` moved to warnOn, a run passes with strings still untranslated, and
+ * "fully translated" would be a claim the job summary's coverage table -- and
+ * the comment's own Warnings section -- contradicts.
+ */
+function passingCoverage(input: ReportInput): string {
+  // Counts, not the rounded percentage, for the same reason the gate uses them.
+  const lowest = Object.values(input.result.coverage)
+    .filter((coverage) => coverage.translated < coverage.translatable)
+    .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
+  if (!lowest) return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
+  return (
+    `Every language meets the ${input.threshold}% threshold — ` +
+    `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
   )
 }
 
@@ -119,14 +236,29 @@ function footer(input: ReportInput): string {
  * Trim an over-long body without losing the marker, which is what makes the
  * comment sticky -- a truncated body that dropped it would orphan the comment
  * and post a fresh one on every push.
+ *
+ * The footer is kept whole rather than rebuilt around the marker: it is the
+ * line that says how many annotations were dropped and where to find them,
+ * and a report big enough to be cut is exactly the one that needs it. The
+ * notice goes outside every `<details>`, or nobody would see it.
  */
 export function truncate(body: string, limit = MAX_COMMENT_LENGTH): string {
   if (body.length <= limit) return body
 
-  const notice = '\n\n_Report truncated._\n'
-  const marker = body.endsWith('</sub>') ? `\n<sub>${COMMENT_MARKER}</sub>` : `\n${COMMENT_MARKER}`
-  const room = limit - notice.length - marker.length
-  return `${body.slice(0, Math.max(0, room)).trimEnd()}${notice}${marker}`
+  const notice = '_Report truncated._ The full list is in the job summary.'
+  const bare = `<sub>${COMMENT_MARKER}</sub>`
+  const lastBreak = body.lastIndexOf('\n')
+  const lastLine = body.slice(lastBreak + 1)
+  const hasFooter = lastLine.startsWith('<sub>') && lastLine.includes(COMMENT_MARKER)
+  const head = hasFooter ? body.slice(0, Math.max(0, lastBreak)) : body
+  // A footer that would crowd out the report itself is not worth keeping.
+  const footer = hasFooter && lastLine.length <= limit / 4 ? lastLine : bare
+
+  const fits = (text: string) => text.length <= limit
+  const cut = cutToFit(head, `${notice}\n\n${footer}`, fits)
+  if (fits(cut)) return cut
+  // A limit too small for the notice: the marker is the one thing that must stay.
+  return fits(bare) ? bare : COMMENT_MARKER
 }
 
 /**

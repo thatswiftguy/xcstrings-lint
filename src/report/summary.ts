@@ -1,12 +1,19 @@
 import type { CatalogParseError, Issue } from '../core/types.js'
 import {
+  blockingSplit,
   carriedIssues,
   code,
+  cutToFit,
+  escapeText,
+  newWarningCount,
   pluralise,
   renderCoverageTable,
+  renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
+  showsCatalogs,
   warningIssues,
+  type KeySectionOptions,
   type ReportInput,
 } from './model.js'
 
@@ -14,15 +21,43 @@ import {
  * The job summary is the surface that always works.
  *
  * It needs no token, survives fork pull requests where the comment API is
- * read-only, and has no annotation cap -- so it carries the complete picture and
- * the other two surfaces can be lossy without anything being lost.
+ * read-only, and has no annotation cap -- so it carries the complete picture:
+ * every key, every language it is missing from, every detail. The other two
+ * surfaces can be lossy because this one is not, and they point here. The one
+ * limit it has is GitHub's 1 MiB per summary; a report past that lists fewer
+ * rows and says so, and every count stays complete.
  */
 
-/** $GITHUB_STEP_SUMMARY accepts 1MB; stay well inside it. */
-const MAX_SUMMARY_LENGTH = 900_000
-const MAX_DETAIL_ROWS = 200
+/**
+ * The runner refuses a step summary over 1 MiB -- measured in UTF-8 bytes, and
+ * it drops the whole summary, not the tail. A Japanese or Chinese source
+ * catalog, whose keys are the source sentences at three bytes a character,
+ * passes 1 MiB long before it passes a million characters. Stay inside it.
+ */
+export const MAX_SUMMARY_BYTES = 1_000_000
+
+/**
+ * Rows per list, tried in order until the summary fits: everything first, since
+ * nowhere else names the keys the comment and the annotations leave out. Fewer
+ * rows keeps every section and the coverage table; cutting the body would lose
+ * whatever came last.
+ */
+const ROW_BUDGETS: readonly number[] = [Number.POSITIVE_INFINITY, 1000, 200, 50, 10, 0]
+
+function fitsSummary(text: string): boolean {
+  return Buffer.byteLength(text, 'utf8') <= MAX_SUMMARY_BYTES
+}
 
 export function renderSummary(input: ReportInput): string {
+  let body = ''
+  for (const [step, maxRows] of ROW_BUDGETS.entries()) {
+    body = renderWithin(input, maxRows, step > 0)
+    if (fitsSummary(body)) return body
+  }
+  return cutToFit(body, "_Summary truncated to fit GitHub's 1 MiB limit._", fitsSummary)
+}
+
+function renderWithin(input: ReportInput, maxRows: number, shortened: boolean): string {
   const languages = input.result.languages
   const lines: string[] = [
     `## 🌍 xcstrings-lint — ${input.passed ? 'passed' : 'failed'}`,
@@ -31,13 +66,32 @@ export function renderSummary(input: ReportInput): string {
     '',
   ]
 
+  if (shortened) {
+    lines.push(
+      maxRows === 0
+        ? "_Keys are not listed: the list is over GitHub's 1 MiB limit for a job summary. The counts are complete._"
+        : `_Each list shows at most ${maxRows} rows, to stay under GitHub's 1 MiB limit for a job summary. The counts are complete._`,
+      '',
+    )
+  }
+
   if (input.blocking.length > 0) {
     lines.push(`### ${input.mode === 'ratchet' ? 'New issues' : 'Issues'}`, '')
     const grouped = renderLanguageTable(languages, input.blocking)
     if (grouped) lines.push(grouped, '')
-    for (const section of renderKeySections(input.blocking, languages, MAX_DETAIL_ROWS)) {
+    // The same split as the comment: the change's own issues, then the backlog
+    // that full mode blocks on too.
+    const { introduced, carried } = blockingSplit(input)
+    const note = carried.length > 0 ? 'new in this change' : undefined
+    for (const section of renderKeySections(introduced, languages, maxRows, {
+      ...rowOptions(input),
+      note,
+    })) {
       lines.push(section, '')
     }
+    lines.push(
+      ...section(input, carried, `Already on the base branch · ${carried.length} — still blocking`, maxRows),
+    )
   }
 
   // Percentages live here and not in the PR comment: this is the surface people
@@ -45,12 +99,17 @@ export function renderSummary(input: ReportInput): string {
   // changed in front of them.
   lines.push('### Coverage', '', renderCoverageTable(input), '')
 
-  const carried = carriedIssues(input)
+  const backlog = carriedIssues(input)
   const warnings = warningIssues(input)
   lines.push(
-    ...section(input, carried, `Pre-existing issues · ${carried.length}`),
-    ...section(input, warnings, `Warnings · ${warnings.length}`),
-    ...section(input, input.fixed, `Fixed by this change · ${input.fixed.length}`),
+    ...section(input, backlog, `Pre-existing issues · ${backlog.length}`, maxRows),
+    ...section(
+      input,
+      warnings,
+      `Warnings · ${warnings.length}${input.comparedToBase ? ' — new in this change' : ''}`,
+      maxRows,
+    ),
+    ...section(input, input.fixed, `Fixed by this change · ${input.fixed.length}`, maxRows),
   )
 
   if (input.annotationsDropped) {
@@ -60,24 +119,24 @@ export function renderSummary(input: ReportInput): string {
     )
   }
 
-  const body = lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()
-  return body.length > MAX_SUMMARY_LENGTH
-    ? `${body.slice(0, MAX_SUMMARY_LENGTH)}\n\n_Summary truncated._`
-    : body
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()
 }
 
-function section(input: ReportInput, issues: Issue[], title: string): string[] {
+function section(input: ReportInput, issues: Issue[], title: string, maxRows: number): string[] {
   if (issues.length === 0) return []
   return [
     `<details><summary>${title}</summary>`,
     '',
-    renderLanguageTable(input.result.languages, issues),
-    '',
-    ...renderKeySections(issues, input.result.languages, MAX_DETAIL_ROWS, { collapsed: false }),
+    renderIssueBreakdown(issues, input.result.languages, maxRows, rowOptions(input)),
     '',
     '</details>',
     '',
   ]
+}
+
+/** The summary is the complete record: every language, every detail. */
+function rowOptions(input: ReportInput): KeySectionOptions {
+  return { showCatalog: showsCatalogs(input), details: true, allLanguages: true }
 }
 
 function describeRun(input: ReportInput): string[] {
@@ -92,10 +151,15 @@ function describeRun(input: ReportInput): string[] {
       }, ${input.preExisting.length} pre-existing.`
     : ''
 
+  // As in the comment: nothing new blocking is not nothing new, and the
+  // attribution line below would say so two lines later.
+  const fresh = newWarningCount(input)
   const headline =
     input.blocking.length === 0 && input.shortfalls.length === 0
       ? input.mode === 'ratchet'
-        ? 'No new localization issues.'
+        ? fresh > 0
+          ? `No new blocking issues; ${pluralise(fresh, 'new warning')}.`
+          : 'No new localization issues.'
         : `Every language is at or above ${input.threshold}% coverage.`
       : [
           input.blocking.length > 0 ? pluralise(input.blocking.length, 'blocking issue') : '',
@@ -116,11 +180,17 @@ function describeRun(input: ReportInput): string[] {
  */
 export function renderParseErrors(errors: CatalogParseError[]): string {
   if (errors.length === 0) return ''
-  return [
+  const footnote = '_This is a configuration or file problem, not a translation gap._'
+  const body = [
     `## 🌍 xcstrings-lint — could not read ${pluralise(errors.length, 'file')}`,
     '',
-    ...errors.map((error) => `- ${code(error.file)} — ${error.message}`),
+    // Parse errors quote what they could not read: keys, `<key>` tags, values.
+    ...errors.map((error) => `- ${code(error.file)} — ${escapeText(error.message)}`),
     '',
-    '_This is a configuration or file problem, not a translation gap._',
+    footnote,
   ].join('\n')
+  // The same file and the same 1 MiB limit as the report itself.
+  return fitsSummary(body)
+    ? body
+    : cutToFit(body, `_Truncated to fit GitHub's 1 MiB limit._\n\n${footnote}`, fitsSummary)
 }
