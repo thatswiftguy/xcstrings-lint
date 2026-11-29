@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
 import { defaultConfig, parseConfig } from '../src/core/config.js'
+import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import type { Issue } from '../src/core/types.js'
 import { exitCodeFor, lint } from '../src/lint.js'
@@ -191,6 +192,131 @@ describe('plural branches a language does not use', () => {
             '%lld messages': { localizations: { en, ja: plural({ other: '%lld件' }) } },
           }),
         },
+      )
+      const result = lint({
+        cwd: dir,
+        configPath: '.xcstrings-lint.yml',
+        config: defaultConfig(),
+        baseRef: 'main',
+        mode: 'ratchet',
+      })
+      expect(result.report.newIssues).toEqual([])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
+describe('width breakpoints', () => {
+  const width = (branches: Record<string, string>) => ({
+    variations: {
+      width: Object.fromEntries(Object.entries(branches).map(([k, v]) => [k, unit(v)])),
+    },
+  })
+
+  it('accepts a language that picks its own breakpoints', () => {
+    // What Xcode's migrator writes for stringsdict width rules: each language
+    // keeps its own, and the runtime picks the nearest. Regression: German
+    // read as `missing width.20`.
+    const { issues, coverage } = analyzeStrings({
+      welcome_banner: {
+        extractionState: 'migrated',
+        localizations: {
+          en: width({ 1: 'Welcome', 20: 'Welcome to the app' }),
+          de: width({ 1: 'Willkommen', 50: 'Willkommen in der wunderbaren App' }),
+        },
+      },
+    })
+    expect(issues).toEqual([])
+    expect(coverage.de).toMatchObject({ translated: 1, percent: 100 })
+  })
+
+  it('still checks every width the language has', () => {
+    const { issues } = analyzeStrings({
+      welcome_banner: {
+        extractionState: 'migrated',
+        localizations: {
+          en: width({ 1: 'Welcome', 20: 'Welcome to the app' }),
+          de: width({ 1: 'Willkommen', 50: '' }),
+        },
+      },
+    })
+    expect(described(issues)).toEqual(['error empty welcome_banner de width.50'])
+  })
+
+  it('keeps device branches strict above the widths', () => {
+    const tree = (iphone: Record<string, string>, ipad?: string) => ({
+      variations: {
+        device: { iphone: width(iphone), ...(ipad === undefined ? {} : { ipad: unit(ipad) }) },
+      },
+    })
+    const { issues } = analyzeStrings({
+      hint: {
+        extractionState: 'manual',
+        localizations: {
+          en: tree({ 1: 'Tap', 20: 'Tap to continue' }, 'Tap or click'),
+          de: tree({ 1: 'Tippen', 50: 'Zum Fortfahren tippen' }, 'Tippen oder klicken'),
+          fr: tree({ 1: 'Touchez', 30: 'Touchez pour continuer' }),
+        },
+      },
+    })
+    expect(described(issues)).toEqual(['error missing hint fr missing device.ipad'])
+  })
+
+  it('checks a width the source does not have against the same device branch', () => {
+    // Regression: German at width 50 was compared with whatever the source
+    // listed first -- here the iPad string -- and its crash went unseen.
+    const { issues } = analyzeStrings({
+      count: {
+        extractionState: 'manual',
+        localizations: {
+          en: {
+            variations: {
+              device: { ipad: unit('Tap %@'), iphone: width({ 1: '%lld', 20: '%lld items' }) },
+            },
+          },
+          de: {
+            variations: {
+              device: { ipad: unit('Tippen %@'), iphone: width({ 1: '%lld', 50: '%@ Artikel' }) },
+            },
+          },
+        },
+      },
+    })
+    expect(issues.map((i) => i.message)).toEqual([
+      'de [device.iphone / width.50]: expected %lld at position 1, found %@',
+    ])
+  })
+
+  it('accepts other breakpoints in a legacy stringsdict width rule', () => {
+    const table = (branches: Record<string, string>) =>
+      '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+      '<key>welcome</key><dict><key>NSStringVariableWidthRuleType</key><dict>' +
+      Object.entries(branches)
+        .map(([k, v]) => `<key>${k}</key><string>${v}</string>`)
+        .join('') +
+      '</dict></dict></dict></plist>'
+    const catalogs = assembleLegacyCatalogs([
+      { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(table({ 1: 'Hi', 20: 'Welcome' })) },
+      { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(table({ 1: 'Hallo', 50: 'Willkommen' })) },
+    ])
+    const { issues, coverage } = analyze(catalogs, defaultConfig())
+    expect(issues).toEqual([])
+    expect(coverage.de).toMatchObject({ translated: 1 })
+  })
+
+  it('does not call a change of breakpoints new in ratchet mode', () => {
+    withTempDir((dir) => {
+      const strings = (de: Record<string, string>) =>
+        json({
+          welcome_banner: {
+            extractionState: 'migrated',
+            localizations: { en: width({ 1: 'Welcome', 20: 'Welcome to the app' }), de: width(de) },
+          },
+        })
+      branchRepo(
+        dir,
+        { 'App/L.xcstrings': strings({ 1: 'Willkommen', 20: 'Willkommen in der App' }) },
+        { 'App/L.xcstrings': strings({ 1: 'Willkommen', 50: 'Willkommen in der App' }) },
       )
       const result = lint({
         cwd: dir,

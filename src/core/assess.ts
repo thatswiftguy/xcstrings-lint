@@ -205,6 +205,12 @@ function assessPair(
  * have no data for, whenever the source has it. The categories a language
  * needs beyond the source's are the plural-coverage check's to report.
  *
+ * Width breakpoints are per language too: Xcode migrates each language's
+ * stringsdict widths as they are, and the runtime picks the variant nearest
+ * the width it has, so German at {1, 50} against English at {1, 20} is
+ * complete. Width steps are left out of the comparison; every leaf under them
+ * is still checked for its state and its specifiers.
+ *
  * Two things hold whatever the language. A plural group needs `other`, which
  * Foundation falls back to and shows "(null)" without. And a language whose
  * only category is `other` may not vary by plural at all: its plain string
@@ -221,23 +227,28 @@ function absentBranches(
     category === 'other' || !known || (categories as readonly string[]).includes(category)
   const onlyOther = known && categories.length === 1
 
-  const present = new Set(targetLeaves.map((leaf) => leafPathLabel(leaf.path)))
+  const present = new Set(targetLeaves.map((leaf) => shapeLabel(leaf.path)))
   const has = (path: VariationStep[]): boolean =>
-    present.has(leafPathLabel(path)) ||
+    present.has(shapeLabel(path)) ||
     (onlyOther &&
-      present.has(leafPathLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))))
+      present.has(shapeLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))))
 
   const absent = new Set<string>()
   for (const { path } of sourceLeaves) {
-    if (path.length === 0) continue
+    if (shapeLabel(path) === '') continue
     if (path.some((step) => step.kind === 'plural' && !uses(step.branch))) continue
-    if (!has(path)) absent.add(leafPathLabel(path))
+    if (!has(path)) absent.add(shapeLabel(path))
   }
   for (const found of findVariationGroups(target, 'plural')) {
     if ('other' in found.group.branches) continue
-    absent.add(leafPathLabel([...found.path, { kind: 'plural', branch: 'other' }]))
+    absent.add(shapeLabel([...found.path, { kind: 'plural', branch: 'other' }]))
   }
   return [...absent]
+}
+
+/** A leaf's label with its width steps left out, which every language sets for itself. */
+function shapeLabel(path: VariationStep[]): string {
+  return leafPathLabel(path.filter((step) => step.kind !== 'width'))
 }
 
 /** A pair with no string at all in the language. */
@@ -266,6 +277,12 @@ export function referenceLeafFor(
   const label = leafPathLabel(targetPath)
   const exact = sourceLeaves.find((leaf) => leafPathLabel(leaf.path) === label)
   if (exact) return exact
+
+  // German at width 50 is the same string as English at width 20, on the same
+  // device and plural branch -- not whatever the source lists first.
+  const shape = shapeLabel(targetPath)
+  const sameShape = sourceLeaves.find((leaf) => shapeLabel(leaf.path) === shape)
+  if (sameShape) return sameShape
 
   const last = targetPath[targetPath.length - 1]
   if (last?.kind === 'plural') {
