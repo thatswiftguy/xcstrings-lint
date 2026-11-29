@@ -445,6 +445,71 @@ describe('key sections', () => {
     expect(sections[2]).toContain('expected %lld at position 1, found %@')
   })
 
+  describe('which branch is the problem', () => {
+    const device = (branches: Record<string, string>) => ({
+      variations: {
+        device: Object.fromEntries(Object.entries(branches).map(([k, v]) => [k, unit(v)])),
+      },
+    })
+    const input = () =>
+      reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          'Open on iPad': {
+            extractionState: 'manual',
+            localizations: {
+              en: device({ iphone: 'Open', ipad: 'Open on iPad' }),
+              de: device({ iphone: 'Öffnen' }),
+              fr: device({ iphone: 'Ouvrir' }),
+            },
+          },
+          '%lld photos': {
+            extractionState: 'manual',
+            localizations: {
+              en: plural({ one: '%lld photo', other: '%lld photos' }),
+              de: plural({ one: '', other: '%lld Fotos' }),
+              fr: plural({ one: '%lld photo', other: '' }),
+            },
+          },
+        }),
+      })
+
+    it('says which branch is missing or empty, in the comment and the summary', () => {
+      // Regression: the table kept only key and language, so a reviewer told
+      // `de` was missing opened the catalog and found a de translation.
+      for (const body of [renderComment(input()), renderSummary(input())]) {
+        expect(body).toContain('| Key | Languages | Detail |')
+        expect(body).toContain('| `Open on iPad` | all 2 languages | missing device.ipad |')
+        expect(body).toContain('| `%lld photos` | `de` | plural.one |')
+        expect(body).toContain('| `%lld photos` | `fr` | plural.other |')
+      }
+    })
+
+    it('keeps a detail that could break the table on one line and in its cell', () => {
+      const [section] = renderKeySections(
+        [issue({ class: 'empty', detail: 'substitution.a|b\n| c' })],
+        ['de'],
+        40,
+      )
+      expect(section).toContain('| `k` | `de` | substitution.a\\|b \\| c |')
+    })
+
+    it('adds the detail of a structural issue to the summary only', () => {
+      const report = reportFor({
+        'App/Localizable.xcstrings': catalog({
+          'Files: %lld': { en: 'Files: %lld', de: 'Dateien: %@' },
+        }),
+      })
+      const line = '- `Files: %lld` — de: expected %lld at position 1, found %@'
+      expect(renderSummary(report)).toContain(`${line} (source: Files: %lld)`)
+      expect(renderComment(report)).toContain(line)
+      expect(renderComment(report)).not.toContain('source: Files')
+    })
+
+    it('adds no column when nothing has a detail', () => {
+      expect(sections[0]).toContain('| Key | Languages |\n')
+    })
+  })
+
   it('lists the widest-reaching key first', () => {
     const wide = renderKeySections(
       [

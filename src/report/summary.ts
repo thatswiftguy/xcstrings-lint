@@ -45,7 +45,11 @@ export function renderSummary(input: ReportInput): string {
     const { introduced, carried } = blockingSplit(input)
     const note = carried.length > 0 ? 'new in this change' : undefined
     const showCatalog = showsCatalogs(input)
-    for (const section of renderKeySections(introduced, languages, MAX_DETAIL_ROWS, { note, showCatalog })) {
+    for (const section of renderKeySections(introduced, languages, MAX_DETAIL_ROWS, {
+      note,
+      showCatalog,
+      details: true,
+    })) {
       lines.push(section, '')
     }
     lines.push(
@@ -90,6 +94,7 @@ function section(input: ReportInput, issues: Issue[], title: string): string[] {
     '',
     renderIssueBreakdown(issues, input.result.languages, MAX_DETAIL_ROWS, {
       showCatalog: showsCatalogs(input),
+      details: true,
     }),
     '',
     '</details>',

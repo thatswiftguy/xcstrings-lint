@@ -367,6 +367,19 @@ export interface KeySectionOptions {
    * says nothing about *which* one when the repository has several.
    */
   showCatalog?: boolean | undefined
+  /**
+   * Add each structural issue's `detail` -- the source string, the plural
+   * categories it has, where a duplicate was first declared -- to its line.
+   * Context for the summary; the comment stays compact. The branch a state
+   * issue is about is not optional: it is shown either way.
+   */
+  details?: boolean | undefined
+}
+
+/** What every row renderer needs to know, settled once per section list. */
+interface RowOptions {
+  showCatalog: boolean
+  details: boolean
 }
 
 /**
@@ -386,8 +399,11 @@ export function renderKeySections(
 ): string[] {
   const collapsed = options.collapsed ?? true
   const note = options.note ? ` — ${options.note}` : ''
-  // A list of fixed issues can still span catalogs the head no longer has.
-  const showCatalog = options.showCatalog || new Set(issues.map((issue) => issue.catalog)).size > 1
+  const rowOptions: RowOptions = {
+    // A list of fixed issues can still span catalogs the head no longer has.
+    showCatalog: options.showCatalog || new Set(issues.map((issue) => issue.catalog)).size > 1,
+    details: options.details ?? false,
+  }
   const sections: string[] = []
 
   for (const issueClass of ALL_ISSUE_CLASSES) {
@@ -395,8 +411,8 @@ export function renderKeySections(
     if (forClass.length === 0) continue
 
     const body = (STATE_ISSUE_CLASSES as readonly string[]).includes(issueClass)
-      ? renderKeyTable(forClass, languages, maxRows, showCatalog)
-      : renderMessageList(forClass, maxRows, showCatalog)
+      ? renderKeyTable(forClass, languages, maxRows, rowOptions)
+      : renderMessageList(forClass, maxRows, rowOptions)
 
     sections.push(
       collapsed
@@ -437,24 +453,33 @@ export function renderIssueBreakdown(
     .join('\n\n')
 }
 
-/** Key -> the languages it is missing from, so each key appears once. */
+/**
+ * Key -> the languages it is missing from, so each key appears once.
+ *
+ * Once per branch, when the issue names one. A plural or device variation can
+ * be half translated, and "`pl` is missing" sends a reviewer to a catalog where
+ * pl plainly has a translation -- what it lacks is `plural.one`. Languages that
+ * lack the same branch still share a row.
+ */
 function renderKeyTable(
   issues: Issue[],
   languages: string[],
   maxRows: number,
-  showCatalog: boolean,
+  options: RowOptions,
 ): string {
   interface Row {
     catalog: string
     key: string
+    detail: string
     languages: string[]
   }
   const rows = new Map<string, Row>()
   for (const issue of issues) {
-    const id = JSON.stringify([issue.catalog, issue.key])
+    const detail = issue.detail ?? ''
+    const id = JSON.stringify([issue.catalog, issue.key, detail])
     let row = rows.get(id)
     if (!row) {
-      row = { catalog: issue.catalog, key: issue.key, languages: [] }
+      row = { catalog: issue.catalog, key: issue.key, detail, languages: [] }
       rows.set(id, row)
     }
     if (issue.language) row.languages.push(issue.language)
@@ -463,33 +488,60 @@ function renderKeyTable(
   const all = [...rows.values()]
   // Widest blast radius first: a key missing everywhere matters more than one
   // missing in a single locale.
-  all.sort((a, b) => b.languages.length - a.languages.length || a.key.localeCompare(b.key))
+  all.sort(
+    (a, b) =>
+      b.languages.length - a.languages.length ||
+      a.key.localeCompare(b.key) ||
+      a.detail.localeCompare(b.detail),
+  )
 
+  const showDetail = all.some((row) => row.detail !== '')
   const shown = all.slice(0, maxRows)
-  const headers = [...(showCatalog ? ['Catalog'] : []), 'Key', 'Languages']
+  const headers = [
+    ...(options.showCatalog ? ['Catalog'] : []),
+    'Key',
+    'Languages',
+    ...(showDetail ? ['Detail'] : []),
+  ]
   const body = shown.map((row) => [
-    ...(showCatalog ? [code(row.catalog)] : []),
+    ...(options.showCatalog ? [code(row.catalog)] : []),
     code(row.key),
     renderLanguageCell(row.languages.sort(), languages.length),
+    ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
   ])
 
   const rendered = table(headers, body)
-  return all.length > shown.length
-    ? `${rendered}\n\n_+ ${all.length - shown.length} more keys._`
+  const hidden = all.length - shown.length
+  return hidden > 0
+    ? `${rendered}\n\n_+ ${hidden} more ${showDetail ? 'rows' : 'keys'}._`
     : rendered
 }
 
 /** Structural issues carry a specific message, so they read better as a list. */
-function renderMessageList(issues: Issue[], maxRows: number, showCatalog: boolean): string {
+function renderMessageList(issues: Issue[], maxRows: number, options: RowOptions): string {
   const shown = issues.slice(0, maxRows)
   // The issue's own file rather than the catalog: for a legacy table that is
   // the one .lproj file a reviewer has to open, not the table's synthetic name.
-  const where = (issue: Issue) => (showCatalog ? ` in ${code(issue.loc.file)}` : '')
+  const where = (issue: Issue) => (options.showCatalog ? ` in ${code(issue.loc.file)}` : '')
+  const extra = (issue: Issue) =>
+    // State messages already end in their detail; saying it twice helps nobody.
+    options.details && issue.detail && !issue.message.includes(issue.detail)
+      ? ` (${escapeText(clip(issue.detail))})`
+      : ''
   const lines = shown.map(
-    (issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}`,
+    (issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}${extra(issue)}`,
   )
   if (issues.length > shown.length) {
     lines.push('', `_+ ${issues.length - shown.length} more._`)
   }
   return lines.join('\n')
+}
+
+/** Longest detail worth quoting. Some quote a whole source string. */
+const MAX_DETAIL_LENGTH = 120
+
+/** Shorten by code point, so an emoji at the cut is not split in half. */
+function clip(text: string, max = MAX_DETAIL_LENGTH): string {
+  const chars = Array.from(text)
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text
 }
