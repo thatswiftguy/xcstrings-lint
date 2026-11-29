@@ -521,7 +521,8 @@ function absentSubstitutionBranches(
     const name = translating.get(from)
     // One the source shows only inside another's branches is held to the
     // translation's of the same name. A translation without one may say
-    // that count another way, which the format check reads.
+    // that count another way, which the format check reads; one that names
+    // it with nothing behind it is reported as that.
     if (name === undefined && !atRoot.has(from)) continue
     // Referenced but not defined: reported as such, not branch by branch.
     if (name === undefined && referenced.has(from)) continue
@@ -661,8 +662,13 @@ function reachedSubstitutions(
     if (reached.has(next.name)) continue
     reached.set(next.name, next)
     const node = Object.hasOwn(table, next.name) ? table[next.name] : undefined
+    // Under the device or width branch the substitution is in, named for it.
     const at = next.leaf.path
-    const branches = collectLeaves(node).map((leaf) => ({ ...leaf, path: at }))
+    const branches = collectLeaves(node).map((leaf) => ({
+      ...leaf,
+      path: at,
+      substitution: next.reference,
+    }))
     queue.push(...referencedSubstitutions(branches, substitutions))
   }
   return [...reached.values()]
@@ -681,15 +687,16 @@ export interface SubstitutionReference {
 }
 
 /**
- * `%#@name@` references with nothing behind them. Foundation shows the token
- * as typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
+ * `%#@name@` references with nothing behind them, in a format string or in
+ * the branches of a substitution it reaches. Foundation shows the token as
+ * typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
  * stringsdict variable whose branches it cannot read is the same.
  */
 export function undefinedSubstitutions(
   direct: Leaf[],
   substitutions: Record<string, Substitution> | undefined,
 ): SubstitutionReference[] {
-  return referencedSubstitutions(direct, substitutions).filter(({ defined }) => !defined)
+  return reachedSubstitutions(direct, substitutions).filter(({ defined }) => !defined)
 }
 
 /** A leaf's label with its width steps left out, which every language sets for itself. */

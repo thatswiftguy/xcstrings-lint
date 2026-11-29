@@ -1480,6 +1480,96 @@ describe('a substitution that is not all there', () => {
     }
   })
 
+  describe('a reference inside a substitution with nothing behind it', () => {
+    // Regression: only references in the format string itself were looked
+    // up. Foundation shows the nested `%#@ordner@` as typed.
+    const files = (one: string, other: string) => ({
+      argNum: 1,
+      formatSpecifier: 'lld',
+      ...plural({ one, other }),
+    })
+    const folders = (one: string, other: string) => ({
+      argNum: 2,
+      formatSpecifier: 'lld',
+      ...plural({ one, other }),
+    })
+    const nested = (file: [string, string], folder?: [string, string]) => ({
+      ...unit('%1$#@files@'),
+      substitutions: {
+        files: files(...file),
+        ...(folder === undefined ? {} : { folders: folders(...folder) }),
+      },
+    })
+    const en = nested(['%arg file in %#@folders@', '%arg files in %#@folders@'], ['%arg folder', '%arg folders'])
+    const issues = (localizations: Record<string, unknown>) =>
+      analyzeStrings({ '%lld files in %lld folders': { localizations } }).issues.map(
+        (i) => `${i.severity} ${i.class} ${i.language} ${i.message}`,
+      )
+    const ordner: [string, string] = ['%arg Ordner', '%arg Ordnern']
+
+    it('blocks a translation that names one', () => {
+      const dropped = nested(['%arg Datei in %#@folders@', '%arg Dateien in %#@folders@'])
+      expect(issues({ en, de: dropped })).toEqual([
+        'error missing de no de translation (%#@folders@ names no substitution)',
+      ])
+      const misspelt = nested(['%arg Datei in %#@ordner@', '%arg Dateien in %#@ordner@'], ordner)
+      expect(issues({ en, de: misspelt })).toEqual([
+        'error missing de no de translation (%#@ordner@ names no substitution)',
+      ])
+      const once = nested(['%arg Datei in %#@folders@', '%arg Dateien in %#@folder@'], ordner)
+      expect(issues({ en, de: once })).toEqual([
+        'error missing de no de translation (%#@folder@ names no substitution)',
+      ])
+      const de = nested(['%arg Datei in %#@folders@', '%arg Dateien in %#@folders@'], ordner)
+      expect(issues({ en, de })).toEqual([])
+    })
+
+    it('blocks the source language that names one, under the substitution', () => {
+      const broken = nested(['%arg file in %#@folders@', '%arg files in %#@folder@'], ['%arg folder', '%arg folders'])
+      expect(issues({ en: broken }).filter((i) => i.includes(' en '))).toEqual([
+        'error formatSpecifier en en [files]: %#@folder@ names no substitution',
+      ])
+    })
+
+    it('blocks a stringsdict that names one', () => {
+      const variable = (name: string, one: string, other: string) =>
+        `<key>${name}</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>` +
+        '<key>NSStringFormatValueTypeKey</key><string>d</string>' +
+        `<key>one</key><string>${one}</string><key>other</key><string>${other}</string></dict>`
+      const entry = (body: string) =>
+        `<?xml version="1.0"?><plist version="1.0"><dict><key>k</key><dict>${body}</dict></dict></plist>`
+      const table = (folders: string, inner: string) =>
+        entry(
+          '<key>NSStringLocalizedFormatKey</key><string>%1$#@files@</string>' +
+            variable('files', `%1$d Datei in %2$#@${folders}@`, `%1$d Dateien in %2$#@${folders}@`) +
+            inner,
+        )
+      const legacy = (de: string) =>
+        described(
+          analyze(
+            assembleLegacyCatalogs([
+              {
+                path: 'App/en.lproj/L.stringsdict',
+                buffer: Buffer.from(
+                  entry(
+                    '<key>NSStringLocalizedFormatKey</key><string>%1$#@files@</string>' +
+                      variable('files', '%1$d file in %2$#@folders@', '%1$d files in %2$#@folders@') +
+                      variable('folders', '%d folder', '%d folders'),
+                  ),
+                ),
+              },
+              { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(de) },
+            ]),
+            defaultConfig(),
+          ).issues,
+        )
+      expect(legacy(table('ordner', variable('folders', '%d Ordner', '%d Ordnern')))).toEqual([
+        'error missing k de %#@ordner@ names no substitution',
+      ])
+      expect(legacy(table('folders', variable('folders', '%d Ordner', '%d Ordnern')))).toEqual([])
+    })
+  })
+
   it('leaves alone a substitution the translation defines and does not use', () => {
     const { issues } = analyzeStrings({
       '%lld files': {
