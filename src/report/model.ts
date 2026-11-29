@@ -243,8 +243,15 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
   )
   for (const issue of issues) {
     if (!issue.language) continue
-    const counts = perLanguage.get(issue.language)
-    if (counts) counts[issue.class]++
+    let counts = perLanguage.get(issue.language)
+    if (!counts) {
+      // Not a target, so a source language -- but a key declared twice in
+      // en.lproj, or an English plural without `one`, is still a problem in
+      // en, and dropping it here made the totals disagree with the headline.
+      counts = empty()
+      perLanguage.set(issue.language, counts)
+    }
+    counts[issue.class]++
   }
 
   const grouped = new Map<string, LanguageGroup>()
@@ -293,13 +300,23 @@ export function renderLanguageTable(languages: string[], issues: Issue[]): strin
   const classes = ALL_ISSUE_CLASSES.filter((c) => groups.some((g) => g.counts[c] > 0))
   if (classes.length === 0) return ''
 
+  // "all N languages" means every row the table could have, source languages
+  // included -- otherwise `de, en` in a de/fr project reads as "all 2".
+  const everyLanguage = new Set([...languages, ...groups.flatMap((g) => g.languages)]).size
   const headers = ['Languages', ...classes.map((c) => CLASS_COLUMNS[c]), 'Total']
   const rows = groups.map((group) => [
-    renderLanguageCell(group.languages, languages.length),
+    renderLanguageCell(group.languages, everyLanguage),
     ...classes.map((c) => (group.counts[c] === 0 ? '—' : String(group.counts[c]))),
     group.total === 0 ? '✓ clean' : `**${group.total}**`,
   ])
-  return table(headers, rows)
+  const rendered = table(headers, rows)
+
+  // A duplicate key or a stale key belongs to no language, so it has no row.
+  // Say so, or the table totals come up short of the headline count.
+  const unscoped = issues.filter((issue) => !issue.language)
+  if (unscoped.length === 0) return rendered
+  const labels = [...new Set(unscoped.map((issue) => CLASS_LABELS[issue.class]))]
+  return `${rendered}\n\n_+ ${pluralise(unscoped.length, 'issue')} not tied to a language (${labels.join(', ')})._`
 }
 
 /**

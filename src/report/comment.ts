@@ -96,11 +96,11 @@ function headline(input: ReportInput): string {
   const languages = new Set(input.blocking.map((issue) => issue.language).filter(Boolean)).size
   const noun = input.mode === 'ratchet' ? 'new issue' : 'issue'
   const against = input.mode === 'ratchet' ? ` vs ${base}` : ''
+  // A duplicate or stale key belongs to no language; "across 0 languages" is
+  // not a fact anyone needs.
+  const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''
 
-  return (
-    `**${pluralise(input.blocking.length, noun)}**${against} — ` +
-    `${pluralise(keys, 'key')} across ${pluralise(languages, 'language')}.`
-  )
+  return `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
 }
 
 function footer(input: ReportInput): string {

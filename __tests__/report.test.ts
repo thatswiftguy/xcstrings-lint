@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
 import { defaultConfig, parseConfig, type ResolvedConfig } from '../src/core/config.js'
+import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { buildReport } from '../src/lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations } from '../src/report/annotations.js'
@@ -349,6 +350,42 @@ describe('the summary table', () => {
     expect(table).toContain('`de`')
     expect(table).not.toContain('`fr`')
   })
+
+  it('gives a source-language issue its own row instead of dropping it', () => {
+    // Regression: only target languages had rows, so a key declared twice in
+    // en.lproj counted in the headline and vanished from the table.
+    const groups = groupLanguagesByIssues(
+      ['de'],
+      [issue({ language: 'en', class: 'duplicateKey' }), issue({ language: 'de' })],
+    )
+    expect(groups.map((g) => g.languages)).toEqual([['de'], ['en']])
+  })
+
+  it('does not call a group with the source language "all" of the targets', () => {
+    const rendered = renderLanguageTable(
+      ['de', 'fr'],
+      [
+        issue({ language: 'en', class: 'duplicateKey' }),
+        issue({ language: 'de', class: 'duplicateKey' }),
+        issue({ language: 'fr' }),
+      ],
+    )
+    expect(rendered).toContain('| `de`, `en` |')
+    expect(rendered).not.toContain('all 2 languages')
+  })
+
+  it('accounts for issues that belong to no language under the table', () => {
+    const rendered = renderLanguageTable(
+      ['de'],
+      [issue({ language: 'de' }), issue({ language: undefined, class: 'duplicateKey' })],
+    )
+    expect(rendered).toContain('| `de` | 1 | **1** |')
+    expect(rendered).toContain('_+ 1 issue not tied to a language (Duplicate keys)._')
+  })
+
+  it('stays empty when no issue belongs to a language', () => {
+    expect(renderLanguageTable(['de'], [issue({ language: undefined, class: 'stale' })])).toBe('')
+  })
 })
 
 describe('key sections', () => {
@@ -484,6 +521,39 @@ describe('sticky comment', () => {
 
   it('renders a passing report that carries warnings', () => {
     expect(renderComment(warningScenario())).toMatchSnapshot()
+  })
+
+  it('does not say "across 0 languages" when no issue has a language', () => {
+    // An .xcstrings key declared twice is key-scoped and blocks by default.
+    const entry = JSON.stringify({ localizations: { en: unit('Pay'), de: unit('Zahlen') } })
+    const input = reportFor({
+      'App/Localizable.xcstrings': `{"sourceLanguage":"en","strings":{"checkout_title":${entry},"checkout_title":${entry}}}`,
+    })
+    expect(input.blocking.map((i) => i.class)).toEqual(['duplicateKey'])
+    const body = renderComment(input)
+    expect(body).toContain('**1 issue** — 1 key.')
+    expect(body).not.toContain('0 languages')
+  })
+
+  it('makes the table add up to the headline for a legacy source-language duplicate', () => {
+    const files = [
+      ['Legacy/en.lproj/Localizable.strings', '"hello" = "Hello";\n"farewell" = "Bye";\n"multi" = "One";\n"multi" = "Two";\n'],
+      ['Legacy/de.lproj/Localizable.strings', '"hello" = "Hallo";\n"multi" = "Eins";\n'],
+    ].map(([path, text]) => ({ path: path!, buffer: Buffer.from(text!, 'utf8') }))
+    const result = analyze(assembleLegacyCatalogs(files), config)
+    const input = buildReport(result, { config, mode: 'full', threshold: 100, filesScanned: 2 })
+    expect(input.blocking.map((i) => [i.class, i.language])).toEqual(
+      expect.arrayContaining([
+        ['missing', 'de'],
+        ['duplicateKey', 'en'],
+      ]),
+    )
+
+    const body = renderComment(input)
+    expect(body).toContain(`**${input.blocking.length} issues** — 2 keys across 2 languages.`)
+    const totals = [...body.matchAll(/\| \*\*(\d+)\*\* \|/g)].map((m) => Number(m[1]))
+    expect(totals.reduce((a, b) => a + b, 0)).toBe(input.blocking.length)
+    expect(body).toContain('| `en` |')
   })
 
   it('never lets catalog text render as live Markdown', () => {
