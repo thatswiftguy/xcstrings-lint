@@ -70,7 +70,9 @@ export function analyze(
 
     const assessment = assessCatalog(catalog, {
       sourceLanguage,
-      targets: candidates,
+      // A language whose file of this table the user ignored is not checked
+      // in it, even when `required` names it: the ignore is about this file.
+      targets: candidates.filter((language) => !catalog.excludedLanguages?.includes(language)),
       ignoresKey,
     })
     assessments.push(assessment)

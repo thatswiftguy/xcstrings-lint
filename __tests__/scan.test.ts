@@ -345,10 +345,29 @@ describe('ignoring one language of a legacy table', () => {
     })
   })
 
-  // The analyzer side lives in analyze.ts: assessCatalog has to be given
-  // `targets` without the catalog's excludedLanguages. Until it is, the
-  // ignored language is still reported missing for every key of the table.
-  it.todo('passes, with de coverage counting only InfoPlist, once analyze() skips excludedLanguages')
+  it('passes, with de coverage counting only InfoPlist', () => {
+    // Regression: de stayed a target of the table through InfoPlist, so each
+    // Localizable key was reported as having no de translation.
+    withTempDir((dir) => {
+      writeFiles(dir, tables)
+      const result = run(dir, parseConfig('ignore: { files: [App/de.lproj/Localizable.strings] }'))
+      expect(result.report.issues).toEqual([])
+      expect(result.report.result.coverage.de).toMatchObject({ translatable: 1, translated: 1 })
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('leaves a language out of the table even when required names it', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, tables)
+      const result = run(
+        dir,
+        parseConfig('required: [de]\nignore: { files: [App/de.lproj/Localizable.strings] }'),
+      )
+      expect(result.report.issues).toEqual([])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
 })
 
 describe('ignore.files and the made-up path of a legacy table', () => {
