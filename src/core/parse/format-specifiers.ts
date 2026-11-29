@@ -182,6 +182,15 @@ export interface ScanOptions {
    * `%dh %dm` would read as prose.
    */
   wordSuffixes?: boolean
+  /**
+   * The String Catalog substitutions the string names. xcstringstool writes
+   * an unpositioned `%#@photos@` as `%<argNum>$#@photos@`, so it reads the
+   * argument its substitution declares and the next plain specifier still
+   * reads the next argument in turn: `%#@photos@ von %@` with argNum 2 is
+   * "5 Fotos von Anna". Only a catalog has argNum; a stringsdict reads an
+   * unpositioned `%#@name@` as the next argument, like any other specifier.
+   */
+  substitutions?: Record<string, { argNum?: number }> | undefined
 }
 
 /**
@@ -247,11 +256,13 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
       if (close !== -1) {
         const name = value.slice(i + 2, close)
         i = close + 1
+        // A position written out wins: xcstringstool keeps `%1$#@photos@`.
+        const at = position ?? declaredArgument(options.substitutions, name)
         specifiers.push({
           kind: 'substitution',
           raw: value.slice(start, i),
-          position: position ?? ++implicit,
-          explicitPosition: position !== undefined,
+          position: at ?? ++implicit,
+          explicitPosition: at !== undefined,
           offset: start,
           substitutionName: name,
         })
@@ -370,6 +381,16 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
   return { specifiers, malformed }
 }
 
+/** The argument a substitution's argNum names, when it names a usable one. */
+function declaredArgument(
+  substitutions: ScanOptions['substitutions'],
+  name: string,
+): number | undefined {
+  if (!substitutions || !Object.hasOwn(substitutions, name)) return undefined
+  const argNum = substitutions[name]?.argNum
+  return argNum !== undefined && Number.isInteger(argNum) && argNum >= 1 ? argNum : undefined
+}
+
 /** Every specifier in `value` that reads an argument. */
 export function parseFormatSpecifiers(value: string, options: ScanOptions = {}): FormatSpecifier[] {
   return scanFormatSpecifiers(value, options).specifiers
@@ -412,10 +433,16 @@ export interface FormatMismatch {
   message: string
 }
 
+/** What a `%#@name@` needs from its substitution: its type, and in a catalog its argument. */
+export type SubstitutionTable = Record<string, { formatSpecifier?: string; argNum?: number }>
+
 export interface FormatComparisonOptions {
-  /** Substitution tables, used to resolve `%#@name@` down to a real conversion. */
-  sourceSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
-  targetSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
+  /**
+   * Substitution tables, used to resolve `%#@name@` down to a real conversion
+   * at the argument it reads; see `ScanOptions.substitutions`.
+   */
+  sourceSubstitutions?: SubstitutionTable | undefined
+  targetSubstitutions?: SubstitutionTable | undefined
   /**
    * Whether the strings are formatted with arguments at runtime. Defaults to
    * `isFormatString(source)`. Pass it when that depends on more than this one
@@ -446,7 +473,7 @@ interface Resolved {
  */
 function resolve(
   specifier: FormatSpecifier,
-  substitutions: Record<string, { formatSpecifier?: string }> | undefined,
+  substitutions: SubstitutionTable | undefined,
   argument: string | undefined,
 ): Resolved {
   if (specifier.kind === 'substitution' || specifier.kind === 'argument') {
@@ -484,7 +511,7 @@ function resolve(
  */
 function byPosition(
   specifiers: FormatSpecifier[],
-  substitutions: Record<string, { formatSpecifier?: string }> | undefined,
+  substitutions: SubstitutionTable | undefined,
   argument?: string,
 ): Map<number, Resolved[]> {
   const map = new Map<number, Resolved[]>()
@@ -575,10 +602,10 @@ export function compareFormatSpecifiers(
   // which the source decides: a translator's unescaped `% d` in a formatted
   // string reads an argument that was never passed.
   const formatted = options.formatted ?? isFormatString(source)
-  const scanOptions = { literalPercents: !formatted, wordSuffixes: !formatted }
-  const sourceScan = scanFormatSpecifiers(source, scanOptions)
-  const targetScan = scanFormatSpecifiers(target, scanOptions)
   const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options
+  const scanOptions = { literalPercents: !formatted, wordSuffixes: !formatted }
+  const sourceScan = scanFormatSpecifiers(source, { ...scanOptions, substitutions: sourceSubstitutions })
+  const targetScan = scanFormatSpecifiers(target, { ...scanOptions, substitutions: targetSubstitutions })
   const sourceMap = byPosition(sourceScan.specifiers, sourceSubstitutions, sourceArgument)
   const targetMap = byPosition(targetScan.specifiers, targetSubstitutions, targetArgument)
 

@@ -5,6 +5,7 @@ import {
   isFormatString,
   parseFormatSpecifiers,
   type FormatMismatch,
+  type SubstitutionTable,
 } from '../parse/format-specifiers.js'
 import { leafLabel, leafPathLabel } from '../parse/value-node.js'
 import type { CatalogEntry, CatalogFormat, LanguageCode, Leaf } from '../types.js'
@@ -16,6 +17,8 @@ interface Comparison {
   reference: string
   /** What `%arg` reads in `reference`, when the leaf is a substitution's branch. */
   argument?: string | undefined
+  /** The substitutions `reference` names, which say where its `%#@name@` reads. */
+  substitutions?: SubstitutionTable | undefined
   mismatches: FormatMismatch[]
   /** What the leaf was held to, for the summary. */
   detail: string
@@ -127,6 +130,7 @@ export const formatSpecifierRule: Rule = {
             })
             return {
               reference: reference.unit.value,
+              substitutions: source.substitutions,
               mismatches,
               detail: `source: ${reference.unit.value}`,
             }
@@ -280,7 +284,8 @@ function withoutWordedCounts(
 
 /** Whether the reference reads a whole number at that position: the count. */
 function readsTheCount(comparison: Comparison, position: number): boolean {
-  return parseFormatSpecifiers(comparison.reference).some(
+  const { substitutions } = comparison
+  return parseFormatSpecifiers(comparison.reference, { substitutions }).some(
     (specifier) =>
       specifier.position === position &&
       (specifier.kind === 'argument'

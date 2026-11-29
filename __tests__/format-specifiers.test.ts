@@ -85,6 +85,52 @@ describe('String Catalog extensions', () => {
     expect(parsed[0]!.explicitPosition).toBe(false)
   })
 
+  it('reads an unpositioned %#@name@ at the argument its substitution declares', () => {
+    // xcstringstool writes `%#@photos@ von %@` with argNum 2 as
+    // `%2$#@photos@ von %@`: positioned, so the %@ still reads argument 1.
+    const at = (value: string, argNum?: number) =>
+      parseFormatSpecifiers(value, { substitutions: { photos: { argNum } } }).map((f) => [
+        f.raw,
+        f.position,
+        f.explicitPosition,
+      ])
+    expect(at('%#@photos@ von %@', 2)).toEqual([
+      ['%#@photos@', 2, true],
+      ['%@', 1, false],
+    ])
+    expect(at('%#@photos@ von %@', 1)).toEqual([
+      ['%#@photos@', 1, true],
+      ['%@', 1, false],
+    ])
+    // With no argNum -- and in a stringsdict, which has none -- it reads the
+    // next argument, and a position written out wins over argNum.
+    expect(at('%#@photos@ von %@')).toEqual([
+      ['%#@photos@', 1, false],
+      ['%@', 2, false],
+    ])
+    expect(at('%1$#@photos@ by %@', 2)).toEqual([
+      ['%1$#@photos@', 1, true],
+      ['%@', 1, false],
+    ])
+  })
+
+  it('compares an unpositioned %#@name@ at the argument it reads', () => {
+    const photos = (argNum: number) => ({ photos: { argNum, formatSpecifier: 'lld' } })
+    const compare = (source: string, target: string, argNum: number) =>
+      compareFormatSpecifiers(source, target, {
+        sourceSubstitutions: photos(argNum),
+        targetSubstitutions: photos(argNum),
+      })
+    // Compiled, de reads "%2$#@photos@ von %@": "5 Fotos von Anna".
+    expect(compare('%@ has %#@photos@', '%#@photos@ von %@', 2)).toEqual([])
+    expect(compare('%@ has %#@photos@', '%#@photos@枚の写真（%@）', 2)).toEqual([])
+    // Compiled, de reads "%1$#@photos@ von %@", and its %@ reads the Int.
+    expect(compare('%1$#@photos@ by %2$@', '%#@photos@ von %@', 1)).toEqual([
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%1$#@photos@', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2, expected: '%2$@' }),
+    ])
+  })
+
   it('reads %arg as the substituted argument, not as %a followed by "rg"', () => {
     expect(kinds('%arg files')).toEqual(['argument'])
     expect(raws('%arg files')).toEqual(['%arg'])

@@ -386,6 +386,54 @@ describe('substitution branches', () => {
     expect(issues).toEqual([])
   })
 
+  describe('an unpositioned %#@name@ beside another argument', () => {
+    // xcstringstool writes it as `%<argNum>$#@name@`, which leaves the next
+    // plain specifier reading argument 1.
+    const photos = (root: string, argNum: number, one: string, other: string) =>
+      substituted(root, { photos: { argNum, formatSpecifier: 'lld', forms: { one, other } } })
+
+    it('accepts a translation that moves it, as the compiled string reads', () => {
+      // "5 Fotos von Anna", "5枚の写真（Anna）".
+      const { issues } = analyzeStrings({
+        '%@ has %lld photos': {
+          localizations: {
+            en: photos('%@ has %#@photos@', 2, '%arg photo', '%arg photos'),
+            de: photos('%#@photos@ von %@', 2, '%arg Foto', '%arg Fotos'),
+            ja: photos('%#@photos@枚の写真（%@）', 2, '%arg', '%arg'),
+          },
+        },
+      })
+      expect(issues).toEqual([])
+    })
+
+    it('blocks a translation whose plain %@ then reads the count', () => {
+      // Compiled to "%1$#@photos@ von %@", which crashes on (3, "Anna").
+      const issues = formatIssues({
+        '%lld photos by %@': {
+          localizations: {
+            en: photos('%1$#@photos@ by %2$@', 1, '%arg photo', '%arg photos'),
+            de: photos('%#@photos@ von %@', 1, '%arg Foto', '%arg Fotos'),
+          },
+        },
+      })
+      expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
+        ['error', 'de', 'de: expected %1$#@photos@ at position 1, found %@'],
+        ['error', 'de', 'de: expected %2$@ at position 2, found nothing'],
+      ])
+    })
+
+    it('blocks the same mistake in the source language, against the key', () => {
+      const issues = formatIssues({
+        '%lld photos by %@': {
+          localizations: { en: photos('%#@photos@ by %@', 1, '%arg photo', '%arg photos') },
+        },
+      })
+      expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
+        ['error', 'en', 'en: expected %lld at position 1, found %@'],
+      ])
+    })
+  })
+
   it('reports a branch that reads the count as an object, once, naming the substitution', () => {
     const de = filesInFolders(
       { one: '%arg Datei', other: '%arg Dateien' },
