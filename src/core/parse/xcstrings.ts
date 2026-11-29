@@ -8,6 +8,7 @@ import {
   type DuplicateKey,
   type Localization,
   type SourceLocation,
+  type StringSet,
   type StringUnit,
   type Substitution,
   type ValueNode,
@@ -185,6 +186,14 @@ function parseValueNode(
     result.loc = at(unitNode.offset)
   }
 
+  // App Shortcuts phrases. Without this an AppShortcuts.xcstrings, which the
+  // default glob picks up, read as untranslated in every language.
+  const setNode = propValue(node, 'stringSet')
+  if (setNode && setNode.type === 'object') {
+    result.set = parseStringSet(setNode, at)
+    result.loc = at(setNode.offset)
+  }
+
   const variationsNode = propValue(node, 'variations')
   const groups: VariationNode[] = []
   for (const prop of objectProps(variationsNode)) {
@@ -213,6 +222,20 @@ function parseStringUnit(node: Node): StringUnit {
     // meant it. An empty `value` is caught by the `empty` check regardless.
     state: stringProp(node, 'state') ?? 'translated',
     value: stringProp(node, 'value') ?? '',
+  }
+}
+
+function parseStringSet(node: Node, at: (offset: number) => SourceLocation): StringSet {
+  const valuesNode = propValue(node, 'values')
+  const items = valuesNode?.type === 'array' ? (valuesNode.children ?? []) : []
+  return {
+    state: stringProp(node, 'state') ?? 'translated',
+    // Anything but a string is not a phrase the device can say; keep it as an
+    // empty one so it is reported rather than silently dropped.
+    values: items.map((item) => ({
+      value: item.type === 'string' && typeof item.value === 'string' ? item.value : '',
+      loc: at(item.offset),
+    })),
   }
 }
 

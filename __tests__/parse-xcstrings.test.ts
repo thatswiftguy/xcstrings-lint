@@ -167,6 +167,52 @@ describe('width variations', () => {
   })
 })
 
+describe('App Shortcuts phrase sets', () => {
+  // xcstringstool compiles this fixture without complaint, every language with
+  // its own number of phrases.
+  const catalog = parse('AppShortcuts.xcstrings')
+  const localization = (key: string, language: string) =>
+    catalog.entries.find((e) => e.key.startsWith(key))!.localizations[language]!
+  const { issues, coverage } = analyze([catalog], defaultConfig())
+  const issuesFor = (key: string) =>
+    issues
+      .filter((i) => i.key.startsWith(key))
+      .map((i) => [i.class, i.language, i.severity])
+      .sort((a, b) => String(a[1]).localeCompare(String(b[1])))
+
+  it('reads every phrase as a leaf at the localization itself, with its own line', () => {
+    const leaves = collectLeaves(localization('Log water', 'fr'))
+    expect(leaves.map((l) => [leafPathLabel(l.path), l.unit.state])).toEqual([
+      ['', 'translated'],
+      ['', 'translated'],
+      ['', 'translated'],
+    ])
+    expect(leaves[0]!.unit.value).toBe("Enregistrer de l'eau avec ${applicationName}")
+    expect(new Set(leaves.map((l) => l.loc.line)).size).toBe(3)
+  })
+
+  it('passes translated sets whatever their size, with no placeholder complaints', () => {
+    // en has two phrases, de one, fr three.
+    expect(issuesFor('Log water')).toEqual([])
+  })
+
+  it('reports an empty or untranslated set as such, not as missing', () => {
+    expect(issuesFor('Show my stats')).toEqual([
+      ['needsReview', 'de', 'warn'],
+      ['empty', 'fr', 'error'],
+    ])
+    expect(issuesFor('Start a workout')).toEqual([
+      ['empty', 'de', 'error'],
+      ['missing', 'fr', 'error'],
+    ])
+  })
+
+  it('counts a set toward coverage like any other translation', () => {
+    expect(coverage.de).toMatchObject({ translatable: 3, translated: 2 })
+    expect(coverage.fr).toMatchObject({ translatable: 3, translated: 1 })
+  })
+})
+
 describe('substitutions', () => {
   it('parses named substitutions with their own plural trees', () => {
     const catalog = parse('variations.xcstrings')

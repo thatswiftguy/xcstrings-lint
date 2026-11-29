@@ -45,11 +45,24 @@ export interface StringUnit {
 }
 
 /**
+ * An App Shortcuts phrase list -- a `stringSet` in `AppShortcuts.xcstrings`:
+ * interchangeable phrases sharing one state. Each language lists as many as
+ * suit it; xcstringstool compiles them to `#!SET#!_<key>[n]` per language, so
+ * the count never has to match the source.
+ */
+export interface StringSet {
+  state: UnitState
+  values: Array<{ value: string; loc: SourceLocation }>
+}
+
+/**
  * A node that resolves to either one concrete string or a set of variation
  * branches. Variations nest (device -> plural is legal), so this is recursive.
  */
 export interface ValueNode {
   unit?: StringUnit
+  /** In place of `unit`, for App Shortcuts phrases. */
+  set?: StringSet
   /**
    * Variation groups at this level. Xcode normally emits exactly one and nests
    * the rest inside its branches, but the format does not forbid siblings, so
