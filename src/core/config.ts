@@ -156,7 +156,8 @@ export function parseConfig(text: string, path = DEFAULT_CONFIG_PATH): ResolvedC
     )
   }
 
-  const result = fileSchema.safeParse(raw)
+  // reportInput: formatIssues names the value that was rejected.
+  const result = fileSchema.safeParse(raw, { reportInput: true })
   if (!result.success) throw new ConfigError(formatIssues(path, result.error))
 
   const config = result.data
@@ -180,24 +181,44 @@ const TOP_LEVEL_CHECKS = [
   'identicalToSource',
 ]
 
+/**
+ * The two mistakes people actually make, a misspelled value or a misspelled
+ * key, are worded here rather than by zod, so the message does not change
+ * with a zod upgrade. zod 4's own enum message also no longer says what it
+ * received, and the received value is what shows the typo.
+ */
 function formatIssues(path: string, error: z.ZodError): string {
   const lines = error.issues.map((issue) => {
     const where = issue.path.length > 0 ? issue.path.join('.') : '(root)'
     let message = issue.message
 
-    // Point people at the right knob instead of just rejecting the value.
-    if (
-      (where.startsWith('failOn') || where.startsWith('warnOn')) &&
-      issue.code === 'invalid_enum_value'
-    ) {
-      const received = String((issue as { received?: unknown }).received ?? '')
-      if (TOP_LEVEL_CHECKS.includes(received)) {
+    if (issue.code === 'invalid_value') {
+      const received = issue.input
+      // Point people at the right knob instead of just rejecting the value.
+      if (
+        (where.startsWith('failOn') || where.startsWith('warnOn')) &&
+        typeof received === 'string' &&
+        TOP_LEVEL_CHECKS.includes(received)
+      ) {
         message = `"${received}" is configured with the top-level "${received}:" option, not in ${where.split('.')[0]}`
+      } else {
+        const allowed = issue.values.map((value) => `'${String(value)}'`).join(' | ')
+        message = `Invalid enum value. Expected ${allowed}, received ${describeReceived(received)}`
       }
+    } else if (issue.code === 'unrecognized_keys') {
+      message = `Unrecognized key(s) in object: ${issue.keys.map((key) => `'${key}'`).join(', ')}`
     }
     return `  - ${where}: ${message}`
   })
   return `${path}: invalid configuration\n${lines.join('\n')}`
+}
+
+/** A string is quoted back as written; anything else is named by its type. */
+function describeReceived(value: unknown): string {
+  if (typeof value === 'string') return `'${value}'`
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  return typeof value
 }
 
 function resolve(config: ConfigFile): ResolvedConfig {
