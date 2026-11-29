@@ -62,6 +62,10 @@ describe('tokenising', () => {
 
   it('does not treat a trailing lone %% as a specifier', () => {
     expect(raws('discount %')).toEqual([])
+    // It reads nothing, and Foundation drops it.
+    expect(scanFormatSpecifiers('discount %').malformed).toEqual([
+      { raw: '%', offset: 9, position: 1 },
+    ])
   })
 })
 
@@ -196,7 +200,7 @@ describe('a % that is not a format specifier', () => {
         kind: 'malformed',
         severity: 'error',
         found: '%lI',
-        message: 'found %lI, which is not a format specifier: it prints as text and reads no argument',
+        message: 'found %lI, which is not a format specifier: Foundation drops the % and reads no argument',
       }),
       expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
       expect.objectContaining({ kind: 'missing', position: 2 }),
@@ -233,6 +237,37 @@ describe('a % that is not a format specifier', () => {
     expect(compareFormatSpecifiers('%lld items', '%ll d Artikel')).toEqual([])
     expect(compareFormatSpecifiers('%lld', '%ll-5d')).toEqual([])
     expect(compareFormatSpecifiers('%lld', '%l l d')).toEqual([])
+  })
+
+  it('reports a % at the end of a formatted string, which Foundation drops', () => {
+    // "Akku bei %lld%" shows "Akku bei 42", the same loss as `%)` mid-string.
+    expect(compareFormatSpecifiers('Battery at %lld%%', 'Akku bei %lld%')).toEqual([
+      expect.objectContaining({
+        kind: 'malformed',
+        severity: 'error',
+        found: '%',
+        message: 'found %, which is not a format specifier: Foundation drops the % and reads no argument',
+      }),
+    ])
+    expect(compareFormatSpecifiers('Battery at %lld%%', 'Batterie à %lld %')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%', position: 2 }),
+    ])
+    // So does one that runs out of string before its conversion.
+    expect(compareFormatSpecifiers('%lld%% done.', '%lld%.')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%.' }),
+    ])
+    expect(compareFormatSpecifiers('%lld%%', '%lld %5')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%5' }),
+    ])
+    expect(compareFormatSpecifiers('%lld%% done.', '%lld%.')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%.' }),
+    ])
+    expect(compareFormatSpecifiers('%lld', '%lld %1$')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%1$', position: 1 }),
+    ])
+    // A string nothing formats shows it, and a slip the source makes is its own.
+    expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu 50%')).toEqual([])
+    expect(compareFormatSpecifiers('Battery at %lld%', 'Akku bei %lld%')).toEqual([])
   })
 
   it('does not report a slip the source makes too', () => {
@@ -563,7 +598,7 @@ describe('through the whole check', () => {
     expect(issues.length).toBeGreaterThan(0)
     expect(issues.every((issue) => issue.severity === 'error')).toBe(true)
     expect(issues[0]!.message).toBe(
-      'de: found %lI, which is not a format specifier: it prints as text and reads no argument',
+      'de: found %lI, which is not a format specifier: Foundation drops the % and reads no argument',
     )
   })
 
@@ -577,6 +612,24 @@ describe('through the whole check', () => {
       ['%lld steps by %@', 'error', expect.stringMatching(/^de: found %', which is not a format specifier/)],
       ['%lld steps by %@', 'error', 'de: expected %lld at position 1, found %@'],
       ['%lld steps by %@', 'error', 'de: expected %@ at position 2, found nothing'],
+    ])
+  })
+
+  it('blocks a %% written back as a lone % at the end, which Foundation drops', () => {
+    const issues = formatIssues({
+      'Battery at %lld%%': {
+        localizations: {
+          de: unit('Akku bei %lld%'),
+          fr: unit('Batterie à %lld %'),
+          es: unit('Batería al %lld%)'),
+          it: unit('Batteria al %lld%%'),
+        },
+      },
+    })
+    expect(issues.map((issue) => `${issue.severity} ${issue.message}`)).toEqual([
+      'error de: found %, which is not a format specifier: Foundation drops the % and reads no argument',
+      'error es: found %), which is not a format specifier: Foundation drops the % and reads no argument',
+      'error fr: found %, which is not a format specifier: Foundation drops the % and reads no argument',
     ])
   })
 

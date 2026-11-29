@@ -10,7 +10,7 @@
  *
  *     %[argnum$][flags][width][.precision][length]conversion
  *     %%                  literal percent
- *     %<anything else>    printed as text, reads no argument (malformed)
+ *     %<anything else>    the % is dropped, reads no argument (malformed)
  *     %[argnum$]#@name@   String Catalog substitution reference
  *     %arg                the substituted argument, inside a substitution branch
  *
@@ -144,9 +144,10 @@ function widthOf(typeClass: TypeClass, length: string | undefined): WidthClass {
 
 /**
  * A `%` that does not start a format specifier, like the look-alike typo
- * `%lI` (capital I for l). Foundation prints it as text and reads no argument
- * for it, so it takes no position -- and every sequential specifier after it
- * reads the argument meant for the one before.
+ * `%lI` (capital I for l). Foundation drops the `%`, prints the rest as text
+ * and reads no argument for it, so it takes no position -- and every
+ * sequential specifier after it reads the argument meant for the one before.
+ * One the string ends inside, like a lone trailing `%`, is dropped whole.
  */
 export interface MalformedSpecifier {
   /** Exact source text, e.g. `%lI`. */
@@ -197,7 +198,12 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
 
     const start = i
     i++
-    if (i >= value.length) break
+    // A `%` the string ends in is dropped, as a `%)` would print `)`:
+    // "Akku bei %lld%" shows "Akku bei 42".
+    if (i >= value.length) {
+      malformed.push({ raw: '%', offset: start, position: implicit + 1 })
+      break
+    }
 
     // %% -- a literal percent, not an argument.
     if (value[i] === '%') {
@@ -298,12 +304,17 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
         i += modifier.length
       }
     }
-    if (conversion === undefined) break
+    // The string ran out before a conversion -- `%lld%.`, `50 % ` -- and
+    // Foundation shows none of it.
+    if (conversion === undefined) {
+      malformed.push({ raw: value.slice(start), offset: start, position: position ?? implicit + 1 })
+      break
+    }
 
     const typeClass = TYPE_CLASSES[conversion]
     if (typeClass === undefined) {
-      // Printed as text, reading nothing -- not even for a `*` -- so the
-      // sequential count does not move.
+      // The `%` is dropped and the rest printed as text, reading nothing --
+      // not even for a `*` -- so the sequential count does not move.
       malformed.push({
         raw: value.slice(start, i),
         offset: start,
@@ -527,7 +538,7 @@ function malformedIn(source: FormatScan, target: FormatScan): FormatMismatch[] {
       severity: 'error',
       position: token.position,
       found: token.raw,
-      message: `found ${token.raw}, which is not a format specifier: it prints as text and reads no argument`,
+      message: `found ${token.raw}, which is not a format specifier: Foundation drops the % and reads no argument`,
     })
   }
   return out
