@@ -37,6 +37,7 @@ function runLint(inputs: ActionInputs, hooks: LintHooks): LintResult {
     configExplicit: inputs.configExplicit,
     mode: inputs.mode,
     threshold: inputs.threshold,
+    thresholdExplicit: inputs.thresholdExplicit,
     base: detectBaseRef({
       pullRequestBase: github.context.payload.pull_request?.base?.ref,
       pullRequestBaseSha: github.context.payload.pull_request?.base?.sha,

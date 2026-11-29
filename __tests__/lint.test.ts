@@ -636,6 +636,26 @@ describe('comparing against a base branch', () => {
     })
   })
 
+  it('says so for an explicit 100 too, and not for the default', () => {
+    // Regression: only a threshold other than 100 was warned about, because
+    // the action could not tell `threshold: 100` from no threshold at all.
+    withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': before }, (dir) => {
+      const said = (options: Partial<Parameters<typeof lint>[0]>) => {
+        const warnings: string[] = []
+        run(dir, { baseRef: 'main', mode: 'ratchet', onWarning: (m) => warnings.push(m), ...options })
+        return warnings
+      }
+      const unapplied = [
+        'threshold 100% is not applied in ratchet mode, which blocks only on new issues. ' +
+          'Use mode: full to gate on coverage.',
+      ]
+      expect(said({ threshold: 100, thresholdExplicit: true })).toEqual(unapplied)
+      // A caller that does not say is taken at its word: it passed one.
+      expect(said({ threshold: 100 })).toEqual(unapplied)
+      expect(said({ threshold: 100, thresholdExplicit: false })).toEqual([])
+    })
+  })
+
   it('degrades to no comparison in full mode when the base cannot be resolved', () => {
     withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
       const notices: string[] = []

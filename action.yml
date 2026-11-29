@@ -17,9 +17,11 @@ inputs:
     required: false
     default: 'full'
   threshold:
-    description: 'Minimum coverage percent per language'
+    # No default here, though unset means 100: ratchet mode warns that it does
+    # not apply a threshold that was set, and with a default of '100' an
+    # explicit `threshold: 100` looked the same as none.
+    description: 'Minimum coverage percent per language (mode: full only). Defaults to 100'
     required: false
-    default: '100'
   comment:
     description: 'Post a sticky PR comment'
     required: false

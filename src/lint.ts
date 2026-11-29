@@ -40,8 +40,14 @@ export interface LintOptions {
   /** True when the user named the config path, making "not found" fatal. */
   configExplicit?: boolean
   mode?: Mode
-  /** Minimum coverage percent per language. Not applied in ratchet mode. */
+  /** Minimum coverage percent per language. Not applied in ratchet mode. Defaults to 100. */
   threshold?: number
+  /**
+   * True when the user set `threshold`, 100 included, rather than leaving it
+   * at the default -- ratchet mode then warns that it is not applied.
+   * Defaults to whether `threshold` was passed.
+   */
+  thresholdExplicit?: boolean
   /** Base branch to compare against, e.g. `main`. Shorthand for `base: { branch }`. */
   baseRef?: string | undefined
   /**
@@ -128,9 +134,10 @@ export function lint(options: LintOptions): LintResult {
 
   // Ratchet gates on what a change introduced, never on coverage (see
   // buildReport). A threshold set alongside it is a second gate the reader
-  // expects and does not get, so say so where the run is read. 100 is the
-  // action's default, which nobody had to write.
-  if (mode === 'ratchet' && threshold !== 100) {
+  // expects and does not get, so say so where the run is read -- for an
+  // explicit 100 as well, which is every string. The default is nobody's
+  // request, so it says nothing.
+  if (mode === 'ratchet' && (options.thresholdExplicit ?? options.threshold !== undefined)) {
     warnAbout(options)(
       `threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
         'issues. Use mode: full to gate on coverage.',

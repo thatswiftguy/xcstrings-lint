@@ -7,7 +7,10 @@ export interface ActionInputs {
   /** True when the user named the config path, so "not found" is fatal. */
   configExplicit: boolean
   mode: Mode
+  /** The input, or 100 when it is not set. */
   threshold: number
+  /** True when the workflow set `threshold`, so ratchet mode can say it is not applied. */
+  thresholdExplicit: boolean
   comment: boolean
   annotations: boolean
   fail: boolean
@@ -31,7 +34,7 @@ export function readInputs(get: InputReader): ActionInputs {
     // The default path is allowed to be absent -- zero-config is supported.
     configExplicit: configPath !== DEFAULT_CONFIG_PATH,
     mode: readMode(get),
-    threshold: readThreshold(get),
+    ...readThreshold(get),
     comment: readBoolean(get, 'comment', true),
     annotations: readBoolean(get, 'annotations', true),
     fail: readBoolean(get, 'fail', true),
@@ -63,13 +66,20 @@ function readBoolean(get: InputReader, name: string, fallback: boolean): boolean
   throw new ConfigError(`${name} must be true or false, got "${raw}"`)
 }
 
-function readThreshold(get: InputReader): number {
-  const raw = (get('threshold') || '').trim() || '100'
+/**
+ * The threshold, and whether it was set. action.yml gives the input no
+ * default so that the two can be told apart: an explicit 100 is a gate the
+ * user asked for, which ratchet mode has to say it does not apply. Empty is
+ * unset, as it is for every other input.
+ */
+function readThreshold(get: InputReader): Pick<ActionInputs, 'threshold' | 'thresholdExplicit'> {
+  const raw = (get('threshold') || '').trim()
+  if (raw === '') return { threshold: 100, thresholdExplicit: false }
   const value = Number(raw)
   if (!Number.isFinite(value) || value < 0 || value > 100) {
     throw new ConfigError(`threshold must be a number between 0 and 100, got "${raw}"`)
   }
-  return value
+  return { threshold: value, thresholdExplicit: true }
 }
 
 /**

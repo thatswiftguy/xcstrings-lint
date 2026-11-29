@@ -643,4 +643,19 @@ describe('a threshold in ratchet mode', () => {
       }
     })
   })
+
+  it.each([
+    ['an explicit 100', '100', ['threshold 100% is not applied in ratchet mode']],
+    ['no threshold', undefined, []],
+    ['an empty one, which is no threshold', '', []],
+  ])('warns about %s accordingly', async (_, threshold, expected) => {
+    // Regression: action.yml defaulted the input to '100', so `threshold: 100`
+    // looked like no threshold and was never warned about.
+    await withRepo({ 'App/L.xcstrings': strings }, { 'App/L.xcstrings': strings }, async (dir) => {
+      const inputs = { mode: 'ratchet', ...(threshold === undefined ? {} : { threshold }) }
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs, baseRef: 'main' })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message.split(',')[0])).toEqual(expected)
+    })
+  })
 })
