@@ -4,6 +4,7 @@ import { parseConfig } from '../src/core/config.js'
 import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import type { Catalog, Issue } from '../src/core/types.js'
+import { planAnnotations } from '../src/report/annotations.js'
 
 /** The catalog-hygiene checks: duplicates, orphans and untouched translations. */
 
@@ -221,8 +222,61 @@ describe('orphan keys', () => {
   })
 
   it('can be switched off', () => {
-    const catalog = xcstrings({ dropped: { localizations: { de: unit('Verwaist') } } })
+    // A manual key, so the check would otherwise fire: with no extraction
+    // state, `dropped` reads as text and this would pass vacuously.
+    const catalog = xcstrings({
+      dropped: { extractionState: 'manual', localizations: { de: unit('Verwaist') } },
+    })
+    expect(classesOf([catalog])).toContain('orphanKey')
     expect(classesOf([catalog], 'orphanKeys: off')).not.toContain('orphanKey')
+  })
+
+  it('leaves one-word keys Xcode extracted from code alone', () => {
+    // Regression: every key without a space counted as an identifier, so
+    // Text("Cancel") was "probably renamed or deleted".
+    const words = ['Cancel', 'Done', 'OK', 'Settings…', 'Done.', 'Wi-Fi', 'macOS', 'iPhone', '%@', '%lld']
+    const catalog = xcstrings(
+      Object.fromEntries(words.map((key) => [key, { localizations: { de: unit(`${key} (de)`), fr: unit(`${key} (fr)`) } }])),
+    )
+    expect(issuesOf([catalog]).filter((i) => i.class === 'orphanKey')).toEqual([])
+  })
+
+  it('still reports an extracted key that is plainly an identifier', () => {
+    const catalog = xcstrings({
+      profile_title: { localizations: { de: unit('Profil') } },
+      'settings.title': { localizations: { de: unit('Einstellungen') } },
+      welcomeMessage: { localizations: { de: unit('Willkommen') } },
+      legacyKey: { extractionState: 'migrated', localizations: { de: unit('Alt') } },
+    })
+    const found = issuesOf([catalog]).filter((i) => i.class === 'orphanKey')
+    expect(found.map((i) => i.key).sort()).toEqual([
+      'legacyKey',
+      'profile_title',
+      'settings.title',
+      'welcomeMessage',
+    ])
+    // The key is still in code; what is wrong is what English shows.
+    expect(found.find((i) => i.key === 'profile_title')!.detail).toBe('the key itself is what en shows')
+    expect(found.find((i) => i.key === 'legacyKey')!.detail).toMatch(/renamed or deleted/)
+  })
+
+  it('keeps real warnings within the annotations GitHub shows', () => {
+    const words = ['Add', 'Back', 'Cancel', 'Close', 'Delete', 'Done', 'Edit', 'Next', 'OK', 'Save', 'Settings', 'Share']
+    const catalog = xcstrings({
+      ...Object.fromEntries(words.map((key) => [key, { localizations: { de: unit(`${key} (de)`) } }])),
+      'Your order has shipped': {
+        localizations: { en: unit('Your order has shipped'), de: unit('Versandt', 'needs_review') },
+      },
+    })
+    const { annotations } = planAnnotations(issuesOf([catalog]))
+    expect(annotations.map((a) => a.title)).toEqual(['Translation needs review: Your order has shipped'])
+  })
+})
+
+describe('a key that only looks like a format string', () => {
+  it('is not a source to compare translations with', () => {
+    const catalog = xcstrings({ 'Up to 50% off': { localizations: { de: unit('Bis zu %@ Rabatt') } } })
+    expect(classesOf([catalog])).not.toContain('formatSpecifier')
   })
 })
 

@@ -1,4 +1,4 @@
-import { parseFormatSpecifiers } from './parse/format-specifiers.js'
+import { isFormatString } from './parse/format-specifiers.js'
 import { collectLeaves, leafPathLabel } from './parse/value-node.js'
 import {
   STATE_PRECEDENCE,
@@ -257,7 +257,9 @@ export function sourceReference(
     }
   }
 
-  if (parseFormatSpecifiers(entry.key).length > 0) {
+  // Read the way the format check reads a string: `Up to 50% off` is prose,
+  // not a source with a `% o` in it.
+  if (isFormatString(entry.key)) {
     return {
       leaves: [{ path: [], unit: { state: 'translated', value: entry.key }, loc: entry.loc }],
       substitutions: undefined,

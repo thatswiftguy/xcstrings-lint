@@ -1,4 +1,5 @@
 import { BASE } from '../language.js'
+import { isFormatString } from '../parse/format-specifiers.js'
 import type { CatalogEntry, CatalogFormat, LanguageCode } from '../types.js'
 import type { Rule } from './rule.js'
 
@@ -48,7 +49,13 @@ export const orphanKeyRule: Rule = {
         message:
           `"${entry.key}" has no ${sourceLanguage} source string, ` +
           `but is translated into ${translated.join(', ')}`,
-        detail: 'the source string was probably renamed or deleted',
+        // Xcode found an auto-extracted key in code at its last sync, or it
+        // would have marked it stale; what is wrong is that the key, not a
+        // sentence, is what the source language shows.
+        detail:
+          catalog.format === 'xcstrings' && entry.extractionState === undefined
+            ? `the key itself is what ${sourceLanguage} shows`
+            : 'the source string was probably renamed or deleted',
       })
     }
   },
@@ -68,11 +75,34 @@ function translatedLanguages(entry: CatalogEntry, sourceLanguage: LanguageCode):
  * `payment_cvv_hint` is an identifier and needs an English string somewhere.
  * `"You have %lld unread"` is the English string, and asking for another copy
  * of it would be nonsense.
+ *
+ * Xcode's extraction state says most of it. With none, Xcode pulled the key
+ * out of code -- `Text("Cancel")` -- so the key is the text unless it is
+ * unmistakably an identifier: `Cancel`, `Done` and `Settings…` are words,
+ * and treating every key without a space as an identifier flagged each
+ * one-word button in a catalog, and pushed real warnings out of the ten
+ * annotations GitHub shows. `manual` and `migrated` keys are looked up by
+ * name, so any key without a space is one. `extracted_with_value` keys
+ * carry their own text, and `stale` ones are reported as stale.
  */
 function looksLikeAnIdentifier(entry: CatalogEntry, format: CatalogFormat): boolean {
   if (format !== 'xcstrings') return true
-  // Xcode writes this state when it pulled the key straight out of source code
-  // with the key as its value, which settles the question outright.
-  if (entry.extractionState === 'extracted_with_value') return false
-  return !/\s/.test(entry.key)
+  if (/\s/.test(entry.key)) return false
+  // As sourceReference does: a key that is a format string is the text.
+  if (isFormatString(entry.key)) return false
+  switch (entry.extractionState) {
+    case 'manual':
+    case 'migrated':
+      return true
+    case undefined:
+      return IDENTIFIER.test(entry.key)
+    default:
+      return false
+  }
 }
+
+/**
+ * `profile_title`, `settings.title`, `welcomeMessage`. Not `Wi-Fi`, `macOS`,
+ * `iPhone` or `Done.`, which are text.
+ */
+const IDENTIFIER = /^(?:[A-Za-z0-9]+(?:[._][A-Za-z0-9]+)+|[a-z]{2,}(?:[A-Z][a-z0-9]+)+)$/
