@@ -1,15 +1,21 @@
 import { basename, dirname, posix } from 'node:path'
 import { LineIndex, stripBom } from './line-index.js'
 import {
+  asCatalogParseError,
   CatalogParseError,
   type Catalog,
   type CatalogEntry,
   type DuplicateKey,
   type Localization,
   type SourceLocation,
+  type Substitution,
   type ValueNode,
+  type VariationKind,
+  type VariationNode,
+  type VariationStep,
 } from '../types.js'
 import { type PluralCategory } from '../cldr-plurals.js'
+import { leafPathLabel } from './value-node.js'
 
 const PLURAL_CATEGORIES = new Set<string>(['zero', 'one', 'two', 'few', 'many', 'other'])
 
@@ -62,10 +68,24 @@ export interface StringsEntry {
 /**
  * Parse a legacy `"key" = "value";` table.
  *
- * Handles both comment styles, escaped quotes, `\U0041` escapes and the
- * shorthand `"key";` form that means key-equals-value.
+ * The grammar is CoreFoundation's old-style plist, because that is what loads
+ * the table at runtime: both comment styles, single- or double-quoted strings,
+ * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
+ * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
+ * any of them differently would lint a value the device never shows.
+ *
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
 export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry[] {
+  try {
+    return readStringsTable(filePath, buffer)
+  } catch (error) {
+    throw asCatalogParseError(filePath, error)
+  }
+}
+
+function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
+  rejectBinaryPlist(filePath, buffer)
   const text = decodeTextFile(buffer)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {
@@ -75,6 +95,12 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
   const fail = (offset: number, message: string): never => {
     const { line, column } = index.locate(offset)
     throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column)
+  }
+
+  // CF loads an XML property list as a strings table just as happily, and
+  // plutil writes one on request.
+  if (/^\s*<(?:\?xml|!DOCTYPE|!--|plist)/.test(text)) {
+    return xmlStringsEntries(filePath, parsePlist(text, at, fail))
   }
 
   const entries: StringsEntry[] = []
@@ -103,11 +129,12 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
   }
 
   const readQuoted = (): string => {
+    const quote = text[i]
     i++ // opening quote
     let out = ''
     while (i < text.length) {
       const ch = text[i] as string
-      if (ch === '"') {
+      if (ch === quote) {
         i++
         return out
       }
@@ -122,35 +149,44 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
     return fail(i, 'unterminated string')
   }
 
-  // Old-style plists allow bare identifiers as keys.
+  // Old-style plists allow bare words as keys and values. The character set is
+  // CF's: `/` and `:` are in (so `http://x.y/z` is one word, not a comment),
+  // `@` is out (CF rejects the whole file on it).
   const readBare = (): string => {
     const start = i
-    while (i < text.length && /[A-Za-z0-9_.@$-]/.test(text[i] as string)) i++
+    while (i < text.length && /[A-Za-z0-9_$/:.-]/.test(text[i] as string)) i++
     if (i === start) fail(i, `unexpected character ${JSON.stringify(text[i] ?? '<eof>')}`)
     return text.slice(start, i)
   }
+  const readToken = (): string => (text[i] === '"' || text[i] === "'" ? readQuoted() : readBare())
 
   for (;;) {
     skipTrivia()
     if (i >= text.length) break
 
     const keyOffset = i
-    const key = text[i] === '"' ? readQuoted() : readBare()
+    const key = readToken()
+    let valueEnd = i
 
     skipTrivia()
     let value: string
     if (text[i] === '=') {
       i++
       skipTrivia()
-      value = text[i] === '"' ? readQuoted() : readBare()
+      value = readToken()
+      valueEnd = i
       skipTrivia()
     } else {
       // `"key";` -- the value is the key.
       value = key
     }
 
+    // The terminator is required on every entry, the last one included.
+    // CoreFoundation rejects the whole file without it, so every string in the
+    // table -- not just this one -- goes missing at runtime. At end of file,
+    // point at the entry that is missing it rather than past the last line.
     if (text[i] === ';') i++
-    else if (i < text.length) fail(i, `expected ";" after the value for "${key}"`)
+    else fail(i < text.length ? i : valueEnd, `expected ";" after the value for "${key}"`)
 
     entries.push({
       key,
@@ -164,38 +200,123 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
   return entries
 }
 
+/** The entries of a strings table written as an XML property list. */
+function xmlStringsEntries(filePath: string, root: PlistValue | undefined): StringsEntry[] {
+  if (!root || root.type !== 'dict') {
+    throw new CatalogParseError(filePath, 'expected a <plist> containing a <dict>')
+  }
+  return root.entries.map(({ key, loc, value }) => {
+    if (value.type === 'string') return { key, value: value.value, loc }
+    // The device cannot use it as a string, so neither can we guess one.
+    throw new CatalogParseError(
+      filePath,
+      `the value for "${key}" is not a <string> at line ${value.loc.line}`,
+      value.loc.line,
+      value.loc.column,
+    )
+  })
+}
+
+/**
+ * Refuse a compiled binary plist up front.
+ *
+ * Xcode compiles `.strings` and `.stringsdict` to this for iOS, so one in the
+ * repository is a build product -- usually inside a vendored SDK -- and never
+ * something to lint. Read as text, it fell into the UTF-16 heuristic and failed
+ * with a line of mojibake that did not say what the file was.
+ */
+function rejectBinaryPlist(filePath: string, buffer: Buffer): void {
+  if (buffer.subarray(0, 6).toString('latin1') === 'bplist') {
+    throw new CatalogParseError(
+      filePath,
+      'compiled binary property list (an Xcode build product, not a source file); ' +
+        'exclude it with ignore.files',
+    )
+  }
+}
+
+const SIMPLE_ESCAPES = new Map<string, string>([
+  ['a', '\x07'],
+  ['b', '\b'],
+  ['f', '\f'],
+  ['n', '\n'],
+  ['r', '\r'],
+  ['t', '\t'],
+  ['v', '\v'],
+])
+
+/**
+ * NeXTSTEP Latin, bytes 0x80-0xFD. CF decodes an octal escape as one byte in
+ * this encoding, so `\351` is `Ø`, not `é`. 0xFE and 0xFF are unassigned and
+ * CF rejects the file. Taken from `plutil`'s own decoding of every byte.
+ */
+// prettier-ignore
+const NEXTSTEP_HIGH = [
+  0x00a0, 0x00c0, 0x00c1, 0x00c2, 0x00c3, 0x00c4, 0x00c5, 0x00c7,
+  0x00c8, 0x00c9, 0x00ca, 0x00cb, 0x00cc, 0x00cd, 0x00ce, 0x00cf,
+  0x00d0, 0x00d1, 0x00d2, 0x00d3, 0x00d4, 0x00d5, 0x00d6, 0x00d9,
+  0x00da, 0x00db, 0x00dc, 0x00dd, 0x00de, 0x00b5, 0x00d7, 0x00f7,
+  0x00a9, 0x00a1, 0x00a2, 0x00a3, 0x2044, 0x00a5, 0x0192, 0x00a7,
+  0x00a4, 0x2019, 0x201c, 0x00ab, 0x2039, 0x203a, 0xfb01, 0xfb02,
+  0x00ae, 0x2013, 0x2020, 0x2021, 0x00b7, 0x00a6, 0x00b6, 0x2022,
+  0x201a, 0x201e, 0x201d, 0x00bb, 0x2026, 0x2030, 0x00ac, 0x00bf,
+  0x00b9, 0x02cb, 0x00b4, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9,
+  0x00a8, 0x00b2, 0x02da, 0x00b8, 0x00b3, 0x02dd, 0x02db, 0x02c7,
+  0x2014, 0x00b1, 0x00bc, 0x00bd, 0x00be, 0x00e0, 0x00e1, 0x00e2,
+  0x00e3, 0x00e4, 0x00e5, 0x00e7, 0x00e8, 0x00e9, 0x00ea, 0x00eb,
+  0x00ec, 0x00c6, 0x00ed, 0x00aa, 0x00ee, 0x00ef, 0x00f0, 0x00f1,
+  0x0141, 0x00d8, 0x0152, 0x00ba, 0x00f2, 0x00f3, 0x00f4, 0x00f5,
+  0x00f6, 0x00e6, 0x00f9, 0x00fa, 0x00fb, 0x0131, 0x00fc, 0x00fd,
+  0x0142, 0x00f8, 0x0153, 0x00df, 0x00fe, 0x00ff,
+]
+
+/**
+ * One escape, read the way CoreFoundation reads it.
+ *
+ * The differences from C or Swift matter because the result is what the format
+ * and empty checks see: `\045@` is `%@` on the device, and CF has no
+ * lowercase-u escape at all, so a backslash before `u0025@` just yields the
+ * literal text `u0025@` and the placeholder is gone.
+ */
 function readEscape(
   text: string,
   get: () => number,
   set: (next: number) => void,
   fail: (offset: number, message: string) => never,
 ): string {
-  let i = get()
+  const i = get()
   const ch = text[i]
-  if (ch === undefined) fail(i, 'unterminated escape sequence')
+  if (ch === undefined) return fail(i, 'unterminated escape sequence')
 
-  const simple: Record<string, string> = {
-    n: '\n',
-    t: '\t',
-    r: '\r',
-    '"': '"',
-    "'": "'",
-    '\\': '\\',
-    '0': '\0',
-  }
-  if (ch in simple) {
-    set(i + 1)
-    return simple[ch] as string
-  }
-  if (ch === 'U' || ch === 'u') {
-    const hex = text.slice(i + 1, i + 5)
-    if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-      set(i + 5)
-      return String.fromCharCode(parseInt(hex, 16))
+  // Up to three octal digits make one byte (wrapping, as CF's uint8_t does).
+  if (ch >= '0' && ch <= '7') {
+    let end = i + 1
+    while (end < i + 3 && /[0-7]/.test(text[end] ?? '')) end++
+    const byte = parseInt(text.slice(i, end), 8) & 0xff
+    if (byte < 0x80) {
+      set(end)
+      return String.fromCharCode(byte)
     }
+    const mapped = NEXTSTEP_HIGH[byte - 0x80]
+    if (mapped === undefined) {
+      return fail(i - 1, `\\${text.slice(i, end)} is not a character CoreFoundation can read`)
+    }
+    set(end)
+    return String.fromCharCode(mapped)
   }
+
+  // One to four hex digits; CF stops at the first non-hex character.
+  if (ch === 'U') {
+    let end = i + 1
+    while (end < i + 5 && /[0-9a-fA-F]/.test(text[end] ?? '')) end++
+    if (end === i + 1) return fail(i - 1, '\\U is not followed by a hex digit')
+    set(end)
+    return String.fromCharCode(parseInt(text.slice(i + 1, end), 16))
+  }
+
+  // Everything else, a quote, backslash or newline included, is itself.
   set(i + 1)
-  return ch
+  return SIMPLE_ESCAPES.get(ch) ?? ch
 }
 
 type PlistValue =
@@ -218,8 +339,19 @@ export interface StringsdictEntry {
  * exists so plural coverage works for projects that never migrated. The result
  * maps onto the same `Localization` shape as a String Catalog, so every
  * downstream check applies unchanged.
+ *
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
 export function parseStringsdictFile(filePath: string, buffer: Buffer): StringsdictEntry[] {
+  try {
+    return readStringsdict(filePath, buffer)
+  } catch (error) {
+    throw asCatalogParseError(filePath, error)
+  }
+}
+
+function readStringsdict(filePath: string, buffer: Buffer): StringsdictEntry[] {
+  rejectBinaryPlist(filePath, buffer)
   const text = decodeTextFile(buffer)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {
@@ -244,19 +376,73 @@ export function parseStringsdictFile(filePath: string, buffer: Buffer): Stringsd
   return out
 }
 
-function toLocalization(dict: Extract<PlistValue, { type: 'dict' }>, loc: SourceLocation): Localization {
-  const format = dict.entries.find((e) => e.key === 'NSStringLocalizedFormatKey')
-  const localization: Localization = { loc }
-  if (format?.value.type === 'string') {
-    localization.unit = { state: 'translated', value: format.value.value }
-  }
+type PlistDict = Extract<PlistValue, { type: 'dict' }>
 
-  const substitutions: Record<string, { formatSpecifier?: string } & ValueNode> = {}
+/** The two stringsdict rule types that vary a string by something other than a number. */
+const RULE_KINDS = new Map<string, VariationKind>([
+  ['NSStringDeviceSpecificRuleType', 'device'],
+  ['NSStringVariableWidthRuleType', 'width'],
+])
+
+function toLocalization(dict: PlistDict, loc: SourceLocation): Localization {
+  const substitutions = dictionary<Substitution>()
+  const localization: Localization = readRuleDict(dict, loc, [], substitutions)
+  if (Object.keys(substitutions).length > 0) localization.substitutions = substitutions
+  return localization
+}
+
+/**
+ * One stringsdict rule dictionary: a format string, the plural substitutions
+ * it names, and device or width rules.
+ *
+ * Device and width rules become `device` and `width` variation groups, the
+ * same model a String Catalog uses, so every source branch is required of the
+ * target. Before, they produced no strings at all, and a fully translated key
+ * read as `missing` in every language. A rule's branch is either a string or,
+ * as Apple documents for device -> plural, a rule dictionary of its own.
+ *
+ * @param path where this dictionary sits, `[]` at the top of an entry
+ * @param substitutions the entry's table, which plural substitutions go into
+ */
+function readRuleDict(
+  dict: PlistDict,
+  loc: SourceLocation,
+  path: VariationStep[],
+  substitutions: Record<string, Substitution>,
+): ValueNode {
+  const node: ValueNode = { loc }
+  const groups: VariationNode[] = []
+  const plurals: Array<[name: string, substitution: Substitution]> = []
+
   for (const entry of dict.entries) {
-    if (entry.key === 'NSStringLocalizedFormatKey' || entry.value.type !== 'dict') continue
+    const { key, value } = entry
+    if (key === 'NSStringLocalizedFormatKey') {
+      if (value.type === 'string') node.unit = { state: 'translated', value: value.value }
+      continue
+    }
+    if (value.type !== 'dict') continue
 
-    const branches: Record<string, ValueNode> = {}
-    for (const child of entry.value.entries) {
+    const kind = RULE_KINDS.get(key)
+    if (kind) {
+      // Every branch the file has, not an allowlist of device names: one this
+      // reader did not know would otherwise vanish without a word.
+      const branches = dictionary<ValueNode>()
+      for (const child of value.entries) {
+        if (child.key.startsWith('NSString')) continue
+        if (child.value.type === 'string') {
+          const unit = { state: 'translated', value: child.value.value }
+          branches[child.key] = { unit, loc: child.loc }
+        } else if (child.value.type === 'dict') {
+          const step = { kind, branch: child.key }
+          branches[child.key] = readRuleDict(child.value, child.loc, [...path, step], substitutions)
+        }
+      }
+      if (Object.keys(branches).length > 0) groups.push({ kind, branches })
+      continue
+    }
+
+    const branches = dictionary<ValueNode>()
+    for (const child of value.entries) {
       if (!PLURAL_CATEGORIES.has(child.key) || child.value.type !== 'string') continue
       branches[child.key] = {
         unit: { state: 'translated', value: child.value.value },
@@ -265,16 +451,35 @@ function toLocalization(dict: Extract<PlistValue, { type: 'dict' }>, loc: Source
     }
     if (Object.keys(branches).length === 0) continue
 
-    const valueType = entry.value.entries.find((e) => e.key === 'NSStringFormatValueTypeKey')
-    substitutions[entry.key] = {
-      loc: entry.loc,
-      variations: [{ kind: 'plural', branches }],
-      ...(valueType?.value.type === 'string' ? { formatSpecifier: valueType.value.value } : {}),
+    const valueType = value.entries.find((e) => e.key === 'NSStringFormatValueTypeKey')
+    plurals.push([
+      key,
+      {
+        loc: entry.loc,
+        variations: [{ kind: 'plural', branches }],
+        ...(valueType?.value.type === 'string' ? { formatSpecifier: valueType.value.value } : {}),
+      },
+    ])
+  }
+
+  const [only] = plurals
+  if (path.length > 0 && plurals.length === 1 && only) {
+    // Inside a device or width branch, the one plural is how that branch
+    // varies -- `device.iphone / plural.one`, exactly as a String Catalog
+    // writes it -- so each device's forms are checked against the same
+    // device's source forms.
+    groups.push(...(only[1].variations ?? []))
+  } else {
+    for (const [name, substitution] of plurals) {
+      // Several branches routinely define the same name (xcstringstool
+      // writes the substitutions out again under each device), so a nested
+      // one is filed under its branch rather than replacing the last.
+      substitutions[path.length > 0 ? `${name} (${leafPathLabel(path)})` : name] = substitution
     }
   }
 
-  if (Object.keys(substitutions).length > 0) localization.substitutions = substitutions
-  return localization
+  if (groups.length > 0) node.variations = groups
+  return node
 }
 
 function parsePlist(
@@ -283,6 +488,10 @@ function parsePlist(
   fail: (offset: number, message: string) => never,
 ): PlistValue | undefined {
   let i = 0
+  // Once a search for `]` has come back empty, every later one would too.
+  // Remembering that keeps a file of many `<![` declarations linear instead of
+  // rescanning to the end of the file for each one.
+  let noCloseBracketFrom = Infinity
 
   const skipTrivia = (): void => {
     for (;;) {
@@ -298,11 +507,24 @@ function parsePlist(
         continue
       }
       if (text.startsWith('<!', i)) {
-        // DOCTYPE, possibly with an internal subset in brackets.
-        const bracket = text.indexOf('[', i)
+        // DOCTYPE, possibly with an internal subset in brackets. The `[` only
+        // counts inside this declaration, so look for it no further than its
+        // `>` -- an unbounded search runs to the end of the file every time.
         const close = text.indexOf('>', i)
-        if (bracket !== -1 && close !== -1 && bracket < close) {
-          const endSubset = text.indexOf(']', bracket)
+        const end = close === -1 ? text.length : close
+        let bracket = -1
+        for (let j = i + 2; j < end; j++) {
+          if (text[j] === '[') {
+            bracket = j
+            break
+          }
+        }
+        if (bracket !== -1 && close !== -1) {
+          let endSubset = -1
+          if (bracket < noCloseBracketFrom) {
+            endSubset = text.indexOf(']', bracket)
+            if (endSubset === -1) noCloseBracketFrom = bracket
+          }
           const after = text.indexOf('>', endSubset === -1 ? bracket : endSubset)
           i = after === -1 ? text.length : after + 1
         } else {
@@ -335,17 +557,49 @@ function parsePlist(
     return { name, selfClosing, closing, offset }
   }
 
+  // Character data up to `</name>`. A CDATA section is copied verbatim -- no
+  // entity decoding, and a `</string>` inside it does not end the value --
+  // because that is how CF reads it: `<![CDATA[]]>` is "", not the markup.
   const readTextUntilClose = (name: string, offset: number): string => {
-    const close = text.indexOf(`</${name}`, i)
-    if (close === -1) fail(offset, `unterminated <${name}>`)
-    const raw = text.slice(i, close)
-    i = (text.indexOf('>', close) === -1 ? text.length : text.indexOf('>', close)) + 1
-    return decodeXmlEntities(raw)
+    let out = ''
+    for (;;) {
+      const close = text.indexOf(`</${name}`, i)
+      if (close === -1) return fail(offset, `unterminated <${name}>`)
+      // Only up to the close tag, so each value is scanned once.
+      const cdata = text.slice(i, close).indexOf('<![CDATA[')
+      if (cdata === -1) {
+        out += decodeXmlEntities(text.slice(i, close), i, fail)
+        const end = text.indexOf('>', close)
+        i = end === -1 ? text.length : end + 1
+        return out
+      }
+      const start = i + cdata
+      const end = text.indexOf(']]>', start)
+      if (end === -1) return fail(start, 'unterminated CDATA section')
+      out += decodeXmlEntities(text.slice(i, start), i, fail)
+      out += text.slice(start + '<![CDATA['.length, end)
+      i = end + ']]>'.length
+    }
   }
 
   const parseValue = (tag: Tag): PlistValue => {
     const loc = at(tag.offset)
-    if (tag.selfClosing) return { type: 'other', loc }
+    if (tag.selfClosing) {
+      // The empty value, not an unknown one: plutil and Xcode write an empty
+      // dictionary as `<dict/>`, and CF reads `<string/>` as "". Anything else
+      // turns a table with no entries yet into an unreadable file, and an
+      // empty translation into no translation at all.
+      switch (tag.name) {
+        case 'dict':
+          return { type: 'dict', entries: [], loc }
+        case 'array':
+          return { type: 'array', items: [], loc }
+        case 'string':
+          return { type: 'string', value: '', loc }
+        default:
+          return { type: 'other', loc }
+      }
+    }
 
     switch (tag.name) {
       case 'dict': {
@@ -355,7 +609,9 @@ function parsePlist(
           if (!next) fail(tag.offset, 'unterminated <dict>')
           if (next.closing && next.name === 'dict') break
           if (next.name !== 'key') fail(next.offset, `expected <key>, found <${next.name}>`)
-          const key = readTextUntilClose('key', next.offset)
+          // `<key/>` is the empty key. Reading on to the next `</key>` would
+          // swallow the entry after it.
+          const key = next.selfClosing ? '' : readTextUntilClose('key', next.offset)
           const valueTag = readTag()
           if (!valueTag) fail(next.offset, `<key>${key}</key> has no value`)
           entries.push({ key, loc: at(next.offset), value: parseValue(valueTag) })
@@ -389,27 +645,54 @@ function parsePlist(
   return parseValue(inner)
 }
 
-function decodeXmlEntities(text: string): string {
-  return text.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (match, entity: string) => {
-    switch (entity) {
-      case 'amp':
-        return '&'
-      case 'lt':
-        return '<'
-      case 'gt':
-        return '>'
-      case 'quot':
-        return '"'
-      case 'apos':
-        return "'"
-      default:
-        if (entity.startsWith('#x') || entity.startsWith('#X')) {
-          return String.fromCodePoint(parseInt(entity.slice(2), 16))
-        }
-        if (entity.startsWith('#')) return String.fromCodePoint(parseInt(entity.slice(1), 10))
-        return match
+const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+
+/**
+ * Decode the entities in one run of character data, the way CoreFoundation
+ * does.
+ *
+ * Anything CF refuses -- an unknown name, a bare `&`, `&#1f;`, `&#X41;`, a
+ * surrogate or a code point past U+10FFFF -- makes it reject the whole file,
+ * so here it is a parse error at that spot. Handing such a number to
+ * `String.fromCodePoint` instead used to throw a RangeError that ended the
+ * run with a stack trace and no file name.
+ *
+ * @param offset where `raw` starts in the file, so the error has a line
+ */
+function decodeXmlEntities(
+  raw: string,
+  offset: number,
+  fail: (offset: number, message: string) => never,
+): string {
+  const decode = (
+    match: string,
+    name: string | undefined,
+    decimal: string | undefined,
+    hex: string | undefined,
+    at: number,
+  ): string => {
+    if (name !== undefined) return XML_ENTITIES[name] as string
+    if (decimal !== undefined || hex !== undefined) {
+      // CF reads `&#;` and `&#x;` as NUL, so no digits is zero here too.
+      const code = decimal !== undefined ? parseInt(decimal || '0', 10) : parseInt(hex || '0', 16)
+      if (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) return String.fromCodePoint(code)
     }
-  })
+    const bad = match === '&' ? (/^&[^\s&<;]*;?/.exec(raw.slice(at))?.[0] ?? match) : match
+    return fail(
+      offset + at,
+      bad === '&' ? 'unescaped "&" (write &amp;)' : `invalid character reference ${bad}`,
+    )
+  }
+  return raw.replace(/&(?:(amp|lt|gt|quot|apos)|#([0-9]*)|#x([0-9a-fA-F]*));|&/g, decode)
+}
+
+/**
+ * A map keyed by names from the files. With no prototype, a language or branch
+ * called `toString` or `constructor` is just a name rather than a lookup that
+ * finds an Object.prototype method where there is no translation.
+ */
+function dictionary<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
 }
 
 export interface LegacyFileInfo {
@@ -534,6 +817,11 @@ export function assembleLegacyCatalogs(
         for (const entry of parseStringsdictFile(file.path, file.buffer)) {
           // A stringsdict entry supersedes the flat string for the same key: it
           // is the richer, plural-aware definition of the same table entry.
+          // One this reader got nothing out of -- a rule type it does not know
+          // -- must not throw a working flat translation away, though.
+          const { unit, variations, substitutions } = entry.localization
+          const empty = !unit && !variations && !substitutions
+          if (empty && table.keys.get(entry.key)?.has(info.language)) continue
           record(entry.key, entry.localization, entry.loc)
         }
       }
@@ -555,7 +843,10 @@ export function assembleLegacyCatalogs(
       const entries: CatalogEntry[] = table.order.map((key) => ({
         key,
         shouldTranslate: true,
-        localizations: Object.fromEntries(table.keys.get(key) ?? []),
+        localizations: Object.assign(
+          dictionary<Localization>(),
+          Object.fromEntries(table.keys.get(key) ?? []),
+        ),
         loc: table.anchors.get(key) ?? { file: table.baseDir, line: 1 },
       }))
 

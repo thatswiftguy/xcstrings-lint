@@ -25,6 +25,12 @@ const DEFAULT_PATHS = ['**/*.xcstrings', '**/*.strings', '**/*.stringsdict']
 /**
  * Applied on top of whatever the user lists. These directories hold vendored or
  * derived copies of catalogs; reporting them is always noise.
+ *
+ * A `.framework` or `.xcframework` is always a build product: its tables are
+ * compiled (binary on iOS) and its languages are the vendor's, not the app's.
+ * `.bundle` is deliberately not here -- `Settings.bundle` and hand-made
+ * resource bundles hold source tables people translate, and nothing a user
+ * writes can take an entry off this list again.
  */
 const ALWAYS_IGNORED_FILES = [
   '**/node_modules/**',
@@ -33,6 +39,8 @@ const ALWAYS_IGNORED_FILES = [
   '**/.build/**',
   '**/DerivedData/**',
   '**/.git/**',
+  '**/*.framework/**',
+  '**/*.xcframework/**',
 ]
 
 const DEFAULT_FAIL_ON: StateIssueClass[] = ['missing', 'empty', 'new']

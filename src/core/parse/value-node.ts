@@ -25,6 +25,15 @@ export function collectLeaves(node: ValueNode | undefined): Leaf[] {
 
 function walk(node: ValueNode, path: VariationStep[], out: Leaf[]): void {
   if (node.unit) out.push({ path, unit: node.unit, loc: node.loc })
+  if (node.set) {
+    // Every phrase sits at the node's own path. An index would make a
+    // language with fewer phrases than the source look half-translated, and
+    // each language legitimately has its own number. An empty list is one
+    // empty leaf, so it is reported rather than vanishing.
+    const { state, values } = node.set
+    if (values.length === 0) out.push({ path, unit: { state, value: '' }, loc: node.loc })
+    for (const { value, loc } of values) out.push({ path, unit: { state, value }, loc })
+  }
   for (const group of node.variations ?? []) {
     for (const [branch, child] of Object.entries(group.branches)) {
       walk(child, [...path, { kind: group.kind, branch }], out)

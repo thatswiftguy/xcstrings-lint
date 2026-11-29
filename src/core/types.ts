@@ -24,7 +24,12 @@ export type ExtractionState =
   | 'stale'
   | (string & {})
 
-export type VariationKind = 'plural' | 'device'
+/**
+ * How a string varies. `width` is the String Catalog form of a stringsdict
+ * `NSStringVariableWidthRuleType`: branches keyed by a width in ems (`1`,
+ * `20`), which Xcode writes when it migrates one.
+ */
+export type VariationKind = 'plural' | 'device' | 'width'
 
 /** A point in a file, for annotations. Lines and columns are 1-based. */
 export interface SourceLocation {
@@ -40,11 +45,24 @@ export interface StringUnit {
 }
 
 /**
+ * An App Shortcuts phrase list -- a `stringSet` in `AppShortcuts.xcstrings`:
+ * interchangeable phrases sharing one state. Each language lists as many as
+ * suit it; xcstringstool compiles them to `#!SET#!_<key>[n]` per language, so
+ * the count never has to match the source.
+ */
+export interface StringSet {
+  state: UnitState
+  values: Array<{ value: string; loc: SourceLocation }>
+}
+
+/**
  * A node that resolves to either one concrete string or a set of variation
  * branches. Variations nest (device -> plural is legal), so this is recursive.
  */
 export interface ValueNode {
   unit?: StringUnit
+  /** In place of `unit`, for App Shortcuts phrases. */
+  set?: StringSet
   /**
    * Variation groups at this level. Xcode normally emits exactly one and nests
    * the rest inside its branches, but the format does not forbid siblings, so
@@ -56,7 +74,10 @@ export interface ValueNode {
 
 export interface VariationNode {
   kind: VariationKind
-  /** CLDR plural category (`one`, `few`, ...) or device class (`iphone`, ...) -> child. */
+  /**
+   * CLDR plural category (`one`, `few`, ...), device class (`iphone`, ...) or
+   * width (`20`) -> child.
+   */
   branches: Record<string, ValueNode>
 }
 
@@ -95,9 +116,10 @@ export type CatalogFormat = 'xcstrings' | 'strings' | 'stringsdict'
  * The same key declared twice in one file.
  *
  * Recorded at parse time rather than derived later, because both formats
- * resolve a redeclaration by silently keeping one of them -- JSON is last-wins,
- * and so is a legacy table. By the time the analyzer sees the catalog the
- * evidence is gone, so the parser has to hand it over.
+ * resolve a redeclaration by silently keeping one of them -- a String Catalog
+ * the first (as xcstringstool does), a legacy table the last (as
+ * CoreFoundation does). By the time the analyzer sees the catalog the evidence
+ * is gone, so the parser has to hand it over.
  */
 export interface DuplicateKey {
   key: string
@@ -105,8 +127,19 @@ export interface DuplicateKey {
   loc: SourceLocation
   /** Where the key was first declared. */
   firstLoc: SourceLocation
-  /** The language whose file holds it. Only set for legacy tables. */
+  /**
+   * The language whose file holds it, for legacy tables; for a String Catalog,
+   * the localization the repeated name is inside, if any.
+   */
   language?: LanguageCode
+  /** Which declaration the build keeps. Absent means `last`. */
+  kept?: 'first' | 'last'
+  /**
+   * For a String Catalog name repeated below the key rather than the key
+   * itself, where it is relative to the entry: `localizations.de`,
+   * `localizations.de.stringUnit.value`.
+   */
+  path?: string
 }
 
 export interface Catalog {
@@ -143,6 +176,20 @@ export class CatalogParseError extends Error {
     this.line = line
     this.column = column
   }
+}
+
+/**
+ * Whatever a parser threw, as a parse error that names the file.
+ *
+ * Everything a parser throws is about the file it was reading -- a stack
+ * overflow on absurd nesting included. Letting anything but a
+ * `CatalogParseError` escape ended the run with exit 1 and a stack trace that
+ * named no file, which reads as "a translation is missing".
+ */
+export function asCatalogParseError(file: string, error: unknown): CatalogParseError {
+  if (error instanceof CatalogParseError) return error
+  const reason = error instanceof Error ? error.message : String(error)
+  return new CatalogParseError(file, `could not be read: ${reason}`)
 }
 
 export interface VariationStep {
