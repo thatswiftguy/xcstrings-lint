@@ -3,6 +3,7 @@ import {
   baseLanguage,
   missingPluralCategories,
   requiredPluralCategories,
+  tabulatedLanguages,
 } from '../src/core/cldr-plurals.js'
 
 describe('required categories', () => {
@@ -89,5 +90,55 @@ describe('missing categories', () => {
       'few',
       'many',
     ])
+  })
+})
+
+describe('the table against CLDR', () => {
+  const ORDER = ['zero', 'one', 'two', 'few', 'many', 'other']
+  const cldr = (language: string): string[] | undefined => {
+    let options: Intl.ResolvedPluralRulesOptions
+    try {
+      options = new Intl.PluralRules(language).resolvedOptions()
+    } catch {
+      return undefined // `root` is not a tag ICU accepts.
+    }
+    // Only when the runtime has data for this very language; for anything
+    // else ICU quietly answers for its default locale.
+    if (baseLanguage(options.locale) !== language) return undefined
+    return [...options.pluralCategories].sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b))
+  }
+
+  it('agrees with the runtime CLDR on every row it can check', () => {
+    const checked = tabulatedLanguages().filter((language) => cldr(language) !== undefined)
+    expect(checked.length).toBeGreaterThan(150)
+    for (const language of checked) {
+      expect([...requiredPluralCategories(language).categories], language).toEqual(cldr(language))
+    }
+  })
+
+  it.each([
+    // Regression: these Apple locales were absent, so their plurals were never
+    // checked at all.
+    ['gl', ['one', 'other']],
+    ['mk', ['one', 'other']],
+    ['si', ['one', 'other']],
+    ['ti', ['one', 'other']],
+    ['ln', ['one', 'other']],
+    ['mg', ['one', 'other']],
+    ['ak', ['one', 'other']],
+    ['ceb', ['one', 'other']],
+    ['ff', ['one', 'other']],
+    ['kab', ['one', 'other']],
+    ['lij', ['one', 'other']],
+    ['sc', ['one', 'other']],
+    ['pcm', ['one', 'other']],
+    ['doi', ['one', 'other']],
+    ['tl', ['one', 'other']],
+    ['bm', ['other']],
+    ['iu', ['one', 'two', 'other']],
+    ['se', ['one', 'two', 'other']],
+    ['sat', ['one', 'two', 'other']],
+  ])('knows %s', (language, expected) => {
+    expect(requiredPluralCategories(language)).toEqual({ categories: expected, known: true })
   })
 })

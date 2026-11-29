@@ -217,6 +217,53 @@ describe('plural coverage', () => {
     expect(issue.message).toMatch(/missing the few, many plural categories/)
   })
 
+  it('checks the languages Xcode offers beyond the common ones', () => {
+    // Regression: gl, mk, si and others were missing from the CLDR table, so
+    // a substitution plural with only `other` was never reported for them.
+    const plural = (branches: Record<string, string>) => ({
+      stringUnit: { state: 'translated', value: '%#@n@' },
+      substitutions: {
+        n: {
+          argNum: 1,
+          formatSpecifier: 'lld',
+          variations: {
+            plural: Object.fromEntries(
+              Object.entries(branches).map(([category, value]) => [
+                category,
+                { stringUnit: { state: 'translated', value } },
+              ]),
+            ),
+          },
+        },
+      },
+    })
+    const json = JSON.stringify({
+      sourceLanguage: 'en',
+      strings: {
+        count: {
+          localizations: {
+            en: plural({ one: '%arg message', other: '%arg messages' }),
+            gl: plural({ other: '%arg mensaxes' }),
+            mk: plural({ other: '%arg пораки' }),
+            si: plural({ other: 'පණිවිඩ %arg' }),
+            iu: plural({ one: '%arg', other: '%arg' }),
+            bm: plural({ other: '%arg' }),
+          },
+        },
+      },
+    })
+    const { issues } = analyze([parseXcstrings('App/P.xcstrings', json)], defaultConfig())
+    const plurals = issues
+      .filter((i) => i.class === 'pluralCoverage')
+      .map((i) => [i.language, /is missing the (\w+) plural category/.exec(i.message)?.[1]])
+    expect(plurals).toEqual([
+      ['gl', 'one'],
+      ['iu', 'two'],
+      ['mk', 'one'],
+      ['si', 'one'],
+    ])
+  })
+
   it('can be escalated to an error', () => {
     const { issues: strict } = run('plurals.xcstrings', parseConfig('pluralCoverage: error'))
     expect(strict.find((i) => i.class === 'pluralCoverage')!.severity).toBe('error')
