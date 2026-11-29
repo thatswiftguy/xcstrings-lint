@@ -9,14 +9,35 @@ import type { LanguageCode } from './types.js'
  * reported missing from every catalog that spelled it the other way, and a
  * coverage table with two half-translated rows for one Portuguese.
  *
- * Only the separator changes. `pt` and `pt-BR`, or `zh-Hans` and `zh-CN`, are
- * different localizations and stay so; the case is left as written; `Base`
- * has nothing to change. Applied where languages enter -- the parsers and the
- * config -- so every consumer downstream sees the same identifier.
+ * The same goes for the seven long names Xcode once gave folders, which
+ * Foundation still reads as their codes: `English.lproj` is `en`. Left as
+ * they were, `English` was one more language, reported missing from every
+ * String Catalog key in a repository whose catalogs say `en`.
+ *
+ * Otherwise only the separator changes. `pt` and `pt-BR`, or `zh-Hans` and
+ * `zh-CN`, are different localizations and stay so; the case is left as
+ * written; `Base` has nothing to change. Applied where languages enter -- the
+ * parsers and the config -- so every consumer downstream sees the same
+ * identifier.
  */
 export function canonicalLanguage(language: string): LanguageCode {
-  return language.replace(/_/g, '-')
+  return LONG_NAMES.get(language) ?? language.replace(/_/g, '-')
 }
+
+/**
+ * The long names Foundation's resource lookup pairs with a code (CFBundle's
+ * common language names), spelled exactly as it spells them. Nothing else:
+ * guessing a code for some other folder name could merge two languages.
+ */
+const LONG_NAMES = new Map<string, LanguageCode>([
+  ['English', 'en'],
+  ['French', 'fr'],
+  ['German', 'de'],
+  ['Italian', 'it'],
+  ['Dutch', 'nl'],
+  ['Spanish', 'es'],
+  ['Japanese', 'ja'],
+])
 
 /**
  * `Base.lproj` is not a language. It holds the development language's

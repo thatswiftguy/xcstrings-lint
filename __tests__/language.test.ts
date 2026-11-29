@@ -140,6 +140,135 @@ describe('one spelling per language', () => {
   })
 })
 
+describe('the long folder names Foundation still reads', () => {
+  it('reads English.lproj as en, and the other six old names as their codes', () => {
+    const names = ['English', 'French', 'German', 'Italian', 'Dutch', 'Spanish', 'Japanese']
+    expect(names.map(canonicalLanguage)).toEqual(['en', 'fr', 'de', 'it', 'nl', 'es', 'ja'])
+    expect(legacyFileInfo('App/German.lproj/Localizable.strings')?.language).toBe('de')
+    // Only those seven, as Foundation spells them.
+    expect(['english', 'Swedish', 'Portuguese', 'Base'].map(canonicalLanguage)).toEqual([
+      'english',
+      'Swedish',
+      'Portuguese',
+      'Base',
+    ])
+    const config = parseConfig('sourceLanguage: English\nrequired: [German, de]')
+    expect(config.sourceLanguage).toBe('en')
+    expect(config.required).toEqual(['de'])
+    // A String Catalog block is compiled into a folder of its name, so it
+    // reads the same way; with both, the block spelled as a code is read.
+    const parsed = parseXcstrings(
+      'App/L.xcstrings',
+      '{"sourceLanguage":"English","strings":{"k":{"localizations":{' +
+        '"en":{"stringUnit":{"state":"translated","value":"en"}},' +
+        '"English":{"stringUnit":{"state":"translated","value":"English"}}}}}}',
+    )
+    expect(parsed.sourceLanguage).toBe('en')
+    expect(parsed.languages).toEqual(['en'])
+    expect(parsed.entries[0]!.localizations.en!.unit!.value).toBe('en')
+  })
+
+  it('matches an English.lproj table with String Catalogs in en', () => {
+    // Regression: "English" and "German" were two more languages, every
+    // String Catalog key "no English translation" and "no German translation".
+    check(
+      {
+        'App/English.lproj/InfoPlist.strings': strings({ NSCameraUsageDescription: 'Camera' }),
+        'App/German.lproj/InfoPlist.strings': strings({ NSCameraUsageDescription: 'Kamera' }),
+        'App/Localizable.xcstrings': catalog({ 'Hello world': translated('de') }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual([])
+        expect(result.report.result.languages).toEqual(['de'])
+        expect(result.report.result.sourceLanguages).toEqual(['en'])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+
+  it('reads one file per table and language when both spellings have one, and says so', () => {
+    // A bundle loads one file per table and language, looking in en.lproj
+    // before English.lproj. Merging the two checked strings the app never
+    // shows; dropping one without a word hid that half the table is dead.
+    const notices: string[] = []
+    withTempDir((dir) => {
+      writeFiles(dir, {
+        'App/English.lproj/L.strings': strings({ hello: 'Hello', old: 'Old' }),
+        'App/en.lproj/L.strings': strings({ hello: 'Hello', bye: 'Bye' }),
+        'App/de.lproj/L.strings': strings({ hello: 'Hallo', bye: 'Tschüss' }),
+        'App/English.lproj/L.stringsdict': '<plist version="1.0"><dict/></plist>',
+      })
+      const result = run(dir, '', { onNotice: (message) => notices.push(message) })
+      expect(problems(result)).toEqual([])
+      expect(result.report.result.coverage.de).toMatchObject({ translatable: 2, translated: 2 })
+    })
+    expect(notices).toEqual([
+      'App/English.lproj/L.strings is not checked: App/en.lproj/L.strings is the same table in ' +
+        'the same language (en), and an app reads only one of them',
+    ])
+
+    // Whatever order the files come in.
+    const file = (path: string, entries: Record<string, string>) => ({
+      path,
+      buffer: Buffer.from(strings(entries)),
+    })
+    const english = file('App/English.lproj/L.strings', { a: 'English' })
+    const en = file('App/en.lproj/L.strings', { a: 'en' })
+    for (const files of [[english, en], [en, english]]) {
+      const warnings: string[] = []
+      const [table] = assembleLegacyCatalogs(files, { onWarning: (m) => warnings.push(m) })
+      expect(table!.entries[0]!.localizations.en!.unit!.value).toBe('en')
+      expect(warnings).toHaveLength(1)
+    }
+  })
+
+  it('still reports a file of the old spelling that cannot be read', () => {
+    const files = [
+      { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"a" = "A";') },
+      { path: 'App/English.lproj/L.strings', buffer: Buffer.from('"a" = ') },
+    ]
+    const errors: string[] = []
+    assembleLegacyCatalogs(files, { onError: (error) => errors.push(error.file) })
+    expect(errors).toEqual(['App/English.lproj/L.strings'])
+  })
+
+  it('keeps checking a table whose English.lproj copy is ignored', () => {
+    // Ignoring the old folder, the usual way around it reading as a
+    // language of its own, must not exclude every translation of the table.
+    check(
+      {
+        'App/English.lproj/L.strings': strings({ hello: 'Hello', bye: 'Bye' }),
+        'App/en.lproj/L.strings': strings({ hello: 'Hello', bye: 'Bye' }),
+        'App/de.lproj/L.strings': strings({ hello: 'Hallo' }),
+      },
+      'ignore:\n  files: ["**/English.lproj/**"]',
+      (result) => {
+        expect(problems(result)).toEqual(['error missing App/L.strings bye de'])
+      },
+    )
+  })
+
+  it('sees nothing new when a change renames English.lproj to en.lproj', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, {
+        'App/English.lproj/L.strings': strings({ greeting: 'Hello', bye: 'Bye' }),
+        'App/German.lproj/L.strings': strings({ greeting: 'Hallo' }),
+      })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      git(dir, 'mv', 'App/English.lproj', 'App/en.lproj')
+      git(dir, 'mv', 'App/German.lproj', 'App/de.lproj')
+      commit(dir, {}, 'rename')
+      const result = run(dir, '', { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.fixed).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['bye', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
 describe('one development language, and Base as its other name', () => {
   const de = (entries: Record<string, string>) => strings(entries)
 
@@ -379,7 +508,7 @@ describe('a table with no development-language file', () => {
     )
   })
 
-  it('checks a table of long-name folders in every one of them', () => {
+  it('checks a table of long-name folders against its English.lproj', () => {
     check(
       {
         'App/English.lproj/L.strings': strings({ hello: 'Hello', bye: 'Bye' }),
@@ -388,7 +517,8 @@ describe('a table with no development-language file', () => {
       },
       '',
       (result) => {
-        expect(problems(result)).toEqual(['error missing App/L.strings bye Dutch'])
+        expect(problems(result)).toEqual(['error missing App/L.strings bye nl'])
+        expect(result.report.result.languages).toEqual(['de', 'nl'])
       },
     )
   })
