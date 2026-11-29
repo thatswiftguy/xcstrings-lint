@@ -90,7 +90,7 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
       errors.push(
         new CatalogParseError(
           path,
-          'is a Git LFS pointer, not the catalog it stands for. ' +
+          'this is a Git LFS pointer, not the catalog it stands for. ' +
             'Check out with `lfs: true` so the file has its contents.',
         ),
       )
