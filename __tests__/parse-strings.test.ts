@@ -203,6 +203,76 @@ describe('CoreFoundation grammar', () => {
     rejects('k = a+b;')
   })
 
+  it('reads a table written as an old-style dictionary in braces', () => {
+    // NSDictionary's description and OpenStep tools write this. `plutil -lint`
+    // says OK, Bundle.localizedString returns "Hallo", and Xcode's
+    // copyStrings --validate builds it; it used to stop every run with exit 2.
+    const entries = parseStringsFile(
+      'App/de.lproj/L.strings',
+      Buffer.from('{\n    "greeting" = "Hallo";\n    "bye" = "Tschüss";\n}\n'),
+    )
+    expect(entries.map((e) => [e.key, e.value, e.loc.line])).toEqual([
+      ['greeting', 'Hallo', 2],
+      ['bye', 'Tschüss', 3],
+    ])
+    // Each of these is what `plutil -convert json` prints for the same input.
+    const values = (text: string) =>
+      parseStringsFile('App/de.lproj/L.strings', Buffer.from(text)).map((e) => [e.key, e.value])
+    expect(values('{ "greeting" = "Hallo"; "bye" = "Tschüss"; }')).toEqual([
+      ['greeting', 'Hallo'],
+      ['bye', 'Tschüss'],
+    ])
+    expect(values('{ "a"; }')).toEqual([['a', 'a']])
+    expect(values('/* c */ { a = b; } // c')).toEqual([['a', 'b']])
+    expect(values('// c\n{ /* note */ "a" = "}"; // x\n }\n/* end */\n')).toEqual([['a', '}']])
+    expect(values('{ "{" = b; c = "d"; }')).toEqual([
+      ['{', 'b'],
+      ['c', 'd'],
+    ])
+    expect(values('{}')).toEqual([])
+    expect(values('{ /* nothing yet */ }')).toEqual([])
+    expect(values('﻿{ "a" = "b"; }')).toEqual([['a', 'b']])
+  })
+
+  it('still refuses what CoreFoundation refuses around the braces', () => {
+    // plutil: "Unexpected character { at line 1" for each of these: the ";"
+    // is required inside braces too, and nothing but comments may follow.
+    for (const text of [
+      '{ "a" = "b" }',
+      '{ "a" = "b"; } junk',
+      '{ "a" = "b"; };',
+      '{ "a" = "b"; } { "c" = "d"; }',
+      '{ "a" = "b"; } }',
+      '{ "a" = "b";',
+      '{ "a" = "b"; @ }',
+    ]) {
+      rejects(text)
+    }
+    // plutil: "No XML content found"
+    rejects('{')
+    expect(() =>
+      parseStringsFile('App/de.lproj/L.strings', Buffer.from('{ "a" = "b";\n"c" = "d";\n')),
+    ).toThrow(/the "\{" that opens the table is never closed at line 1, column 1/)
+    expect(() =>
+      parseStringsFile('App/de.lproj/L.strings', Buffer.from('{ "a" = "b"; }\njunk\n')),
+    ).toThrow(/unexpected text after the closing "\}" at line 2, column 1/)
+  })
+
+  it('checks a table in braces like any other', () => {
+    const tables = (de: string) =>
+      analyze(
+        assembleLegacyCatalogs([
+          { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"a" = "A";\n"b" = "%@ B";\n') },
+          { path: 'App/de.lproj/L.strings', buffer: Buffer.from(de) },
+        ]),
+        defaultConfig(),
+      )
+    expect(tables('{ "a" = "Ah"; "b" = "%@ Bh"; }').issues).toEqual([])
+    expect(tables('{ "a" = "Ah"; }').issues.map((i) => [i.class, i.key, i.language])).toEqual([
+      ['missing', 'b', 'de'],
+    ])
+  })
+
   it('sees the specifier the device sees', () => {
     const tables = (de: string) =>
       assembleLegacyCatalogs([

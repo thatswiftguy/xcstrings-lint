@@ -71,9 +71,10 @@ export interface StringsEntry {
  *
  * The grammar is CoreFoundation's old-style plist, because that is what loads
  * the table at runtime: both comment styles, single- or double-quoted strings,
- * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
- * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
- * any of them differently would lint a value the device never shows.
+ * bare words, the shorthand `"key";` form that means key-equals-value, CF's
+ * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`), and the
+ * whole table optionally wrapped in `{ ... }`. Reading any of them differently
+ * would lint a value the device never shows.
  *
  * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
@@ -161,9 +162,27 @@ function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
   }
   const readToken = (): string => (text[i] === '"' || text[i] === "'" ? readQuoted() : readBare())
 
+  // CF also loads the table written as an old-style dictionary, wrapped in
+  // `{ ... }` -- what NSDictionary's description and OpenStep tools write.
+  // The entries inside follow the same rules, the `;` after the last one
+  // included, and only comments may follow the `}`: CF rejects anything else.
+  skipTrivia()
+  /** Where the opening `{` is, when the table has one. */
+  let openBrace: number | undefined
+  if (text[i] === '{') openBrace = i++
+
   for (;;) {
     skipTrivia()
-    if (i >= text.length) break
+    if (openBrace !== undefined && text[i] === '}') {
+      i++
+      skipTrivia()
+      if (i < text.length) fail(i, 'unexpected text after the closing "}"')
+      break
+    }
+    if (i >= text.length) {
+      if (openBrace !== undefined) fail(openBrace, 'the "{" that opens the table is never closed')
+      break
+    }
 
     const keyOffset = i
     const key = readToken()
