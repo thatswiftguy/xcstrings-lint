@@ -223,6 +223,94 @@ describe('annotations', () => {
     )
   })
 
+  describe('leave room for the line that ends the step', () => {
+    // GitHub keeps ten annotations of each level per step and drops the rest.
+    // setFailed is an error annotation and the fail: false summary a warning
+    // one, and each is the only line that says why the step ended -- so it
+    // must not be the eleventh.
+    const missing = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => [
+          `m_${String(i).padStart(2, '0')}`,
+          { localizations: { en: unit('translated', 'M') } },
+        ]),
+      )
+    const review = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => [
+          `r_${String(i).padStart(2, '0')}`,
+          { localizations: { en: unit('translated', 'R'), de: unit('needs_review', 'R') } },
+        ]),
+      )
+
+    it('keeps an error slot for setFailed', async () => {
+      await withProject({ 'App/L.xcstrings': backlog(12) }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(1)
+        expect(errorTitles(seen)).toHaveLength(9)
+        expect(seen.errors).toHaveLength(10)
+        expect(seen.errors.at(-1)?.message).toMatch(/12 localization issues found/)
+        // The reports say how many were left out, and count the one moved aside.
+        expect(seen.comments[0]).toContain('3 annotations not shown inline')
+        expect(seen.infos).toContain('+ 3 more — see the job summary')
+      })
+    })
+
+    it('keeps a warning slot for the fail: false summary', async () => {
+      await withProject(
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(12) }) },
+        async (dir) => {
+          const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { fail: 'false' } })
+          expect(await runAction(rt)).toBe(0)
+          expect(seen.warnings).toHaveLength(10)
+          expect(seen.warnings.at(-1)?.message).toMatch(/not blocking/)
+          // Errors are not squeezed when nothing else will claim an error slot.
+          expect(seen.errors).toHaveLength(1)
+        },
+      )
+    })
+
+    it('posts the comment after the closing line, so its warning cannot take that slot', async () => {
+      await withProject(
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(12) }) },
+        async (dir) => {
+          const fake = fakeRuntime({
+            cwd: dir,
+            inputs: { fail: 'false' },
+            postComment: async () => fake.rt.warning('Could not post the comment: boom'),
+          })
+          expect(await runAction(fake.rt)).toBe(0)
+          expect(fake.seen.warnings[9]?.message).toMatch(/not blocking/)
+          expect(fake.seen.warnings[10]?.message).toMatch(/Could not post/)
+        },
+      )
+    })
+
+    it('reserves nothing on a passing run', async () => {
+      await withProject({ 'App/L.xcstrings': catalog(review(12)) }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.warnings).toHaveLength(10)
+        expect(seen.errors).toEqual([])
+      })
+    })
+
+    it('caps unreadable-catalog annotations the same way', async () => {
+      const broken = Object.fromEntries(
+        Array.from({ length: 11 }, (_, i) => [`App/Bad${i}.xcstrings`, '{ not json']),
+      )
+      await withProject(broken, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(2)
+        expect(seen.errors).toHaveLength(10)
+        expect(seen.errors.at(-1)?.message).toMatch(/Could not read 11 catalog file/)
+        expect(seen.infos.join('\n')).toMatch(/\+ 2 more/)
+        // The summary is the full list, so nothing is lost by the cap.
+        expect(seen.summaries[0]!.match(/Bad\d+\.xcstrings/g)).toHaveLength(11)
+      })
+    })
+  })
+
   it('still annotates a new warning in ratchet mode', async () => {
     const review = {
       z_review: {

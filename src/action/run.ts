@@ -3,7 +3,7 @@ import { ConfigError } from '../core/config.js'
 import { BaseRefError } from '../core/revision.js'
 import { CatalogParseError, type Issue } from '../core/types.js'
 import { exitCodeFor, type LintResult } from '../lint.js'
-import { planAnnotations } from '../report/annotations.js'
+import { DEFAULT_MAX_PER_LEVEL, planAnnotations, type Annotation } from '../report/annotations.js'
 import { renderComment, truncate } from '../report/comment.js'
 import { warningIssues, type ReportInput } from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
@@ -64,36 +64,56 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   const result = rt.lint(inputs)
 
   if (result.parseErrors.length > 0) {
-    for (const parseError of result.parseErrors) {
+    // setFailed below is the tenth error, so nine files get an annotation.
+    const shown = result.parseErrors.slice(0, DEFAULT_MAX_PER_LEVEL - 1)
+    for (const parseError of shown) {
       rt.error(parseError.message, {
         title: 'Unreadable catalog',
         file: parseError.file,
         ...(parseError.line === undefined ? {} : { startLine: parseError.line }),
       })
     }
+    const hidden = result.parseErrors.length - shown.length
+    if (hidden > 0) rt.info(`+ ${hidden} more — see the job summary`)
     await rt.writeSummary(renderParseErrors(result.parseErrors))
     return misconfigured(
       rt,
-      `Could not read ${result.parseErrors.length} catalog file(s). See the annotations above.`,
+      `Could not read ${result.parseErrors.length} catalog file(s). The job summary lists each one.`,
     )
   }
 
   const report = result.report
+  // exitCodeFor is the single definition of the 0/1/2 contract. Parse errors
+  // (2) already returned above, so this is 0 or 1 -- and because the action
+  // asks the same function the tests assert on, the two cannot drift. It is
+  // asked before anything is emitted, because the line that ends the step
+  // needs an annotation slot kept free for it.
+  const failing = exitCodeFor(result) !== 0
+  const closing = failing ? (inputs.fail ? 'error' : 'warning') : undefined
   if (inputs.annotations) {
-    const dropped = emitAnnotations(rt, annotatedIssues(report))
+    const dropped = emitAnnotations(rt, annotatedIssues(report), closing)
     if (dropped > 0) report.annotationsDropped = dropped
   }
 
   const body = renderComment(report)
   await rt.writeSummary(renderSummary(report))
-  if (inputs.comment) await rt.postComment(body)
-
   setOutputs(rt, report, body)
+  const code = conclude(rt, report, inputs, failing)
 
-  // exitCodeFor is the single definition of the 0/1/2 contract. Parse errors
-  // (2) already returned above, so this is 0 or 1 -- and because the action
-  // asks the same function the tests assert on, the two cannot drift.
-  if (exitCodeFor(result) === 0) {
+  // Last, so that a comment which cannot be posted -- that is a warning -- does
+  // not take the slot just kept for the closing line.
+  if (inputs.comment) await rt.postComment(body)
+  return code
+}
+
+/** Say how the run ended, as the step's last annotation, and pick the exit code. */
+function conclude(
+  rt: ActionRuntime,
+  report: LintResult['report'],
+  inputs: ActionInputs,
+  failing: boolean,
+): ExitCode {
+  if (!failing) {
     rt.info(`No localization issues across ${report.filesScanned} file(s).`)
     return 0
   }
@@ -123,10 +143,35 @@ export function annotatedIssues(report: ReportInput): Issue[] {
   return [...report.blocking, ...warningIssues(report)]
 }
 
-/** Emit inline annotations and return how many the per-level cap discarded. */
-function emitAnnotations(rt: ActionRuntime, issues: Issue[]): number {
+/**
+ * Emit inline annotations and return how many the per-level cap discarded.
+ *
+ * `closing` is the level of the line that will end the step: setFailed is an
+ * error annotation, the fail: false summary a warning one. GitHub keeps the
+ * first ten of each level per step and drops the rest, so ten issue
+ * annotations would push that line -- the only one saying why the step ended
+ * -- off the end. It gets the tenth slot instead, and the issue it displaces
+ * is counted as dropped so the comment and the summary still add up.
+ */
+function emitAnnotations(
+  rt: ActionRuntime,
+  issues: Issue[],
+  closing: Annotation['level'] | undefined,
+): number {
   const plan = planAnnotations(issues)
-  for (const annotation of plan.annotations) {
+  let annotations = plan.annotations
+  let dropped = plan.totalDropped
+  if (closing) {
+    const levels = annotations.map((annotation) => annotation.level)
+    if (levels.filter((level) => level === closing).length >= DEFAULT_MAX_PER_LEVEL) {
+      // The plan fills each level in order, so its last one at this level is
+      // exactly the one a cap of nine would have left out.
+      const last = levels.lastIndexOf(closing)
+      annotations = annotations.filter((_, index) => index !== last)
+      dropped++
+    }
+  }
+  for (const annotation of annotations) {
     const properties = {
       title: annotation.title,
       file: annotation.file,
@@ -136,8 +181,8 @@ function emitAnnotations(rt: ActionRuntime, issues: Issue[]): number {
     if (annotation.level === 'error') rt.error(annotation.message, properties)
     else rt.warning(annotation.message, properties)
   }
-  if (plan.totalDropped > 0) rt.info(`+ ${plan.totalDropped} more — see the job summary`)
-  return plan.totalDropped
+  if (dropped > 0) rt.info(`+ ${dropped} more — see the job summary`)
+  return dropped
 }
 
 function setOutputs(rt: ActionRuntime, report: LintResult['report'], body: string): void {
