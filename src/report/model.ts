@@ -361,6 +361,21 @@ export interface KeySectionOptions {
   collapsed?: boolean
   /** Said after each section's count, e.g. "new in this change". */
   note?: string | undefined
+  /**
+   * Name the catalog on every row. Decided once for the whole report -- see
+   * `showsCatalogs` -- because a class whose rows all come from one catalog
+   * says nothing about *which* one when the repository has several.
+   */
+  showCatalog?: boolean | undefined
+}
+
+/**
+ * Whether rows need to say which catalog they are in: whenever there is more
+ * than one. An app and its widget extension routinely share literal keys like
+ * "Cancel", and a row naming only the key sends the reviewer to the wrong file.
+ */
+export function showsCatalogs(input: ReportInput): boolean {
+  return input.result.catalogs.length > 1
 }
 
 export function renderKeySections(
@@ -371,6 +386,8 @@ export function renderKeySections(
 ): string[] {
   const collapsed = options.collapsed ?? true
   const note = options.note ? ` — ${options.note}` : ''
+  // A list of fixed issues can still span catalogs the head no longer has.
+  const showCatalog = options.showCatalog || new Set(issues.map((issue) => issue.catalog)).size > 1
   const sections: string[] = []
 
   for (const issueClass of ALL_ISSUE_CLASSES) {
@@ -378,8 +395,8 @@ export function renderKeySections(
     if (forClass.length === 0) continue
 
     const body = (STATE_ISSUE_CLASSES as readonly string[]).includes(issueClass)
-      ? renderKeyTable(forClass, languages, maxRows)
-      : renderMessageList(forClass, maxRows)
+      ? renderKeyTable(forClass, languages, maxRows, showCatalog)
+      : renderMessageList(forClass, maxRows, showCatalog)
 
     sections.push(
       collapsed
@@ -406,17 +423,27 @@ export function renderKeySections(
  * row of that table, and after a list it becomes part of the last bullet. Both
  * surfaces render through here so neither can drop them again.
  */
-export function renderIssueBreakdown(issues: Issue[], languages: string[], maxRows: number): string {
+export function renderIssueBreakdown(
+  issues: Issue[],
+  languages: string[],
+  maxRows: number,
+  options: Omit<KeySectionOptions, 'collapsed'> = {},
+): string {
   return [
     renderLanguageTable(languages, issues),
-    ...renderKeySections(issues, languages, maxRows, { collapsed: false }),
+    ...renderKeySections(issues, languages, maxRows, { ...options, collapsed: false }),
   ]
     .filter(Boolean)
     .join('\n\n')
 }
 
 /** Key -> the languages it is missing from, so each key appears once. */
-function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): string {
+function renderKeyTable(
+  issues: Issue[],
+  languages: string[],
+  maxRows: number,
+  showCatalog: boolean,
+): string {
   interface Row {
     catalog: string
     key: string
@@ -438,7 +465,6 @@ function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): 
   // missing in a single locale.
   all.sort((a, b) => b.languages.length - a.languages.length || a.key.localeCompare(b.key))
 
-  const showCatalog = new Set(all.map((r) => r.catalog)).size > 1
   const shown = all.slice(0, maxRows)
   const headers = [...(showCatalog ? ['Catalog'] : []), 'Key', 'Languages']
   const body = shown.map((row) => [
@@ -454,9 +480,14 @@ function renderKeyTable(issues: Issue[], languages: string[], maxRows: number): 
 }
 
 /** Structural issues carry a specific message, so they read better as a list. */
-function renderMessageList(issues: Issue[], maxRows: number): string {
+function renderMessageList(issues: Issue[], maxRows: number, showCatalog: boolean): string {
   const shown = issues.slice(0, maxRows)
-  const lines = shown.map((issue) => `- ${code(issue.key)} — ${escapeText(issue.message)}`)
+  // The issue's own file rather than the catalog: for a legacy table that is
+  // the one .lproj file a reviewer has to open, not the table's synthetic name.
+  const where = (issue: Issue) => (showCatalog ? ` in ${code(issue.loc.file)}` : '')
+  const lines = shown.map(
+    (issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}`,
+  )
   if (issues.length > shown.length) {
     lines.push('', `_+ ${issues.length - shown.length} more._`)
   }

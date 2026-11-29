@@ -725,6 +725,51 @@ describe('sticky comment', () => {
     }
   })
 
+  describe('with more than one catalog', () => {
+    // An app and its widget extension routinely share literal keys.
+    const app = catalog({
+      Cancel: { en: 'Cancel', de: 'Abbrechen', fr: 'Annuler' },
+      '%lld items': { en: '%lld items', de: '%lld Artikel', fr: '%lld articles' },
+    })
+    const widget = catalog({
+      Cancel: { en: 'Cancel', de: 'Abbrechen', fr: null },
+      '%lld items': { en: '%lld items', de: '%@ Artikel', fr: '%lld articles' },
+    })
+    const input = () =>
+      reportFor({ 'App/Localizable.xcstrings': app, 'Widget/Localizable.xcstrings': widget })
+
+    it('names the catalog even when one class comes from a single file', () => {
+      // Regression: the Catalog column only appeared when one class's rows
+      // spanned two catalogs, so `Cancel` | `fr` gave no hint it was the widget.
+      const body = renderComment(input())
+      expect(body).toContain('| Catalog | Key | Languages |')
+      expect(body).toContain('| `Widget/Localizable.xcstrings` | `Cancel` | `fr` |')
+    })
+
+    it('names the catalog in a list of structural issues', () => {
+      const body = renderComment(input())
+      expect(body).toContain(
+        '- `%lld items` in `Widget/Localizable.xcstrings` — de: expected %lld at position 1, found %@',
+      )
+      expect(renderSummary(input())).toContain('- `%lld items` in `Widget/Localizable.xcstrings` —')
+    })
+
+    it('tells apart two bullets for the same key in different catalogs', () => {
+      const orphan = catalog({ checkout_cta: { de: 'Weiter', fr: 'Suivant' } })
+      const body = renderComment(
+        reportFor({ 'App/Localizable.xcstrings': orphan, 'Widget/Localizable.xcstrings': orphan }),
+      )
+      expect(body).toContain('- `checkout_cta` in `App/Localizable.xcstrings` —')
+      expect(body).toContain('- `checkout_cta` in `Widget/Localizable.xcstrings` —')
+    })
+
+    it('stays out of the way with a single catalog', () => {
+      const body = renderComment(failingScenario())
+      expect(body).not.toContain('Catalog')
+      expect(body).not.toContain(' in `App/')
+    })
+  })
+
   it('keeps the marker when the body has to be truncated', () => {
     const body = renderComment(failingScenario())
     const cut = truncate(body, 300)

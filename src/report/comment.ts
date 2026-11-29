@@ -10,6 +10,7 @@ import {
   renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
+  showsCatalogs,
   warningIssues,
   type ReportInput,
 } from './model.js'
@@ -49,7 +50,11 @@ export function renderComment(input: ReportInput): string {
   // out of the comment, and the rest are labelled for what they are.
   const { introduced, carried } = blockingSplit(input)
   const note = carried.length > 0 ? 'new in this change' : undefined
-  for (const section of renderKeySections(introduced, input.result.languages, MAX_DETAIL_ROWS, { note })) {
+  const showCatalog = showsCatalogs(input)
+  for (const section of renderKeySections(introduced, input.result.languages, MAX_DETAIL_ROWS, {
+    note,
+    showCatalog,
+  })) {
     lines.push(section, '')
   }
   lines.push(...collapsedSection(input, carried, 'Already on the base branch', 'still blocking'))
@@ -81,7 +86,9 @@ function collapsedSection(
   return [
     `<details><summary><b>${label}</b> · ${issues.length} — ${note}</summary>`,
     '',
-    renderIssueBreakdown(issues, input.result.languages, MAX_CONTEXT_ROWS),
+    renderIssueBreakdown(issues, input.result.languages, MAX_CONTEXT_ROWS, {
+      showCatalog: showsCatalogs(input),
+    }),
     '',
     '</details>',
     '',

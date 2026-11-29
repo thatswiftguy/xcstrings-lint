@@ -10,6 +10,7 @@ import {
   renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
+  showsCatalogs,
   warningIssues,
   type ReportInput,
 } from './model.js'
@@ -43,7 +44,8 @@ export function renderSummary(input: ReportInput): string {
     // that full mode blocks on too.
     const { introduced, carried } = blockingSplit(input)
     const note = carried.length > 0 ? 'new in this change' : undefined
-    for (const section of renderKeySections(introduced, languages, MAX_DETAIL_ROWS, { note })) {
+    const showCatalog = showsCatalogs(input)
+    for (const section of renderKeySections(introduced, languages, MAX_DETAIL_ROWS, { note, showCatalog })) {
       lines.push(section, '')
     }
     lines.push(
@@ -86,7 +88,9 @@ function section(input: ReportInput, issues: Issue[], title: string): string[] {
   return [
     `<details><summary>${title}</summary>`,
     '',
-    renderIssueBreakdown(issues, input.result.languages, MAX_DETAIL_ROWS),
+    renderIssueBreakdown(issues, input.result.languages, MAX_DETAIL_ROWS, {
+      showCatalog: showsCatalogs(input),
+    }),
     '',
     '</details>',
     '',
