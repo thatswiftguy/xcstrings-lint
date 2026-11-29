@@ -147,7 +147,10 @@ function resolveBaseline(
     return undefined
   }
 
-  const files = gitRevisionFiles(revision, options.cwd, { onNotice: options.onNotice })
+  const files = gitRevisionFiles(revision, options.cwd, {
+    allowFetch: options.allowFetch ?? false,
+    onNotice: options.onNotice,
+  })
   return { label: revision, scan: scan(files, config) }
 }
 

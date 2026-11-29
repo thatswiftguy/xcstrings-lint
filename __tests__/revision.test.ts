@@ -143,6 +143,98 @@ describe('symlinked catalogs', () => {
   })
 })
 
+describe('catalogs inside submodules', () => {
+  const kitCatalog = (strings: Record<string, unknown>) => ({
+    'Sources/Kit/Resources/Kit.xcstrings': catalog(strings),
+  })
+  const shareGap = { Share: { localizations: { en: unit('translated', 'Share') } } }
+  const copyGap = { Copy: { localizations: { en: unit('translated', 'Copy') } } }
+  const KIT = 'Vendor/Kit/Sources/Kit/Resources/Kit.xcstrings'
+
+  /** `kit/` with the backlog, and `app/` using it as a submodule on `main`. */
+  const withApp = (body: (app: string, kit: string) => void) =>
+    withTempDir((root) => {
+      const kit = join(root, 'kit')
+      const app = join(root, 'app')
+      initRepo(kit)
+      commit(kit, kitCatalog({ ...shareGap, Done: translated('en', 'de') }))
+      initRepo(app)
+      writeFiles(app, { 'App/Localizable.xcstrings': catalog({ Hello: translated('en', 'de') }) })
+      git(app, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', kit, 'Vendor/Kit')
+      commit(app, {}, 'add the kit')
+      git(app, 'checkout', '--quiet', '-b', 'feature')
+      body(app, kit)
+    })
+
+  it('does not blame a submodule backlog on a pull request that never touched it', () => {
+    withApp((app) => {
+      commit(app, { 'notes.txt': 'docs only' })
+      const result = run(app, { mode: 'ratchet', baseRef: 'main' })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.catalog, i.key, i.language])).toEqual([
+        [KIT, 'Share', 'de'],
+      ])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('blames only what a submodule bump brought in', () => {
+    withApp((app, kit) => {
+      const bumped = commit(kit, kitCatalog({ ...shareGap, ...copyGap, Done: translated('en', 'de') }))
+      const checkout = join(app, 'Vendor/Kit')
+      git(checkout, 'fetch', '--quiet', 'origin')
+      git(checkout, 'checkout', '--quiet', bumped)
+      commit(app, {}, 'bump the kit')
+
+      const result = run(app, { mode: 'ratchet', baseRef: 'main' })
+      expect(result.report.newIssues.map((i) => [i.key, i.language])).toEqual([['Copy', 'de']])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Share', 'de']])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('keeps gating, and says why, when the base commit of a submodule is not in the clone', () => {
+    withTempDir((root) => {
+      const kit = join(root, 'kit')
+      const app = join(root, 'app')
+      initRepo(kit)
+      const before = commit(kit, kitCatalog(shareGap))
+      commit(kit, kitCatalog({ ...shareGap, ...copyGap }))
+
+      // The submodule is a depth-1 clone of the kit's tip, as actions/checkout
+      // makes it, while the base still records the older commit.
+      initRepo(app)
+      git(root, 'clone', '--quiet', '--depth=1', `file://${kit}`, join(app, 'Vendor/Kit'))
+      const after = git(join(app, 'Vendor/Kit'), 'rev-parse', 'HEAD')
+      writeFiles(app, { 'App/Localizable.xcstrings': catalog({ Hello: translated('en', 'de') }) })
+      git(app, 'add', 'App')
+      git(app, 'update-index', '--add', '--cacheinfo', `160000,${before},Vendor/Kit`)
+      git(app, 'commit', '--quiet', '-m', 'base')
+      git(app, 'checkout', '--quiet', '-b', 'feature')
+      git(app, 'update-index', '--cacheinfo', `160000,${after},Vendor/Kit`)
+      git(app, 'commit', '--quiet', '-m', 'bump')
+
+      const offline = run(app, { mode: 'ratchet', baseRef: 'main' })
+      expect(offline.notices.join('\n')).toMatch(/submodule Vendor\/Kit: commit .* is not in this clone/)
+      // Nothing is waved through: every kit issue still counts against the bump.
+      expect(offline.report.newIssues.map((i) => i.key).sort()).toEqual(['Copy', 'Share'])
+
+      const fetched = run(app, { mode: 'ratchet', baseRef: 'main', allowFetch: true })
+      expect(fetched.report.newIssues.map((i) => i.key)).toEqual(['Copy'])
+      expect(fetched.report.preExisting.map((i) => i.key)).toEqual(['Share'])
+    })
+  })
+
+  it('still checks the submodule backlog in full mode', () => {
+    withApp((app) => {
+      commit(app, { 'notes.txt': 'docs only' })
+      const result = run(app, { mode: 'full', baseRef: 'main' })
+      expect(result.report.blocking.map((i) => i.key)).toEqual(['Share'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+})
+
 describe('Git LFS', () => {
   it('reads the base through the smudge filter, as a checkout does', () => {
     withTempDir((dir) => {

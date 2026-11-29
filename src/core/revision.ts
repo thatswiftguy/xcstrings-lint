@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import fastGlob from 'fast-glob'
 import { ALWAYS_IGNORED, ConfigError, pathGlobs, type ResolvedConfig } from './config.js'
@@ -163,19 +163,25 @@ export function isLfsPointer(content: Buffer): boolean {
   return content.subarray(0, LFS_POINTER.length).equals(LFS_POINTER)
 }
 
+export interface GitRevisionOptions extends RevisionOptions {
+  /** Fetch a submodule commit this clone does not have. On in CI, off locally. */
+  allowFetch?: boolean
+}
+
 export function gitRevisionFiles(
   revision: string,
   cwd: string,
-  options: RevisionOptions = {},
+  options: GitRevisionOptions = {},
 ): RevisionFiles {
   let index: Map<string, RevisionFile> | undefined
-  const files = (): Map<string, RevisionFile> => (index ??= indexRevision(revision, cwd))
+  const files = (): Map<string, RevisionFile> =>
+    (index ??= indexRevision(revision, cwd, options))
 
   return {
     label: revision,
     list: () => [...files().keys()],
     read: (path) => {
-      const file = files().get(path) ?? { path }
+      const file = files().get(path) ?? { dir: cwd, revision, path }
       let content: Buffer
       try {
         // --filters applies the smudge filter (Git LFS) and line-ending
@@ -184,8 +190,8 @@ export function gitRevisionFiles(
         // failed every pull request as "invalid JSON". `./` resolves the path
         // from `cwd`, as ls-tree lists it, rather than from the repository
         // root. No size cap: the working tree has none either.
-        content = execFileSync('git', ['cat-file', '--filters', `${revision}:./${file.path}`], {
-          cwd,
+        content = execFileSync('git', ['cat-file', '--filters', `${file.revision}:./${file.path}`], {
+          cwd: file.dir,
           maxBuffer: Infinity,
           stdio: ['ignore', 'pipe', 'pipe'],
         })
@@ -207,9 +213,13 @@ export function gitRevisionFiles(
 
 /** A file at a revision, and where its content is. */
 interface RevisionFile {
-  /** The path to read. For a symlink, where it leads rather than the link. */
+  /** Repository to read from: the checkout, or a submodule inside it. */
+  dir: string
+  /** Commit to read at. Inside a submodule, the one the base records for it. */
+  revision: string
+  /** Path to read, relative to `dir`. For a symlink, where it leads. */
   path: string
-  /** Set for a symlink: where it leads. */
+  /** Set for a symlink: where it leads, as a listed path. */
   target?: string
 }
 
@@ -222,22 +232,99 @@ interface TreeEntry {
 
 const SYMLINK_MODE = '120000'
 const MAX_LINK_HOPS = 8
+const MAX_SUBMODULE_DEPTH = 8
 
-function indexRevision(revision: string, cwd: string): Map<string, RevisionFile> {
-  const tree = listTree(revision, cwd)
+/**
+ * Every file at a revision, keyed by the path the working tree would have.
+ *
+ * `git ls-tree` lists a submodule as one entry, a commit, and none of its
+ * files -- while the working tree walk goes straight into a checked-out
+ * submodule and finds them. So every catalog in a submodule had no base
+ * counterpart, every issue in it read as new, and ratchet blocked unrelated
+ * pull requests on a vendored backlog. A checked-out submodule is therefore
+ * listed at the commit the base records for it, recursively.
+ */
+function indexRevision(
+  revision: string,
+  cwd: string,
+  options: GitRevisionOptions,
+): Map<string, RevisionFile> {
   const files = new Map<string, RevisionFile>()
-  for (const [path, entry] of tree) {
-    // A submodule is listed as a commit, not as its files.
-    if (entry.type !== 'blob') continue
-    if (entry.mode !== SYMLINK_MODE) {
-      files.set(path, { path })
-      continue
+
+  const visit = (dir: string, commit: string, prefix: string, depth: number): void => {
+    const tree = listTree(commit, dir)
+    for (const [path, entry] of tree) {
+      const listed = prefix + path
+      if (entry.type === 'commit') {
+        if (depth >= MAX_SUBMODULE_DEPTH) continue
+        const checkout = submoduleAt(dir, path, entry.object, listed, options)
+        if (checkout !== undefined) visit(checkout, entry.object, `${listed}/`, depth + 1)
+        continue
+      }
+      if (entry.type !== 'blob') continue
+      if (entry.mode !== SYMLINK_MODE) {
+        files.set(listed, { dir, revision: commit, path })
+        continue
+      }
+      const target = followLink(path, tree, dir)
+      if (target !== undefined) {
+        files.set(listed, { dir, revision: commit, path: target, target: prefix + target })
+      }
     }
-    const target = followLink(path, tree, cwd)
-    if (target !== undefined) files.set(path, { path: target, target })
   }
+
+  visit(cwd, revision, '', 0)
   return files
 }
+
+/**
+ * The checkout of a submodule, when it can be read at the commit the base
+ * records for it.
+ *
+ * An uninitialised submodule is an empty directory in the working tree too, so
+ * there is nothing to compare on either side. A commit this clone does not
+ * have -- actions/checkout fetches submodules at depth 1 -- is fetched when
+ * allowed. If it still cannot be had, the submodule is left out of the base:
+ * its catalogs then count as new and stay gated, which is the safe direction.
+ * Assuming they were unchanged would let a pull request that bumps the
+ * submodule to a worse commit through unnoticed.
+ */
+function submoduleAt(
+  dir: string,
+  path: string,
+  commit: string,
+  listed: string,
+  options: GitRevisionOptions,
+): string | undefined {
+  const checkout = join(dir, path)
+  if (!existsSync(join(checkout, '.git'))) return undefined
+  if (!hasCommit(checkout, commit) && options.allowFetch) fetchCommit(checkout, commit)
+  if (hasCommit(checkout, commit)) return checkout
+  options.onNotice?.(
+    `submodule ${listed}: commit ${commit.slice(0, 12)}, which the base records for it, is not in this ` +
+      'clone, so its catalogs are compared as if they were new. Fetch the submodule with its history ' +
+      '(fetch-depth: 0) for an exact comparison.',
+  )
+  return undefined
+}
+
+function hasCommit(cwd: string, commit: string): boolean {
+  return git(['cat-file', '-e', `${commit}^{commit}`], cwd) !== undefined
+}
+
+/**
+ * Fetch one commit by its id. In a shallow clone, just that commit; a full
+ * clone negotiates against what it has, transfers only what is missing, and
+ * stays a full clone.
+ */
+function fetchCommit(cwd: string, commit: string): void {
+  if (!COMMIT_ID.test(commit)) return
+  const shallow = git(['rev-parse', '--is-shallow-repository'], cwd) === 'true'
+  git(['fetch', '--no-tags', '--quiet', ...(shallow ? ['--depth=1'] : []), 'origin', commit], cwd)
+}
+
+/** A full or abbreviated commit id, SHA-1 or SHA-256. Never an option or a refspec. */
+const COMMIT_ID = /^[0-9a-f]{7,64}$/i
 
 /** Every entry of a revision's tree, by path relative to `cwd`. */
 function listTree(revision: string, cwd: string): Map<string, TreeEntry> {
