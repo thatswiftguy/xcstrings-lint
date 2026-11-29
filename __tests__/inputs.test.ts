@@ -71,19 +71,48 @@ describe('action inputs', () => {
 })
 
 describe('finding a base to compare against', () => {
+  const sha = (digit: string) => digit.repeat(40)
+
   it('prefers the pull request base branch', () => {
     expect(
-      detectBaseRef({ pullRequestBase: 'develop', environment: 'main', pushBefore: 'abc123' }),
-    ).toBe('develop')
+      detectBaseRef({
+        pullRequestBase: 'develop',
+        environment: 'main',
+        mergeGroupBase: 'refs/heads/release',
+        pushBefore: 'abc123',
+      }),
+    ).toEqual({ branch: 'develop' })
   })
 
   it('falls back to the environment, then to the previous push', () => {
-    expect(detectBaseRef({ environment: 'main', pushBefore: 'abc123' })).toBe('main')
-    expect(detectBaseRef({ pushBefore: 'abc123' })).toBe('abc123')
+    expect(detectBaseRef({ environment: 'main', pushBefore: 'abc123' })).toEqual({ branch: 'main' })
+    // A push compares against the commit it replaced, not against a branch.
+    expect(detectBaseRef({ pushBefore: 'abc123' })).toEqual({ commit: 'abc123' })
+  })
+
+  it('reads a merge group: the commit it was built on, and its branch as a fallback', () => {
+    // A required check in a repository with a merge queue has to run on
+    // merge_group too, and the payload has neither pull_request nor before.
+    expect(
+      detectBaseRef({ mergeGroupBase: 'refs/heads/main', mergeGroupBaseSha: sha('a') }),
+    ).toEqual({ branch: 'main', commit: sha('a') })
+    expect(detectBaseRef({ mergeGroupBase: 'refs/heads/main' })).toEqual({ branch: 'main' })
+    expect(detectBaseRef({ mergeGroupBaseSha: sha('a') })).toEqual({ commit: sha('a') })
+  })
+
+  it('prefers a merge group over a push', () => {
+    expect(
+      detectBaseRef({ mergeGroupBase: 'refs/heads/main', pushBefore: sha('b') }),
+    ).toEqual({ branch: 'main' })
   })
 
   it('ignores the all-zero sha a brand new branch pushes', () => {
     expect(detectBaseRef({ pushBefore: '0000000000000000000000000000000000000000' })).toBeUndefined()
+  })
+
+  it('ignores payload values that are not what they should be', () => {
+    expect(detectBaseRef({ pushBefore: 42, pullRequestBase: '', mergeGroupBaseSha: '--upload-pack=x' }))
+      .toBeUndefined()
   })
 
   it('returns nothing when the event offers nothing', () => {

@@ -337,7 +337,7 @@ function submoduleAt(
   if (!hasCommit(checkout, commit) && options.allowFetch) fetchCommit(checkout, commit)
   if (hasCommit(checkout, commit)) return checkout
   options.onNotice?.(
-    `submodule ${listed}: commit ${commit.slice(0, 12)}, which the base records for it, is not in this ` +
+    `submodule ${listed}: commit ${abbreviate(commit)}, which the base records for it, is not in this ` +
       'clone, so its catalogs are compared as if they were new. Fetch the submodule with its history ' +
       '(fetch-depth: 0) for an exact comparison.',
   )
@@ -440,10 +440,25 @@ function git(args: string[], cwd: string): string | undefined {
   }
 }
 
+/** What to compare the working tree against, as the triggering event describes it. */
+export interface BaseTarget {
+  /**
+   * A branch, compared through its merge base with HEAD: a pull request's or
+   * a merge group's base branch, e.g. `main`.
+   */
+  branch?: string | undefined
+  /**
+   * A commit to compare against directly, with no merge base: the commit a
+   * push replaced (`payload.before`), or the one a merge group was built on
+   * (`merge_group.base_sha`). Tried before `branch`, which is the fallback
+   * when this commit cannot be had.
+   */
+  commit?: string | undefined
+}
+
 export interface BaseRevisionOptions {
   cwd: string
-  /** Branch name, e.g. `main` -- typically GITHUB_BASE_REF. */
-  baseRef: string
+  base: BaseTarget
   /** Attempt a fetch when the ref is missing. On in CI, off locally. */
   allowFetch?: boolean
   onNotice?: ((message: string) => void) | undefined
@@ -462,32 +477,92 @@ export interface BaseResolution {
 /**
  * Resolve the revision to compare against.
  *
- * Prefers the merge base over the base tip: comparing against the tip
- * attributes everything that landed on the base branch since you branched to
- * your change, in both directions, which is exactly the unfair complaint this
- * comparison exists to avoid.
+ * A commit the event names is the comparison as it stands. A push compares
+ * against the commit it replaced -- after a force-push, a merge base would
+ * attribute the whole rewritten branch to the push -- and a merge group
+ * against the commit it was built on.
+ *
+ * A branch is compared through its merge base rather than its tip: comparing
+ * against the tip attributes everything that landed on the base branch since
+ * you branched to your change, in both directions, which is exactly the unfair
+ * complaint this comparison exists to avoid.
  */
 export function resolveBaseRevision(options: BaseRevisionOptions): BaseResolution {
-  const { cwd, baseRef, allowFetch = false, onNotice } = options
-  if (!baseRef) return { problem: 'no base branch to compare against' }
+  const { cwd, base, allowFetch = false, onNotice } = options
 
-  const candidates = [`origin/${baseRef}`, baseRef, `refs/remotes/origin/${baseRef}`]
+  if (base.commit) {
+    const commit = loadCommit(cwd, base.commit, allowFetch, onNotice)
+    if (commit) return { revision: commit }
+    if (!base.branch) {
+      // Not a branch, so neither "base branch" nor the fetch-depth hint fits:
+      // a commit a force-push replaced is on no branch any more, and no
+      // checkout depth brings it back.
+      return {
+        problem:
+          `could not load commit ${abbreviate(base.commit)} to compare against. On a push this ` +
+          'is the commit the branch was at before; after a force-push it may no longer exist.',
+      }
+    }
+    onNotice?.(
+      `could not load commit ${abbreviate(base.commit)}; comparing against the base branch ` +
+        `"${base.branch}" instead`,
+    )
+  }
+
+  if (!base.branch) return { problem: 'no base to compare against' }
+  return resolveBranch(cwd, base.branch, allowFetch, onNotice)
+}
+
+/** A commit by its id, fetching just that commit when the clone lacks it. */
+function loadCommit(
+  cwd: string,
+  commit: string,
+  allowFetch: boolean,
+  onNotice: BaseRevisionOptions['onNotice'],
+): string | undefined {
+  if (!COMMIT_ID.test(commit)) return undefined
+  const verify = (): string | undefined =>
+    git(['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], cwd) || undefined
+  let resolved = verify()
+  if (!resolved && allowFetch) {
+    onNotice?.(`commit ${abbreviate(commit)} is not in this clone; fetching it`)
+    fetchCommit(cwd, commit)
+    resolved = verify()
+  }
+  return resolved
+}
+
+function abbreviate(commit: string): string {
+  return commit.slice(0, 12)
+}
+
+function resolveBranch(
+  cwd: string,
+  branch: string,
+  allowFetch: boolean,
+  onNotice: BaseRevisionOptions['onNotice'],
+): BaseResolution {
+  // Branch names cannot start with a dash; one that does would reach git as
+  // an option.
+  if (branch.startsWith('-')) return { problem: `"${branch}" is not a branch name` }
+
+  const candidates = [`origin/${branch}`, branch, `refs/remotes/origin/${branch}`]
   const verify = (ref: string): boolean =>
     git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], cwd) !== undefined
 
   let resolved = candidates.find(verify)
 
   if (!resolved && allowFetch) {
-    onNotice?.(`base ref "${baseRef}" is not in this clone; fetching it`)
+    onNotice?.(`base branch "${branch}" is not in this clone; fetching it`)
     git(
-      ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`],
+      ['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
       cwd,
     )
     resolved = candidates.find(verify)
   }
 
   if (!resolved) {
-    return { problem: `could not resolve the base branch "${baseRef}".\n\n${FETCH_DEPTH_HINT}` }
+    return { problem: `could not resolve the base branch "${branch}".\n\n${FETCH_DEPTH_HINT}` }
   }
 
   const mergeBase = git(['merge-base', resolved, 'HEAD'], cwd)

@@ -9,6 +9,7 @@ import {
   gitRevisionFiles,
   resolveBaseRevision,
   sparseCheckoutExclusions,
+  type BaseTarget,
 } from './core/revision.js'
 import type { CatalogParseError, Issue } from './core/types.js'
 import type { ReportInput } from './report/model.js'
@@ -31,8 +32,13 @@ export interface LintOptions {
   mode?: Mode
   /** Minimum coverage percent per language. Not applied in ratchet mode. */
   threshold?: number
-  /** Base branch to compare against, e.g. `main`. */
+  /** Base branch to compare against, e.g. `main`. Shorthand for `base: { branch }`. */
   baseRef?: string | undefined
+  /**
+   * What to compare against, as the triggering event describes it -- see
+   * `detectBaseRef`. Takes precedence over `baseRef`.
+   */
+  base?: BaseTarget | undefined
   /** Allow a git fetch when the base ref is missing. On in CI, off locally. */
   allowFetch?: boolean
   onNotice?: ((message: string) => void) | undefined
@@ -150,11 +156,12 @@ function resolveBaseline(
   mode: Mode,
   sparse: Set<string> | undefined,
 ): Baseline | undefined {
-  if (!options.baseRef) {
+  const base = options.base ?? (options.baseRef ? { branch: options.baseRef } : undefined)
+  if (!base?.branch && !base?.commit) {
     if (mode === 'ratchet') {
       throw new BaseRefError(
-        'Ratchet mode needs a base branch to compare against, and none was supplied.\n\n' +
-          'Run this on `pull_request`, or use the default `mode: full`.',
+        'Ratchet mode needs a base to compare against, and this run has none.\n\n' +
+          'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.',
       )
     }
     return undefined
@@ -162,7 +169,7 @@ function resolveBaseline(
 
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
-    baseRef: options.baseRef,
+    base,
     allowFetch: options.allowFetch ?? false,
     ...(options.onNotice ? { onNotice: options.onNotice } : {}),
   })

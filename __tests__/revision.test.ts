@@ -1,8 +1,8 @@
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseConfig } from '../src/core/config.js'
+import { detectBaseRef } from '../src/action/inputs.js'
 import { gitRevisionFiles } from '../src/core/revision.js'
-import { exitCodeFor, lint } from '../src/lint.js'
+import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
 import {
   branchRepo,
   catalog,
@@ -39,6 +39,135 @@ const run = (cwd: string, options: Partial<Parameters<typeof lint>[0]> = {}) => 
 const gap = catalog({
   Hello: translated('en', 'de'),
   Bye: { localizations: { en: unit('translated', 'Bye') } },
+})
+
+const old = { old: { localizations: { en: unit('translated', 'Old') } } }
+const added = { added: { localizations: { en: unit('translated', 'Added') } } }
+const done = { done: { localizations: { en: unit('translated', 'Done'), de: unit('translated', 'Fertig') } } }
+
+describe('a push compares against the commit it replaced', () => {
+  /**
+   * An origin whose main went from `before` (an old gap) to a commit adding a
+   * new one, and a clone of it made the way actions/checkout makes one.
+   */
+  const withPush = (
+    clone: { depth?: number; forcePushed?: boolean },
+    body: (dir: string, before: string) => void,
+  ) =>
+    withTempDir((root) => {
+      const source = join(root, 'source')
+      const origin = join(root, 'origin.git')
+      initRepo(source)
+      let before = commit(source, { 'App/L.xcstrings': catalog({ ...done, ...old }) })
+      const pushed = commit(source, { 'App/L.xcstrings': catalog({ ...done, ...old, ...added }) })
+      git(root, 'clone', '--quiet', '--bare', source, origin)
+      if (clone.forcePushed) {
+        // Rewrite the pushed commit and force-push over it. The next push
+        // event's `before` is then on no branch at all -- but still fetchable
+        // by id, as GitHub serves it.
+        before = pushed
+        git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        git(source, 'commit', '--quiet', '--amend', '-m', 'rewritten')
+        git(source, 'push', '--quiet', '--force', origin, 'main')
+      }
+      const dir = join(root, 'clone')
+      const depth = clone.depth ? [`--depth=${clone.depth}`] : []
+      git(root, 'clone', '--quiet', ...depth, `file://${origin}`, dir)
+      body(dir, before)
+    })
+
+  it('fetches that commit into a shallow clone and compares against it', () => {
+    withPush({ depth: 1 }, (dir, before) => {
+      // The default checkout has only the pushed commit.
+      expect(() => git(dir, 'cat-file', '-e', `${before}^{commit}`)).toThrow()
+      const result = run(dir, { mode: 'ratchet', base: { commit: before }, allowFetch: true })
+      expect(result.report.comparedToBase).toBe(true)
+      expect(result.report.blocking.map((i) => i.key)).toEqual(['added'])
+      expect(result.report.preExisting.map((i) => i.key)).toEqual(['old'])
+      // No merge base to find, so no shallow-clone advice either.
+      expect(result.notices.join('\n')).not.toMatch(/fetch-depth|merge base/)
+    })
+  })
+
+  it('compares against a force-pushed-away commit when the remote still serves it', () => {
+    withPush({ forcePushed: true }, (dir, before) => {
+      expect(() => git(dir, 'cat-file', '-e', `${before}^{commit}`)).toThrow()
+      const result = run(dir, { mode: 'ratchet', base: { commit: before }, allowFetch: true })
+      expect(result.report.comparedToBase).toBe(true)
+      expect(result.report.newIssues).toEqual([])
+    })
+  })
+
+  it('says the commit is gone, not that the checkout is too shallow, when it cannot be had', () => {
+    withPush({}, (dir) => {
+      const gone = 'f'.repeat(40)
+      let thrown: unknown
+      try {
+        run(dir, { mode: 'ratchet', base: { commit: gone }, allowFetch: true })
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(BaseRefError)
+      const message = (thrown as BaseRefError).message
+      expect(message).toMatch(/could not load commit ffffffffffff/)
+      expect(message).not.toMatch(/fetch-depth|base branch/)
+
+      // Full mode still checks everything; it just cannot mark what is new.
+      const full = run(dir, { mode: 'full', base: { commit: gone }, allowFetch: true })
+      expect(full.report.comparedToBase).toBe(false)
+      expect(full.notices.join('\n')).toMatch(/could not load commit/)
+    })
+  })
+})
+
+describe('a merge group compares against the commit it was built on', () => {
+  const event = (dir: string) =>
+    detectBaseRef({
+      mergeGroupBase: 'refs/heads/main',
+      mergeGroupBaseSha: git(dir, 'rev-parse', 'main'),
+    })
+
+  /** main with a backlog, and a merge queue branch on top of it. */
+  const withQueue = (head: Record<string, unknown>, body: (dir: string) => void) =>
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, { 'App/L.xcstrings': catalog({ ...done, ...old }) })
+      git(dir, 'checkout', '--quiet', '-b', 'gh-readonly-queue/main/pr-7-0123456')
+      commit(dir, { 'App/L.xcstrings': catalog({ ...done, ...old, ...head }) })
+      body(dir)
+    })
+
+  it('passes a clean queue entry in ratchet mode', () => {
+    withQueue({ fresh: translated('en', 'de') }, (dir) => {
+      const result = run(dir, { mode: 'ratchet', base: event(dir) })
+      expect(result.report.preExisting.map((i) => i.key)).toEqual(['old'])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('blocks a queue entry that adds a gap', () => {
+    withQueue(added, (dir) => {
+      const result = run(dir, { mode: 'ratchet', base: event(dir) })
+      expect(result.report.newIssues.map((i) => i.key)).toEqual(['added'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('falls back to the branch when the commit cannot be loaded', () => {
+    withQueue(added, (dir) => {
+      const result = run(dir, { mode: 'ratchet', base: { branch: 'main', commit: 'e'.repeat(40) } })
+      expect(result.report.newIssues.map((i) => i.key)).toEqual(['added'])
+      expect(result.notices.join('\n')).toMatch(/comparing against the base branch "main" instead/)
+    })
+  })
+
+  it('still refuses ratchet mode on an event with no base at all', () => {
+    withQueue(added, (dir) => {
+      expect(() => run(dir, { mode: 'ratchet', base: detectBaseRef({}) })).toThrowError(
+        /`pull_request`, `merge_group` or `push`/,
+      )
+    })
+  })
 })
 
 describe('symlinked catalogs', () => {
