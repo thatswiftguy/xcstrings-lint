@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action/run.js'
 import { ConfigError } from '../src/core/config.js'
+import { CatalogParseError } from '../src/core/types.js'
 import { COMMENT_MARKER, isOurComment } from '../src/report/comment.js'
 import { fixturePath } from './helpers.js'
 import {
@@ -133,6 +134,21 @@ describe('exit codes', () => {
       expect(await runAction(rt)).toBe(2)
       expect(seen.failed.join('\n')).toMatch(/Ratchet mode/)
     })
+  })
+
+  it('2 when a parse error escapes the scan instead of being collected', async () => {
+    // Every parse error is meant to land in parseErrors, but one thrown out of
+    // lint() is still a file that could not be read, not a bug: it must not
+    // fall through to the crash path and exit 1 with "a bug in xcstrings-lint".
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    rt.lint = () => {
+      throw new CatalogParseError('App/L.xcstrings', 'invalid JSON at line 2, column 1', 2, 1)
+    }
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.failed).toEqual(['App/L.xcstrings: invalid JSON at line 2, column 1'])
+    expect(seen.comments[0]).toContain('could not run')
+    expect(seen.comments[0]).not.toContain('failed unexpectedly')
+    expect(seen.outputs.passed).toBe('false')
   })
 
   it('1 for an unexpected crash, with the stack in the log', async () => {
