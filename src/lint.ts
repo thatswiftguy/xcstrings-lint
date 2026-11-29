@@ -25,6 +25,14 @@ import type { ReportInput } from './report/model.js'
  */
 export type Mode = 'full' | 'ratchet'
 
+/**
+ * What a warning from `lint()` is about. A `comparison` warning qualifies the
+ * new/pre-existing split, so a report says it beside that split; a
+ * `threshold` one does not, and saying it there called an exact comparison
+ * approximate.
+ */
+export type WarningTopic = 'comparison' | 'threshold'
+
 export interface LintOptions {
   cwd: string
   /** Config file path. Relative paths resolve against `cwd`, not the process. */
@@ -46,9 +54,10 @@ export interface LintOptions {
   onNotice?: ((message: string) => void) | undefined
   /**
    * For something the reader should see, not just find in the log: a base
-   * comparison that is only approximate. Falls back to `onNotice`.
+   * comparison that is only approximate, or a threshold the mode does not
+   * apply. `topic` says which. Falls back to `onNotice`.
    */
-  onWarning?: ((message: string) => void) | undefined
+  onWarning?: ((message: string, topic: WarningTopic) => void) | undefined
   /** Injected for tests; defaults to loading from disk. */
   config?: ResolvedConfig | undefined
 }
@@ -122,10 +131,10 @@ export function lint(options: LintOptions): LintResult {
   // expects and does not get, so say so where the run is read. 100 is the
   // action's default, which nobody had to write.
   if (mode === 'ratchet' && threshold !== 100) {
-    const warn = options.onWarning ?? options.onNotice
-    warn?.(
+    warnAbout(options)(
       `threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
         'issues. Use mode: full to gate on coverage.',
+      'threshold',
     )
   }
 
@@ -160,6 +169,14 @@ export function lint(options: LintOptions): LintResult {
 interface Baseline {
   label: string
   scan: ReturnType<typeof scan>
+}
+
+/** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
+function warnAbout(options: LintOptions): (message: string, topic: WarningTopic) => void {
+  return (message, topic) => {
+    if (options.onWarning) options.onWarning(message, topic)
+    else options.onNotice?.(message)
+  }
 }
 
 /** A file the scan reads as (part of) a catalog, rather than skipping. */
@@ -373,12 +390,14 @@ function resolveBaseline(
     return undefined
   }
 
+  const warn = warnAbout(options)
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
     base,
     allowFetch: options.allowFetch ?? false,
     onNotice: options.onNotice,
-    onWarning: options.onWarning ?? options.onNotice,
+    // All it warns about is a comparison that is only approximate.
+    onWarning: (message) => warn(message, 'comparison'),
   })
 
   const unavailable = (why: string | undefined): undefined => {

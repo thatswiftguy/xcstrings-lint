@@ -617,3 +617,30 @@ describe('annotations', () => {
     )
   })
 })
+
+describe('a threshold in ratchet mode', () => {
+  const strings = catalog({
+    ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+    old_gap: { localizations: { en: unit('translated', 'Old') } },
+  })
+
+  it('warns that it is not applied, without calling the comparison approximate', async () => {
+    // Regression: the warning went through the hook that carries the base
+    // caveats, so the comment and the summary printed "Approximate
+    // comparison: threshold 90% is not applied" over an exact comparison.
+    await withRepo({ 'App/L.xcstrings': strings }, { 'App/L.xcstrings': strings }, async (dir) => {
+      const { rt, seen } = fakeRuntime({
+        cwd: dir,
+        inputs: { mode: 'ratchet', threshold: '90' },
+        baseRef: 'main',
+      })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message)).toEqual([
+        expect.stringMatching(/^threshold 90% is not applied in ratchet mode/),
+      ])
+      for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+        expect(surface).not.toContain('Approximate comparison')
+      }
+    })
+  })
+})
