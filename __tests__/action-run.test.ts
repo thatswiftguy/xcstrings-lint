@@ -68,8 +68,15 @@ describe('exit codes', () => {
       { 'App/L.xcstrings': '{ not json' },
       { 'App/L.xcstrings': translated },
       async (dir) => {
-        const { rt } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
         expect(await runAction(rt)).toBe(2)
+        // The copy here parses; every surface has to say the broken one is
+        // the base's, and none may point at a line of this one.
+        const [annotation] = seen.errors.filter((e) => e.properties?.title === 'Unreadable catalog')
+        expect(annotation?.properties).toEqual({ title: 'Unreadable catalog', file: 'App/L.xcstrings' })
+        for (const text of [annotation?.message, seen.summaries[0], seen.comments[0]]) {
+          expect(text).toMatch(/unreadable at [0-9a-f]{40}, the base this change is compared against/)
+        }
       },
     )
   })
