@@ -46,11 +46,16 @@ jobs:
       - name: Rebuild
         run: npm run build
 
+      # `git status`, not `git diff`: diff only compares files git already
+      # tracks, and a new file the build writes is drift too. ncc emits a
+      # separate chunk for every dynamic import(), and a bundle whose chunk
+      # was never committed crashes with ERR_MODULE_NOT_FOUND.
       - name: Check for drift
         run: |
-          if ! git diff --quiet --exit-code dist/; then
-            echo "::error::dist/ is out of date. Run 'npm run build' and commit the result."
-            git diff --stat dist/
+          changes="$(git status --porcelain --untracked-files=all -- dist/)"
+          if [ -n "$changes" ]; then
+            echo "::error::dist/ is out of date. Run 'npm run build' and commit everything it writes to dist/, new files included."
+            echo "$changes"
             exit 1
           fi
           echo "dist/ matches src/"

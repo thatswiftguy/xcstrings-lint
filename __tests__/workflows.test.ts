@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -294,6 +295,78 @@ describe('the release workflow', () => {
     expect(repo.release('v2.1.1')).toContain('--latest=false')
     expect(repo.major('v2')).toBe('2.1.1')
     expect(repo.major('v3')).toBe('3.0.0')
+  })
+})
+
+describe('the dist/ drift guards', () => {
+  /** A repository whose committed dist/ is what the build writes. */
+  function builtRepo() {
+    const home = sandbox()
+    const work = join(home, 'work')
+    git(home, home, 'init', '-q', '--initial-branch=main', work)
+    copyFileSync(join(root, '.gitattributes'), join(work, '.gitattributes'))
+    mkdirSync(join(work, 'dist'))
+    writeFileSync(join(work, 'dist', 'index.js'), 'export {}\n')
+    writeFileSync(join(work, 'dist', 'licenses.txt'), 'MIT\n')
+    git(work, home, 'add', '-A')
+    git(work, home, 'commit', '-q', '-m', 'dist')
+    return { home, work, bin: join(home, 'bin') }
+  }
+
+  // ncc writes a separate chunk for a dynamic import(). Forgetting to commit
+  // it ships a bundle that crashes with ERR_MODULE_NOT_FOUND.
+  const chunk = (work: string) => writeFileSync(join(work, 'dist', '701.index.js'), 'export {}\n')
+
+  describe('test.yml', () => {
+    const check = (repo: ReturnType<typeof builtRepo>) =>
+      runStep('test.yml', 'dist', 'Check for drift', { cwd: repo.work, home: repo.home })
+
+    it('passes when dist/ is what the build writes', () => {
+      expect(check(builtRepo()).status).toBe(0)
+    })
+
+    it('fails when the build writes a file that was never committed', () => {
+      const repo = builtRepo()
+      chunk(repo.work)
+      const result = check(repo)
+      expect(result.status).not.toBe(0)
+      expect(result.output).toContain('dist/701.index.js')
+    })
+
+    it('fails when a committed file changed', () => {
+      const repo = builtRepo()
+      writeFileSync(join(repo.work, 'dist', 'index.js'), 'export const changed = 1\n')
+      const result = check(repo)
+      expect(result.status).not.toBe(0)
+      expect(result.output).toContain('dist/index.js')
+    })
+  })
+
+  describe('release.yml', () => {
+    const release = (repo: ReturnType<typeof builtRepo>, build: string) => {
+      stub(repo.bin, 'npm', `[ "$1 $2" = "run build" ] || exit 2\n${build}`)
+      return runStep('release.yml', 'release', 'Refuse to release a stale dist', {
+        cwd: repo.work,
+        home: repo.home,
+        bin: repo.bin,
+      })
+    }
+
+    it('releases when the build reproduces the committed dist/', () => {
+      expect(release(builtRepo(), 'true').status).toBe(0)
+    })
+
+    it('refuses when the build writes a file the tagged commit lacks', () => {
+      const result = release(builtRepo(), "echo 'export {}' > dist/701.index.js")
+      expect(result.status).not.toBe(0)
+      expect(result.output).toContain('dist/701.index.js')
+    })
+
+    it('refuses when the build changes a committed file', () => {
+      const result = release(builtRepo(), "echo 'export const changed = 1' > dist/index.js")
+      expect(result.status).not.toBe(0)
+      expect(result.output).toContain('dist/index.js')
+    })
   })
 })
 

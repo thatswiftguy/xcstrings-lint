@@ -24,11 +24,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+      # Same check as test.yml: new files the build writes count as drift.
       - name: Refuse to release a stale dist
         run: |
           npm run build
-          git diff --quiet --exit-code dist/ \
-            || { echo "::error::dist/ is out of date at the tagged commit"; exit 1; }
+          changes="$(git status --porcelain --untracked-files=all -- dist/)"
+          if [ -n "$changes" ]; then
+            echo "::error::dist/ is out of date at the tagged commit"
+            echo "$changes"
+            exit 1
+          fi
 
       - name: Check the tag matches package.json
         run: |
