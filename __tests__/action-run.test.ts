@@ -306,6 +306,55 @@ describe('outputs and surfaces on a completed run', () => {
     expect(seen.summaries).toHaveLength(1)
     expect(seen.summaries[0]).toContain('xcstrings-lint — failed')
   })
+
+  describe('the line that ends a passing run', () => {
+    const passingLine = (seen: Recorded) => seen.infos.filter((line) => /localization issues/.test(line))
+
+    it('says there are no issues only when there are none', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+      expect(await runAction(rt)).toBe(0)
+      expect(passingLine(seen)).toEqual(['No localization issues across 1 file.'])
+    })
+
+    it('counts the warnings a full run passed over', async () => {
+      // Regression: it said "No localization issues" above a summary of warnings.
+      const review = catalog({
+        greeting: { localizations: { en: unit('translated', 'Hi'), de: unit('needs_review', 'Hallo') } },
+      })
+      await withProject({ 'App/L.xcstrings': review }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(0)
+        expect(passingLine(seen)).toEqual([
+          'No blocking localization issues across 1 file; 1 warning — see the job summary.',
+        ])
+      })
+    })
+
+    it('names the backlog and the new warnings a ratchet run passed over', async () => {
+      // Regression: a ratchet run over a backlog of errors logged "No
+      // localization issues", which the comment beside it contradicted.
+      const strings = (extra: Record<string, unknown>) =>
+        catalog({
+          ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+          old_gap: { localizations: { en: unit('translated', 'Old') } },
+          ...extra,
+        })
+      const review = {
+        z_review: { localizations: { en: unit('translated', 'Later'), de: unit('needs_review', 'Später') } },
+      }
+      await withRepo(
+        { 'App/L.xcstrings': strings({}) },
+        { 'App/L.xcstrings': strings(review) },
+        async (dir) => {
+          const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+          expect(await runAction(rt)).toBe(0)
+          expect(passingLine(seen)).toEqual([
+            'No new blocking localization issues across 1 file: 1 pre-existing, 1 new warning — see the job summary.',
+          ])
+        },
+      )
+    })
+  })
 })
 
 describe('annotations', () => {

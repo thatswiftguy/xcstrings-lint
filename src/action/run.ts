@@ -13,7 +13,7 @@ import {
   unreadableFiles,
   type RunProblem,
 } from '../report/could-not-run.js'
-import { warningIssues, type ReportInput } from '../report/model.js'
+import { newWarningCount, pluralise, warningIssues, type ReportInput } from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
 import { readCommentInstance, stampInstance, type CommentInstance } from './comment-instance.js'
 import { readInputs, type ActionInputs } from './inputs.js'
@@ -135,7 +135,7 @@ function conclude(
   failing: boolean,
 ): ExitCode {
   if (!failing) {
-    rt.info(`No localization issues across ${report.filesScanned} file(s).`)
+    rt.info(passingLine(report))
     return 0
   }
 
@@ -146,6 +146,30 @@ function conclude(
   }
   rt.warning(`${summary} (fail: false, not blocking)`)
   return 0
+}
+
+/**
+ * The log's verdict on a run that passed.
+ *
+ * It said "No localization issues" on every pass, including a ratchet run over
+ * a backlog of errors and a run with warnings -- the log contradicting the
+ * comment and the summary beside it. A pass means nothing blocks; what it
+ * passed over is counted, as the comment counts it.
+ */
+function passingLine(report: ReportInput): string {
+  const files = pluralise(report.filesScanned, 'file')
+  // Nothing blocks on a pass, so everything found is in here.
+  const passedOver = report.nonBlocking.length
+  if (passedOver === 0) return `No localization issues across ${files}.`
+  if (report.mode === 'ratchet' && report.comparedToBase) {
+    const fresh = newWarningCount(report)
+    const parts = [
+      ...(report.preExisting.length > 0 ? [`${report.preExisting.length} pre-existing`] : []),
+      ...(fresh > 0 ? [pluralise(fresh, 'new warning')] : []),
+    ]
+    return `No new blocking localization issues across ${files}: ${parts.join(', ')} — see the job summary.`
+  }
+  return `No blocking localization issues across ${files}; ${pluralise(passedOver, 'warning')} — see the job summary.`
 }
 
 /**
