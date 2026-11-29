@@ -5,11 +5,11 @@ import type { Rule } from './rule.js'
 /**
  * The same key declared twice in one file.
  *
- * Both formats resolve this silently -- JSON is last-wins and so is a legacy
- * table -- which is precisely what makes it worth reporting. Whatever the first
- * declaration said has already been discarded, and nothing in Xcode will tell
- * you. It usually happens on a bad merge, and the string that lost is normally
- * the one somebody just translated.
+ * Both formats resolve this silently -- a String Catalog keeps the first
+ * declaration, a legacy table the last -- which is precisely what makes it
+ * worth reporting. Whatever the other declaration said has already been
+ * discarded, and nothing in Xcode will tell you. It usually happens on a bad
+ * merge, and the string that lost is normally the one somebody just translated.
  */
 export const duplicateKeyRule: Rule = {
   name: 'duplicate-keys',
@@ -20,14 +20,16 @@ export const duplicateKeyRule: Rule = {
       if (ignoresKey(duplicate.key)) continue
 
       const where = duplicate.language ? `${duplicate.language}: ` : ''
+      const what = duplicate.path === undefined ? '' : ` (${duplicate.path})`
+      const discarded = duplicate.kept === 'first' ? duplicate.loc : duplicate.firstLoc
       report({
         class: 'duplicateKey',
         key: duplicate.key,
         ...(duplicate.language === undefined ? {} : { language: duplicate.language }),
         loc: duplicate.loc,
         message:
-          `${where}"${duplicate.key}" is declared more than once; ` +
-          `the declaration on line ${duplicate.firstLoc.line} is silently discarded`,
+          `${where}"${duplicate.key}"${what} is declared more than once; ` +
+          `the declaration on line ${discarded.line} is silently discarded`,
         detail: `first declared at ${duplicate.firstLoc.file}:${duplicate.firstLoc.line}`,
       })
     }

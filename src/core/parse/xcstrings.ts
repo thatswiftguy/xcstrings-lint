@@ -80,10 +80,11 @@ function readCatalog(filePath: string, raw: string): Catalog {
     throw new CatalogParseError(filePath, '"strings" must be a JSON object', at(stringsNode.offset).line)
   }
 
-  // Insertion-ordered, and keyed so a redeclaration replaces rather than
-  // appends. JSON is last-wins, so two `"app.title"` blocks are one entry as
-  // far as Xcode is concerned -- appending both would double-count the key in
-  // every coverage figure. The redeclaration is recorded instead.
+  // Insertion-ordered, and keyed so a redeclaration is one entry, not two --
+  // appending both would double-count the key in every coverage figure. Xcode
+  // keeps the *first* declaration (xcstringstool, JSONDecoder and
+  // JSONSerialization all do; only JSON.parse keeps the last), so that is the
+  // one checked, and the redeclaration is recorded as what gets thrown away.
   const byKey = new Map<string, CatalogEntry>()
   const duplicateKeys: DuplicateKey[] = []
   const languages = new Set<string>()
@@ -103,9 +104,13 @@ function readCatalog(filePath: string, raw: string): Catalog {
 
     const loc = at(prop.keyNode.offset)
     const previous = byKey.get(prop.key)
-    if (previous) duplicateKeys.push({ key: prop.key, loc, firstLoc: previous.loc })
+    if (previous) {
+      duplicateKeys.push({ key: prop.key, loc, firstLoc: previous.loc, kept: 'first' })
+      continue
+    }
 
-    byKey.set(prop.key, parseEntry(prop.value, loc, { key: prop.key, at, fail }))
+    const reader = { key: prop.key, at, fail, duplicates: duplicateKeys }
+    byKey.set(prop.key, parseEntry(prop.value, loc, reader))
   }
 
   const entries = [...byKey.values()]
@@ -129,18 +134,26 @@ function readCatalog(filePath: string, raw: string): Catalog {
 interface EntryReader {
   /** The entry being read, for messages. */
   key: string
+  /** The localization being read, once inside one. */
+  language?: string
   at: (offset: number) => SourceLocation
   fail: (offset: number, message: string) => never
+  /** The catalog's `duplicateKeys`, where repeated names below the key go too. */
+  duplicates: DuplicateKey[]
 }
 
 function parseEntry(node: Node, keyLoc: SourceLocation, r: EntryReader): CatalogEntry {
+  noteRepeats(node, '', r)
   const localizationsNode = propValue(node, 'localizations')
+  noteRepeats(localizationsNode, 'localizations', r)
   const localizations = dictionary<Localization>()
 
-  for (const prop of objectProps(localizationsNode)) {
+  for (const prop of uniqueProps(localizationsNode)) {
     if (prop.key === '') continue
     const path = `localizations.${prop.key}`
-    localizations[prop.key] = parseLocalization(objectAt(prop, path, r), locOf(prop, r), r, path)
+    const value = objectAt(prop, path, r)
+    const inLanguage = { ...r, language: prop.key }
+    localizations[prop.key] = parseLocalization(value, locOf(prop, r), inLanguage, path)
   }
 
   const comment = stringProp(node, 'comment')
@@ -171,8 +184,9 @@ function parseLocalization(
   // string here, and its substitution branches must not pass for one.
   if (!saysSomething(node)) return base
 
+  noteRepeats(substitutionsNode, `${path}.substitutions`, r)
   const substitutions = dictionary<Substitution>()
-  for (const prop of objectProps(substitutionsNode)) {
+  for (const prop of uniqueProps(substitutionsNode)) {
     if (prop.key === '') continue
     const subPath = `${path}.substitutions.${prop.key}`
     const subNode = objectAt(prop, subPath, r)
@@ -194,9 +208,11 @@ function parseValueNode(
   path: string,
 ): ValueNode {
   const result: ValueNode = { loc }
+  noteRepeats(node, path, r)
 
   const unitNode = propValue(node, 'stringUnit')
   if (unitNode && unitNode.type === 'object') {
+    noteRepeats(unitNode, `${path}.stringUnit`, r)
     result.unit = parseStringUnit(unitNode)
     result.loc = r.at(unitNode.offset)
   }
@@ -205,17 +221,21 @@ function parseValueNode(
   // default glob picks up, read as untranslated in every language.
   const setNode = propValue(node, 'stringSet')
   if (setNode && setNode.type === 'object') {
+    noteRepeats(setNode, `${path}.stringSet`, r)
     result.set = parseStringSet(setNode, r.at)
     result.loc = r.at(setNode.offset)
   }
 
   const variationsNode = propValue(node, 'variations')
+  noteRepeats(variationsNode, `${path}.variations`, r)
   const groups: VariationNode[] = []
-  for (const prop of objectProps(variationsNode)) {
+  for (const prop of uniqueProps(variationsNode)) {
     if (!VARIATION_KINDS.has(prop.key)) continue
     const groupPath = `${path}.variations.${prop.key}`
+    const groupNode = objectAt(prop, groupPath, r)
+    noteRepeats(groupNode, groupPath, r)
     const branches = dictionary<ValueNode>()
-    for (const branchProp of objectProps(objectAt(prop, groupPath, r))) {
+    for (const branchProp of uniqueProps(groupNode)) {
       if (branchProp.key === '') continue
       const branchPath = `${groupPath}.${branchProp.key}`
       const branchNode = objectAt(branchProp, branchPath, r)
@@ -335,13 +355,54 @@ function objectProps(node: Node | undefined): ObjectProp[] {
   return out
 }
 
+/**
+ * The first property of each name, which is the one Xcode reads.
+ * `noteRepeats` is what reports the rest.
+ */
+function uniqueProps(node: Node | undefined): ObjectProp[] {
+  const seen = new Set<string>()
+  return objectProps(node).filter((prop) => !seen.has(prop.key) && seen.add(prop.key))
+}
+
 function propValue(node: Node | undefined, name: string): Node | undefined {
-  // Last-wins on duplicate keys, matching JSON.parse.
-  let found: Node | undefined
+  // First-wins on duplicate keys, matching xcstringstool -- not JSON.parse.
+  return objectProps(node).find((prop) => prop.key === name)?.value
+}
+
+const NOT_SHIPPED = new Set(['comment', 'isCommentAutoGenerated'])
+
+/**
+ * Record every name declared twice in one object below an entry: a second
+ * `"de"` block, a second plural `"one"`, a second `"value"`.
+ *
+ * Xcode keeps the first and silently drops the rest, so a merge that left an
+ * empty German block ahead of the translated one ships an empty string while
+ * the linter -- which read the last copy -- said 100%. Only the entry key
+ * itself used to be checked.
+ *
+ * @param path where `node` is, relative to the entry: `''` for the entry
+ */
+function noteRepeats(node: Node | undefined, path: string, r: EntryReader): void {
+  const first = new Map<string, ObjectProp>()
   for (const prop of objectProps(node)) {
-    if (prop.key === name) found = prop.value
+    // Comments never ship, so two of them cost nothing worth blocking on.
+    if (NOT_SHIPPED.has(prop.key)) continue
+    const earlier = first.get(prop.key)
+    if (!earlier) {
+      first.set(prop.key, prop)
+      continue
+    }
+    // A repeated language block belongs to that language.
+    const language = r.language ?? (path === 'localizations' ? prop.key : undefined)
+    r.duplicates.push({
+      key: r.key,
+      loc: locOf(prop, r),
+      firstLoc: locOf(earlier, r),
+      ...(language === undefined ? {} : { language }),
+      path: path === '' ? prop.key : `${path}.${prop.key}`,
+      kept: 'first',
+    })
   }
-  return found
 }
 
 function stringProp(node: Node | undefined, name: string): string | undefined {

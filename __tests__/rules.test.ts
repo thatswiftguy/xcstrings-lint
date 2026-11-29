@@ -30,11 +30,13 @@ describe('duplicate keys', () => {
     "app.title":{"localizations":{"en":{"stringUnit":{"state":"translated","value":"Second"}},"de":{"stringUnit":{"state":"translated","value":"Zweit"}}}}
   }}`
 
-  it('collapses the redeclaration into one entry, JSON last-wins', () => {
+  it('collapses the redeclaration into one entry, first-wins as Xcode reads it', () => {
+    // xcstringstool, JSONDecoder and JSONSerialization all keep the first
+    // copy; only JSON.parse keeps the last, which is not what ships.
     const catalog = parseXcstrings('App/L.xcstrings', duplicated)
     expect(catalog.entries.map((e) => e.key)).toEqual(['app.title', 'other'])
     const title = catalog.entries.find((e) => e.key === 'app.title')!
-    expect(title.localizations.en!.unit!.value).toBe('Second')
+    expect(title.localizations.en!.unit!.value).toBe('First')
   })
 
   it('records where both declarations are', () => {
@@ -50,7 +52,19 @@ describe('duplicate keys', () => {
     expect(issue!.class).toBe('duplicateKey')
     expect(issue!.severity).toBe('error')
     expect(issue!.message).toMatch(/declared more than once/)
-    expect(issue!.message).toMatch(/silently discarded/)
+    // Xcode keeps line 2, so the copy on line 4 is the one that is lost.
+    expect(issue!.message).toMatch(/the declaration on line 4 is silently discarded/)
+  })
+
+  it('names the earlier line as discarded in a legacy table, which keeps the last', () => {
+    const catalogs = legacy({
+      'App/en.lproj/L.strings': '"a" = "One";\n"a" = "Two";\n',
+      'App/de.lproj/L.strings': '"a" = "Eins";\n',
+    })
+    // `plutil -p` on that table prints "a" => "Two".
+    expect(catalogs[0]!.entries[0]!.localizations.en!.unit!.value).toBe('Two')
+    const issue = issuesOf(catalogs).find((i) => i.class === 'duplicateKey')!
+    expect(issue.message).toMatch(/the declaration on line 1 is silently discarded/)
   })
 
   it('says nothing about a well-formed catalog', () => {

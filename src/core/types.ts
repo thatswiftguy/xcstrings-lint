@@ -116,9 +116,10 @@ export type CatalogFormat = 'xcstrings' | 'strings' | 'stringsdict'
  * The same key declared twice in one file.
  *
  * Recorded at parse time rather than derived later, because both formats
- * resolve a redeclaration by silently keeping one of them -- JSON is last-wins,
- * and so is a legacy table. By the time the analyzer sees the catalog the
- * evidence is gone, so the parser has to hand it over.
+ * resolve a redeclaration by silently keeping one of them -- a String Catalog
+ * the first (as xcstringstool does), a legacy table the last (as
+ * CoreFoundation does). By the time the analyzer sees the catalog the evidence
+ * is gone, so the parser has to hand it over.
  */
 export interface DuplicateKey {
   key: string
@@ -126,8 +127,19 @@ export interface DuplicateKey {
   loc: SourceLocation
   /** Where the key was first declared. */
   firstLoc: SourceLocation
-  /** The language whose file holds it. Only set for legacy tables. */
+  /**
+   * The language whose file holds it, for legacy tables; for a String Catalog,
+   * the localization the repeated name is inside, if any.
+   */
   language?: LanguageCode
+  /** Which declaration the build keeps. Absent means `last`. */
+  kept?: 'first' | 'last'
+  /**
+   * For a String Catalog name repeated below the key rather than the key
+   * itself, where it is relative to the entry: `localizations.de`,
+   * `localizations.de.stringUnit.value`.
+   */
+  path?: string
 }
 
 export interface Catalog {

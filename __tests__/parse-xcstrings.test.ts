@@ -355,8 +355,8 @@ describe('shapes xcstringstool refuses to compile', () => {
     expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld' }) })).toEqual([
       ['empty', 'de', 'error', undefined],
     ])
-    const emptyBranch = plural({ one: {}, other: unit('%arg') })
-    expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld', ...emptyBranch }) })).toEqual([
+    const emptyBranch = { formatSpecifier: 'lld', ...plural({ one: {}, other: unit('%arg') }) }
+    expect(issuesOf({ en: source, de: withSub(emptyBranch) })).toEqual([
       ['empty', 'de', 'error', 'plural.one'],
     ])
   })
@@ -410,6 +410,103 @@ describe('shapes xcstringstool refuses to compile', () => {
     expect(issuesOf({ en: unit('Items'), de: { variations: {} } })).toEqual([
       ['missing', 'de', 'error', undefined],
     ])
+  })
+})
+
+describe('names declared twice', () => {
+  // JSON leaves duplicate names undefined. xcstringstool -- what the build
+  // runs -- keeps the first copy at every level, as do JSONDecoder and
+  // JSONSerialization. Each catalog is written out by hand, since
+  // JSON.stringify cannot repeat a name.
+  const unit = (value: string, state = 'translated') =>
+    `{"stringUnit":{"state":"${state}","value":"${value}"}}`
+  const catalog = (strings: string) =>
+    parseXcstrings('App/L.xcstrings', `{"sourceLanguage":"en","strings":{\n${strings}\n}}`)
+  const issuesOf = (strings: string) =>
+    analyze([catalog(strings)], defaultConfig())
+      .issues.map((i) => [i.class, i.language, i.message])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  const discarded = (line: number) =>
+    `is declared more than once; the declaration on line ${line} is silently discarded`
+
+  it('checks the first copy of a key, which is the one that ships', () => {
+    const strings =
+      `"hello":{"localizations":{"en":${unit('Hi')},"de":${unit('Hallo')}}},\n` +
+      `"farewell":{"localizations":{"en":${unit('Bye')}}},\n` +
+      `"farewell":{"localizations":{"en":${unit('Bye')},"de":${unit('Tschüss')}}}`
+    expect(issuesOf(strings)).toEqual([
+      ['duplicateKey', undefined, `"farewell" ${discarded(4)}`],
+      ['missing', 'de', 'no de translation'],
+    ])
+    expect(analyze([catalog(strings)], defaultConfig()).coverage.de).toMatchObject({
+      translatable: 2,
+      translated: 1,
+    })
+  })
+
+  it('checks the first of two language blocks and reports the second', () => {
+    const greeting = (first: string, second: string) =>
+      `"greeting":{"localizations":{"en":${unit('Hello')},"de":${first},"de":${second}}}`
+    expect(issuesOf(greeting(unit('', 'new'), unit('Hallo')))).toEqual([
+      ['duplicateKey', 'de', `de: "greeting" (localizations.de) ${discarded(2)}`],
+      ['empty', 'de', 'de translation is empty'],
+    ])
+    expect(issuesOf(greeting(unit('Hallo'), unit(''))).map(([cls]) => cls)).toEqual([
+      'duplicateKey',
+    ])
+  })
+
+  it('reads the first of two values', () => {
+    const de = '{"stringUnit":{"state":"translated","value":"","value":"Name"}}'
+    expect(issuesOf(`"name":{"localizations":{"en":${unit('Name')},"de":${de}}}`)).toEqual([
+      ['duplicateKey', 'de', `de: "name" (localizations.de.stringUnit.value) ${discarded(2)}`],
+      ['empty', 'de', 'de translation is empty'],
+    ])
+  })
+
+  it('reads the first of two plural forms', () => {
+    const plural = (one: string, other: string, extra = '') =>
+      `{"variations":{"plural":{"one":${unit(one)},${extra}"other":${unit(other)}}}}`
+    const en = plural('%lld item', '%lld items')
+    const de = plural('%@ Ding', '%lld Dinge', `"one":${unit('%lld Ding')},`)
+    expect(issuesOf(`"items":{"localizations":{"en":${en},"de":${de}}}`)).toEqual([
+      [
+        'duplicateKey',
+        'de',
+        `de: "items" (localizations.de.variations.plural.one) ${discarded(2)}`,
+      ],
+      ['formatSpecifier', 'de', 'de [plural.one]: expected %lld at position 1, found %@'],
+    ])
+  })
+
+  it('reads the first of two substitutions', () => {
+    const forms = (one: string) => `{"plural":{"one":${unit(one)},"other":${unit('%arg')}}}`
+    const sub = (one: string) => `{"formatSpecifier":"lld","variations":${forms(one)}}`
+    const subs = catalog(
+      `"n":{"localizations":{"de":{"stringUnit":{"state":"translated","value":"%#@n@"},` +
+        `"substitutions":{"n":${sub('')},"n":${sub('%arg')}}}}}`,
+    )
+    const n = subs.entries[0]!.localizations.de!.substitutions!.n!
+    expect(collectLeaves(n).map((l) => l.unit.value)).toEqual(['', '%arg'])
+    expect(subs.duplicateKeys.map((d) => d.path)).toEqual(['localizations.de.substitutions.n'])
+  })
+
+  it('reads the first of two entry fields', () => {
+    const twice = catalog(
+      `"logo":{"shouldTranslate":false,"shouldTranslate":true,"localizations":{}}`,
+    )
+    expect(twice.entries[0]!.shouldTranslate).toBe(false)
+    expect(twice.duplicateKeys).toMatchObject([{ key: 'logo', path: 'shouldTranslate' }])
+    expect(twice.duplicateKeys[0]!.language).toBeUndefined()
+  })
+
+  it('records nothing for a well-formed catalog, or for a repeated comment', () => {
+    expect(parse('variations.xcstrings').duplicateKeys).toEqual([])
+    expect(parse('complete.xcstrings').duplicateKeys).toEqual([])
+    // A comment never reaches the app, so it is no reason to block a merge.
+    const comments = catalog(`"logo":{"comment":"A","comment":"B","localizations":{}}`)
+    expect(comments.duplicateKeys).toEqual([])
+    expect(comments.entries[0]!.comment).toBe('A')
   })
 })
 
