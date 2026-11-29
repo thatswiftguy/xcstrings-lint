@@ -1349,6 +1349,22 @@ describe('job summary', () => {
       expectWellFormed(summary)
     })
 
+    it('lists as many rows as fit, not a fixed thousand', () => {
+      // Regression: past 1 MiB every list fell straight to 1000 rows. This
+      // one is a little over the limit in full, and at 1000 rows filled about
+      // a quarter of it while 3000 more keys were named nowhere.
+      const strings: Record<string, Record<string, Cell>> = { anchor: { en: 'A', fr: 'B' } }
+      for (let i = 0; i < 4000; i++) {
+        strings[`key_${String(i).padStart(4, '0')}_${'x'.repeat(250)}`] = { en: `E${i}`, fr: null }
+      }
+      const summary = renderSummary(reportFor({ 'App/Localizable.xcstrings': catalog(strings) }))
+      expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      expect(summary).toContain("_Each list shows at most 3000 rows, to stay under GitHub's 1 MiB limit")
+      expect(summary).toContain(`| \`key_2999_${'x'.repeat(250)}\` | \`fr\` |`)
+      expect(summary).toContain('_+ 1000 more keys._')
+      expectWellFormed(summary)
+    })
+
     it('keeps the counts when not even a few rows fit', () => {
       const input = japanese(1, 40_000)
       const summary = renderSummary(input)
