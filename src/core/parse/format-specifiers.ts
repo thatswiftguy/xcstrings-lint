@@ -55,6 +55,17 @@ export interface FormatSpecifier {
   substitutionName?: string
   /** True when width or precision is `*`, which consumes an extra argument. */
   consumesExtraArgs?: boolean
+  /**
+   * The `int` arguments a `*` width or precision reads, in the order they are
+   * read: width, then precision, then the value at `position`. So `%*d|%@`
+   * reads three arguments, and `%1$*2$d` reads its width from argument 2.
+   */
+  stars?: FormatStar[]
+}
+
+export interface FormatStar {
+  role: 'width' | 'precision'
+  position: number
 }
 
 const FLAGS = "-+ #0'"
@@ -175,13 +186,25 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       }
     }
 
-    let consumesExtraArgs = false
+    // A `*` reads an int argument of its own, ahead of the value; `*n$` names
+    // which one. Positions are handed out once the conversion is known.
+    const stars: Array<{ role: FormatStar['role']; explicit: number | undefined }> = []
+    const readStar = (role: FormatStar['role']): void => {
+      i++
+      let end = i
+      while (isDigit(value[end])) end++
+      if (end > i && value[end] === '$') {
+        stars.push({ role, explicit: Number(value.slice(i, end)) })
+        i = end + 1
+      } else {
+        stars.push({ role, explicit: undefined })
+      }
+    }
 
     while (i < value.length && FLAGS.includes(value[i] as string)) i++
 
     if (value[i] === '*') {
-      consumesExtraArgs = true
-      i++
+      readStar('width')
     } else {
       while (isDigit(value[i])) i++
     }
@@ -189,8 +212,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
     if (value[i] === '.') {
       i++
       if (value[i] === '*') {
-        consumesExtraArgs = true
-        i++
+        readStar('precision')
       } else {
         while (isDigit(value[i])) i++
       }
@@ -209,6 +231,12 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
     if (conversion === undefined) break
     i++
 
+    // C reads width, then precision, then the value -- so the stars take the
+    // implicit positions before the conversion does.
+    const resolvedStars = stars.map(({ role, explicit }) => ({
+      role,
+      position: explicit ?? ++implicit,
+    }))
     const typeClass = TYPE_CLASSES[conversion] ?? 'unknown'
     out.push({
       kind: 'conversion',
@@ -220,7 +248,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       ...(length === undefined ? {} : { length }),
       typeClass,
       width: widthOf(typeClass, length),
-      ...(consumesExtraArgs ? { consumesExtraArgs } : {}),
+      ...(resolvedStars.length > 0 ? { consumesExtraArgs: true, stars: resolvedStars } : {}),
     })
   }
 
@@ -303,11 +331,22 @@ function byPosition(
   substitutions: Record<string, { formatSpecifier?: string }> | undefined,
 ): Map<number, Resolved[]> {
   const map = new Map<number, Resolved[]>()
-  for (const specifier of specifiers) {
-    const resolved = resolve(specifier, substitutions)
-    const existing = map.get(specifier.position)
+  const add = (position: number, resolved: Resolved): void => {
+    const existing = map.get(position)
     if (existing) existing.push(resolved)
-    else map.set(specifier.position, [resolved])
+    else map.set(position, [resolved])
+  }
+  for (const specifier of specifiers) {
+    // A `*` is a C `int`, whatever the conversion it pads.
+    for (const star of specifier.stars ?? []) {
+      add(star.position, {
+        specifier,
+        typeClass: 'integer',
+        width: 'default',
+        display: `the * ${star.role} of ${specifier.raw}`,
+      })
+    }
+    add(specifier.position, resolve(specifier, substitutions))
   }
   return map
 }

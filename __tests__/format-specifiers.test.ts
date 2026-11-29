@@ -164,6 +164,79 @@ describe('comparison', () => {
   })
 })
 
+describe('* width and precision', () => {
+  // A `*` reads its own int argument before the value, so `%*d` takes two.
+  // Dropping it shifts every later argument by one, which is a crash when the
+  // next one is `%@`.
+  it('gives each * its own position, ahead of the value it pads', () => {
+    const parsed = parseFormatSpecifiers('%*d %@')
+    expect(parsed.map((f) => f.position)).toEqual([2, 3])
+    expect(parsed[0]!.stars).toEqual([{ role: 'width', position: 1 }])
+  })
+
+  it('reads width, then precision, then the value', () => {
+    const [spec] = parseFormatSpecifiers('%*.*f')
+    expect(spec).toMatchObject({
+      position: 3,
+      typeClass: 'float',
+      stars: [
+        { role: 'width', position: 1 },
+        { role: 'precision', position: 2 },
+      ],
+    })
+  })
+
+  it('reads a positional * as an argument, not as an unknown conversion', () => {
+    expect(parseFormatSpecifiers('[%1$*2$d]')).toEqual([
+      expect.objectContaining({
+        raw: '%1$*2$d',
+        position: 1,
+        conversion: 'd',
+        typeClass: 'integer',
+        stars: [{ role: 'width', position: 2 }],
+      }),
+    ])
+    expect(parseFormatSpecifiers('%1$.*2$f')[0]).toMatchObject({
+      raw: '%1$.*2$f',
+      typeClass: 'float',
+      stars: [{ role: 'precision', position: 2 }],
+    })
+  })
+
+  it('catches a translation that drops the *', () => {
+    expect(compareFormatSpecifiers('%*d|%@', '%d|%@')).toEqual([
+      expect.objectContaining({ kind: 'type', position: 2, expected: '%*d', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 3 }),
+    ])
+    expect(compareFormatSpecifiers('%.*f km, %@', '%f km, %@').length).toBeGreaterThan(0)
+  })
+
+  it('catches a positional * whose value changes type', () => {
+    expect(compareFormatSpecifiers('[%1$*2$d]', '[%1$*2$@]')).toEqual([
+      expect.objectContaining({ kind: 'type', position: 1 }),
+    ])
+    expect(compareFormatSpecifiers('[%1$*2$d]', '[%1$@]')).toEqual([
+      expect.objectContaining({ kind: 'type', position: 1 }),
+      expect.objectContaining({ kind: 'missing', position: 2 }),
+    ])
+  })
+
+  it('names the * when it is the argument in question', () => {
+    const [mismatch] = compareFormatSpecifiers('%*d', '%@ %d')
+    expect(mismatch!.message).toBe('expected the * width of %*d at position 1, found %@')
+  })
+
+  it('accepts the same layout however it is spelled', () => {
+    expect(compareFormatSpecifiers('%*d', '%*d')).toEqual([])
+    expect(compareFormatSpecifiers('%*.*f', '%*.*f')).toEqual([])
+    expect(compareFormatSpecifiers('%1$*2$d', '%1$*2$d')).toEqual([])
+    // Writing the width out as its own argument reads the same arguments.
+    expect(compareFormatSpecifiers('%*d', '%d %d')).toEqual([])
+    // Both arguments are ints, so swapping which is the width is not a crash.
+    expect(compareFormatSpecifiers('%1$*2$d', '%2$*1$d')).toEqual([])
+  })
+})
+
 describe('a position used more than once', () => {
   // String(format:) crashes whichever occurrence has the wrong type, so the
   // check must not depend on where in the sentence the translator put it.
@@ -297,6 +370,16 @@ describe('through the whole check', () => {
         language: 'de',
         message: 'de: expected %lld at position 1, found %1$@',
       }),
+    ])
+  })
+
+  it('blocks a translation that drops a * width', () => {
+    const issues = formatIssues({
+      padded: { localizations: { en: unit('%*d|%@'), de: unit('%d|%@') } },
+    })
+    expect(issues.map((issue) => [issue.severity, issue.message])).toEqual([
+      ['error', 'de: expected %*d at position 2, found %@'],
+      ['error', 'de: expected %@ at position 3, found nothing'],
     ])
   })
 })
