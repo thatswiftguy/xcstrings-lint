@@ -161,16 +161,18 @@ export function lint(options: LintOptions): LintResult {
   // change adds has no backlog to inherit. Assessing the base against it gave
   // every one of its gaps a base twin, so a pull request adding Italian to one
   // key passed ratchet with the rest filed as "not introduced by this change".
-  const comparison = baseline
-    ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
-        baseLabel: baseline.label,
-        renames: movedCatalogs(baseline, head.catalogs, options),
-      })
-    : undefined
+  const moves = baseline ? movedCatalogs(baseline, head.catalogs, options) : undefined
+  const comparison =
+    baseline && moves
+      ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
+          baseLabel: baseline.label,
+          renames: moves.catalogs,
+        })
+      : undefined
 
   return {
     config,
-    parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched)],
+    parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched, moves)],
     report: buildReport(result, {
       config,
       mode,
@@ -249,25 +251,57 @@ export class BaseCatalogParseError extends CatalogParseError {
  * copy here may parse fine -- so the message says so and carries no line.
  *
  * A file this change deleted is not one of them: nothing at head can look new
- * for want of it, and stopping would leave no way to merge the deletion.
+ * for want of it, and stopping would leave no way to merge the deletion. A
+ * file it moved is, when its table moved with it: the moved table is compared
+ * against the base's, where every key of the unreadable language reads as
+ * missing, so any gap at head in that language would pass as pre-existing.
+ * It is reported at the path head has.
  */
 function unreadableOnBase(
   baseline: Baseline | undefined,
   headFiles: string[],
+  moves: Moves | undefined,
 ): BaseCatalogParseError[] {
   if (!baseline) return []
   const atHead = new Set(headFiles)
-  return baseline.scan.errors
-    .filter((error) => atHead.has(error.file))
-    .map(
-      (error) =>
-        new BaseCatalogParseError(
-          error.file,
-          `unreadable at ${baseline.label}, the base this change is compared against: ` +
-            `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
-            'the change that repairs it with mode: full.',
-        ),
-    )
+  return baseline.scan.errors.flatMap((error) => {
+    const file = atHead.has(error.file) ? error.file : movedWithTable(error.file, atHead, moves)
+    if (file === undefined) return []
+    const was = file === error.file ? '' : ` as ${error.file}`
+    return [
+      new BaseCatalogParseError(
+        file,
+        `unreadable at ${baseline.label}${was}, the base this change is compared against: ` +
+          `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
+          'the change that repairs it with mode: full.',
+      ),
+    ]
+  })
+}
+
+/**
+ * Where head has a base file that git says this change moved, when the
+ * catalog it belongs to is one `movedCatalogs` followed. Undefined otherwise:
+ * a file moved out of its table is compared path by path, which errs towards
+ * calling an issue new.
+ */
+function movedWithTable(
+  file: string,
+  atHead: Set<string>,
+  moves: Moves | undefined,
+): string | undefined {
+  const to = moves?.files.get(file)
+  if (to === undefined || !atHead.has(to)) return undefined
+  const move = catalogMove(file, to)
+  return move?.to && moves?.catalogs.get(move.from) === move.to ? to : undefined
+}
+
+/** What a change moved, from base path to head path. */
+interface Moves {
+  /** Catalogs: the comparison follows these. */
+  catalogs: Map<string, string>
+  /** Every catalog file git saw renamed, whether or not its catalog counts as moved. */
+  files: Map<string, string>
 }
 
 /**
@@ -285,16 +319,13 @@ function unreadableOnBase(
  * merge of two catalogs is compared path by path as before, which errs
  * towards calling an issue new. If git cannot say, nothing is mapped.
  */
-function movedCatalogs(
-  baseline: Baseline,
-  headCatalogs: Catalog[],
-  options: LintOptions,
-): Map<string, string> {
+function movedCatalogs(baseline: Baseline, headCatalogs: Catalog[], options: LintOptions): Moves {
   const before = new Set(baseline.scan.catalogs.map((catalog) => catalog.path))
   const after = new Set(headCatalogs.map((catalog) => catalog.path))
   const moved = new Map<string, string>()
+  const files = new Map<string, string>()
   // Nothing left the base's paths, so nothing can have moved: skip the diff.
-  if ([...before].every((path) => after.has(path))) return moved
+  if ([...before].every((path) => after.has(path))) return { catalogs: moved, files }
 
   let output: string
   try {
@@ -329,14 +360,17 @@ function movedCatalogs(
       `could not tell which catalogs this change moved${why} -- ` +
         'the issues of a moved catalog are reported as new',
     )
-    return moved
+    return { catalogs: moved, files }
   }
 
   // `R<score> NUL <old> NUL <new> NUL`, per rename.
   const proposed = new Map<string, string | null>()
   const fields = output.split('\0')
   for (let i = 0; i + 2 < fields.length; i += 3) {
-    const move = catalogMove(fields[i + 1] ?? '', fields[i + 2] ?? '')
+    const from = fields[i + 1] ?? ''
+    const to = fields[i + 2] ?? ''
+    files.set(from, to)
+    const move = catalogMove(from, to)
     if (!move) continue
     // Every file of a legacy table has to go to the same place, or the table
     // was split rather than moved.
@@ -353,7 +387,7 @@ function movedCatalogs(
     if (!before.has(from) || after.has(from) || before.has(to) || !after.has(to)) continue
     moved.set(from, to)
   }
-  return moved
+  return { catalogs: moved, files }
 }
 
 /**

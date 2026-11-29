@@ -1048,6 +1048,59 @@ describe('a change that moves a catalog', () => {
     )
   })
 
+  describe('a table whose language file the base could not read', () => {
+    const keys = Array.from({ length: 20 }, (_, i) => `k${i}`)
+    // The last entry has no `;`: plutil -lint rejects it as well.
+    const base: Files = {
+      'App/en.lproj/L.strings': table('en', keys),
+      'App/de.lproj/L.strings': table('de', keys).replace(/;\n$/, '\n'),
+    }
+
+    it('still stops ratchet mode when the change moves the table', () => {
+      // Regression: the base error was kept only for a path head still had.
+      // Moved, the table was compared against a base whose German read as
+      // all missing, so the German this change dropped passed as
+      // pre-existing -- and 19 gaps that never existed were "fixed".
+      moved(
+        base,
+        (dir) => {
+          mv(dir, 'App/en.lproj', 'Pkg/en.lproj')
+          mv(dir, 'App/de.lproj', 'Pkg/de.lproj')
+          writeFiles(dir, { 'Pkg/de.lproj/L.strings': table('de', keys.slice(0, 19)) })
+        },
+        (dir) => {
+          const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+          expect(exitCodeFor(result)).toBe(2)
+          expect(result.parseErrors.map((e) => [e.name, e.file])).toEqual([
+            ['BaseCatalogParseError', 'Pkg/de.lproj/L.strings'],
+          ])
+          expect(result.parseErrors[0]!.message).toMatch(
+            /^unreadable at [0-9a-f]{40} as App\/de\.lproj\/L\.strings, the base this change is compared against: /,
+          )
+          // Full mode blocks on the gap whatever the base says.
+          const full = run(dir, { baseRef: 'main' })
+          expect(full.parseErrors).toEqual([])
+          expect(full.report.blocking.map((i) => [i.key, i.language])).toEqual([['k19', 'de']])
+        },
+      )
+    })
+
+    it('passes a move that deletes that file, as a deletion in place passes', () => {
+      moved(
+        base,
+        (dir) => {
+          mv(dir, 'App/en.lproj', 'Pkg/en.lproj')
+          gitIn(dir, 'rm', '--quiet', 'App/de.lproj/L.strings')
+        },
+        (dir) => {
+          const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+          expect(result.parseErrors).toEqual([])
+          expect(exitCodeFor(result)).toBe(0)
+        },
+      )
+    })
+  })
+
   it('counts the issues of a copy as new, and keeps the original pre-existing', () => {
     moved(
       { 'App/Localizable.xcstrings': backlog },
