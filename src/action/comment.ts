@@ -20,7 +20,8 @@ export interface PostCommentOptions {
 }
 
 /**
- * Post or update the sticky comment.
+ * Post or update the sticky comment: the oldest comment this token wrote that
+ * ends in the marker, or a new one when there is none.
  *
  * Never fatal. On a pull request from a fork the token is read-only and this
  * 403s; that is a permissions fact about forks, not a problem with the code
@@ -53,9 +54,10 @@ export async function postComment(body: string, options: PostCommentOptions): Pr
       per_page: 100,
     })
 
-    const ours = comments.filter((comment) => isOurComment(comment.body))
-    // Prefer one the bot wrote, so a human quoting the marker cannot hijack it.
-    const existing = ours.find((comment) => comment.user?.type === 'Bot') ?? ours[0]
+    const candidates = comments.filter((comment) => isOurComment(comment.body))
+    const mine = candidates.length > 0 ? await identify(octokit) : () => false
+    // Listed oldest first, so every run settles on the same one.
+    const existing = candidates.find((comment) => mine(comment.user))
 
     if (existing) {
       await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body })
@@ -75,4 +77,34 @@ export async function postComment(body: string, options: PostCommentOptions): Pr
     }
     log.warning(`Could not post the comment: ${(error as Error).message}`)
   }
+}
+
+type Author = { login: string; type: string } | null | undefined
+
+/**
+ * Who the token posts as, so that only a comment it wrote is taken for ours.
+ *
+ * Anyone else's is never adopted, whatever it contains. The marker is
+ * invisible, so anyone can put it in a comment, and updating that comment
+ * would put the report under their name -- where they can edit "failed" into
+ * "passed" -- or, when GitHub refuses the edit, post no report at all.
+ * GraphQL's viewer answers for a personal token and an app token alike, where
+ * REST /user refuses the latter. When it will not say, fall back to any bot:
+ * the GITHUB_TOKEN and app tokens post as bots, people do not.
+ */
+async function identify(
+  octokit: ReturnType<typeof github.getOctokit>,
+): Promise<(author: Author) => boolean> {
+  try {
+    const { viewer } = await octokit.graphql<{ viewer: { login: string } }>('query { viewer { login } }')
+    const me = loginKey(viewer.login)
+    return (author) => author != null && loginKey(author.login) === me
+  } catch {
+    return (author) => author?.type === 'Bot'
+  }
+}
+
+/** REST says `github-actions[bot]` where GraphQL may say `github-actions`. */
+function loginKey(login: string): string {
+  return login.toLowerCase().replace(/\[bot\]$/, '')
 }

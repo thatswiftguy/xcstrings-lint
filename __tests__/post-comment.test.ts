@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { postComment, type PostCommentOptions } from '../src/action/comment.js'
-import { COMMENT_MARKER } from '../src/report/comment.js'
+import { COMMENT_MARKER, isOurComment } from '../src/report/comment.js'
 import {
   ACTIONS_BOT,
   ALICE,
@@ -42,8 +42,20 @@ async function post(body: string, setup: FakeGitHubOptions = {}, options: Partia
     log,
     ...options,
   })
-  return { api, log, writes: api.calls.filter((call) => !call.startsWith('GET ')) }
+  // What it changed on the PR; reads and the identity lookup are not writes.
+  const writes = api.calls.filter((call) => !call.startsWith('GET ') && call !== 'POST /graphql')
+  return { api, log, writes }
 }
+
+describe('isOurComment', () => {
+  it('needs the marker to close the body, where the renderer puts it', () => {
+    expect(isOurComment(report('passed'))).toBe(true)
+    expect(isOurComment(`${report('passed')}\n`)).toBe(true)
+    expect(isOurComment(`truncated\n${COMMENT_MARKER}`)).toBe(true)
+    expect(isOurComment(`see \`${COMMENT_MARKER}\` in the README`)).toBe(false)
+    expect(isOurComment(`\`\`\`\n${report('passed')}\n\`\`\``)).toBe(false)
+  })
+})
 
 describe('postComment', () => {
   it('creates the comment when the PR has none', async () => {
@@ -78,6 +90,68 @@ describe('postComment', () => {
       ],
     })
     expect(writes).toEqual([update(4)])
+  })
+
+  describe('adopts only a comment its own token wrote', () => {
+    // The marker is invisible, so anyone can plant it. Updating their comment
+    // would put the report under their name, where they can edit the verdict.
+    const planted = { id: 3, body: `Approved by legal. ${COMMENT_MARKER}`, user: ALICE }
+
+    it('creates its own rather than take over a human comment with the marker', async () => {
+      const { api, writes } = await post(report('failed'), { comments: [planted] })
+      expect(writes).toEqual([CREATE])
+      expect(api.comments.find((c) => c.id === 3)?.body).toBe(planted.body)
+    })
+
+    it('matches a personal token by its login', async () => {
+      const me = { login: 'ci-user', type: 'User' as const }
+      const { writes } = await post(report('passed'), {
+        as: me,
+        comments: [
+          { id: 3, body: report('passed'), user: { login: 'mallory', type: 'User' } },
+          { id: 9, body: report('failed'), user: me },
+        ],
+      })
+      expect(writes).toEqual([update(9)])
+    })
+
+    it('matches GraphQL and REST spellings of a bot login', async () => {
+      const { writes } = await post(report('passed'), {
+        viewer: 'github-actions',
+        comments: [{ id: 4, body: report('failed'), user: ACTIONS_BOT }],
+      })
+      expect(writes).toEqual([update(4)])
+    })
+
+    it('leaves another bot alone', async () => {
+      const { writes } = await post(report('passed'), {
+        comments: [{ id: 4, body: report('failed'), user: { login: 'other-app[bot]', type: 'Bot' } }],
+      })
+      expect(writes).toEqual([CREATE])
+    })
+
+    it('falls back to bots only when GitHub will not say who the token is', async () => {
+      const refused = await post(report('passed'), { viewer: 403, comments: [planted] })
+      expect(refused.writes).toEqual([CREATE])
+      await api?.close()
+
+      const bot = await post(report('passed'), {
+        viewer: 403,
+        comments: [planted, { id: 4, body: report('failed'), user: ACTIONS_BOT }],
+      })
+      expect(bot.writes).toEqual([update(4)])
+    })
+
+    it('does not take its own comment that only quotes the marker', async () => {
+      const quoted = { id: 4, body: `Docs: put \`${COMMENT_MARKER}\` in the body.\n\nDone.`, user: ACTIONS_BOT }
+      const { writes } = await post(report('passed'), { comments: [quoted] })
+      expect(writes).toEqual([CREATE])
+    })
+
+    it('asks who it is only when there is a comment to judge', async () => {
+      const { api } = await post(report('passed'))
+      expect(api.calls).not.toContain('POST /graphql')
+    })
   })
 
   it('skips an event with no pull request', async () => {
