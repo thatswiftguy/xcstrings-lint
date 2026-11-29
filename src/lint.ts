@@ -25,6 +25,14 @@ import type { ReportInput } from './report/model.js'
  */
 export type Mode = 'full' | 'ratchet'
 
+/**
+ * What a warning from `lint()` is about. A `comparison` warning qualifies the
+ * new/pre-existing split, so a report says it beside that split; a
+ * `threshold` one does not, and saying it there called an exact comparison
+ * approximate.
+ */
+export type WarningTopic = 'comparison' | 'threshold'
+
 export interface LintOptions {
   cwd: string
   /** Config file path. Relative paths resolve against `cwd`, not the process. */
@@ -32,8 +40,14 @@ export interface LintOptions {
   /** True when the user named the config path, making "not found" fatal. */
   configExplicit?: boolean
   mode?: Mode
-  /** Minimum coverage percent per language. Not applied in ratchet mode. */
+  /** Minimum coverage percent per language. Not applied in ratchet mode. Defaults to 100. */
   threshold?: number
+  /**
+   * True when the user set `threshold`, 100 included, rather than leaving it
+   * at the default -- ratchet mode then warns that it is not applied.
+   * Defaults to whether `threshold` was passed.
+   */
+  thresholdExplicit?: boolean
   /** Base branch to compare against, e.g. `main`. Shorthand for `base: { branch }`. */
   baseRef?: string | undefined
   /**
@@ -46,9 +60,10 @@ export interface LintOptions {
   onNotice?: ((message: string) => void) | undefined
   /**
    * For something the reader should see, not just find in the log: a base
-   * comparison that is only approximate. Falls back to `onNotice`.
+   * comparison that is only approximate, or a threshold the mode does not
+   * apply. `topic` says which. Falls back to `onNotice`.
    */
-  onWarning?: ((message: string) => void) | undefined
+  onWarning?: ((message: string, topic: WarningTopic) => void) | undefined
   /** Injected for tests; defaults to loading from disk. */
   config?: ResolvedConfig | undefined
 }
@@ -61,8 +76,8 @@ export interface LintResult {
    * coverage for a file we failed to parse would be worse than stopping.
    *
    * Files in the working tree, plus -- in ratchet mode only -- a file whose
-   * copy on the base could not be read while head still has it: see
-   * `unreadableOnBase`.
+   * copy on the base could not be read while head still has it: a
+   * `BaseCatalogParseError`, see `unreadableOnBase`.
    */
   parseErrors: CatalogParseError[]
 }
@@ -119,13 +134,14 @@ export function lint(options: LintOptions): LintResult {
 
   // Ratchet gates on what a change introduced, never on coverage (see
   // buildReport). A threshold set alongside it is a second gate the reader
-  // expects and does not get, so say so where the run is read. 100 is the
-  // action's default, which nobody had to write.
-  if (mode === 'ratchet' && threshold !== 100) {
-    const warn = options.onWarning ?? options.onNotice
-    warn?.(
+  // expects and does not get, so say so where the run is read -- for an
+  // explicit 100 as well, which is every string. The default is nobody's
+  // request, so it says nothing.
+  if (mode === 'ratchet' && (options.thresholdExplicit ?? options.threshold !== undefined)) {
+    warnAbout(options)(
       `threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
         'issues. Use mode: full to gate on coverage.',
+      'threshold',
     )
   }
 
@@ -162,6 +178,14 @@ interface Baseline {
   scan: ReturnType<typeof scan>
 }
 
+/** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
+function warnAbout(options: LintOptions): (message: string, topic: WarningTopic) => void {
+  return (message, topic) => {
+    if (options.onWarning) options.onWarning(message, topic)
+    else options.onNotice?.(message)
+  }
+}
+
 /** A file the scan reads as (part of) a catalog, rather than skipping. */
 function isReadAsCatalog(path: string): boolean {
   return path.endsWith('.xcstrings') || legacyFileInfo(path) !== undefined
@@ -191,6 +215,22 @@ function nothingToCheck(matched: string[], stray: string[], config: ResolvedConf
 }
 
 /**
+ * A catalog the working tree has that cannot be read on the base it is
+ * compared against. The copy here may parse fine, so whatever reports it has
+ * to say whose copy is broken, and `revision` says so without anyone having
+ * to read the message.
+ */
+export class BaseCatalogParseError extends CatalogParseError {
+  readonly revision = 'base'
+
+  constructor(file: string, message: string) {
+    // No line: one would be the base copy's, and read as pointing at this one.
+    super(file, message)
+    this.name = 'BaseCatalogParseError'
+  }
+}
+
+/**
  * Base files ratchet mode could not read, as errors that say the bad copy is
  * the base's.
  *
@@ -206,14 +246,14 @@ function nothingToCheck(matched: string[], stray: string[], config: ResolvedConf
 function unreadableOnBase(
   baseline: Baseline | undefined,
   headFiles: string[],
-): CatalogParseError[] {
+): BaseCatalogParseError[] {
   if (!baseline) return []
   const atHead = new Set(headFiles)
   return baseline.scan.errors
     .filter((error) => atHead.has(error.file))
     .map(
       (error) =>
-        new CatalogParseError(
+        new BaseCatalogParseError(
           error.file,
           `unreadable at ${baseline.label}, the base this change is compared against: ` +
             `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
@@ -350,11 +390,12 @@ function noticeSparseCheckout(
  * Load the base revision, if there is one to load.
  *
  * In ratchet mode a missing base is fatal: without it there is nothing to
- * ratchet against and passing everything would be a lie. In full mode it is
- * only a notice -- the check still works, it just cannot say which problems are
- * new, so a local run or a `schedule` event degrades instead of failing. A base
- * with a file that cannot be read is the same: in full mode it costs the split,
- * never the run.
+ * ratchet against and passing everything would be a lie. In full mode it never
+ * fails the run -- the check still works, it just cannot say which problems are
+ * new. A local run or a `schedule` event, with no base, degrades quietly; a
+ * base the event names but this run cannot use gets a warning. A base with a
+ * file that cannot be read is the same: in full mode it costs the split, never
+ * the run.
  */
 function resolveBaseline(
   options: LintOptions,
@@ -373,17 +414,22 @@ function resolveBaseline(
     return undefined
   }
 
+  const warn = warnAbout(options)
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
     base,
     allowFetch: options.allowFetch ?? false,
     onNotice: options.onNotice,
-    onWarning: options.onWarning ?? options.onNotice,
+    // All it warns about is a comparison that is only approximate.
+    onWarning: (message) => warn(message, 'comparison'),
   })
 
   const unavailable = (why: string | undefined): undefined => {
     if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${why}`)
-    options.onNotice?.(`${why} -- reporting every issue without marking which are new`)
+    // A warning, not a notice: this run was given a base, so its reader
+    // expects the split, and in the log alone a run that lost it looked the
+    // same as one that never had a base.
+    warn(`${why} -- reporting every issue without marking which are new`, 'comparison')
     return undefined
   }
 

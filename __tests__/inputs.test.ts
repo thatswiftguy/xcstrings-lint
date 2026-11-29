@@ -1,4 +1,8 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import { detectBaseRef, readInputs } from '../src/action/inputs.js'
 import { ConfigError } from '../src/core/config.js'
 
@@ -14,6 +18,7 @@ describe('action inputs', () => {
       configExplicit: false,
       mode: 'full',
       threshold: 100,
+      thresholdExplicit: false,
       comment: true,
       annotations: true,
       fail: true,
@@ -51,6 +56,31 @@ describe('action inputs', () => {
     for (const raw of ['-1', '101', 'lots', 'NaN']) {
       expect(() => readInputs(reader({ threshold: raw }))).toThrowError(ConfigError)
     }
+  })
+
+  it('tells a threshold that was set, 100 included, from one that was not', () => {
+    // Regression: action.yml defaulted the input to '100', so an explicit
+    // `threshold: 100` in ratchet mode looked like no threshold at all.
+    const read = (values: Record<string, string>) => {
+      const { threshold, thresholdExplicit } = readInputs(reader(values))
+      return { threshold, thresholdExplicit }
+    }
+    expect(read({ threshold: '100' })).toEqual({ threshold: 100, thresholdExplicit: true })
+    expect(read({ threshold: '90' })).toEqual({ threshold: 90, thresholdExplicit: true })
+    for (const unset of [{}, { threshold: '' }, { threshold: '  ' }]) {
+      expect(read(unset)).toEqual({ threshold: 100, thresholdExplicit: false })
+    }
+  })
+
+  it('gives the threshold no default in action.yml, which would hide that it was set', () => {
+    const actionYml = join(dirname(fileURLToPath(import.meta.url)), '..', 'action.yml')
+    const action = parseYaml(readFileSync(actionYml, 'utf8')) as {
+      inputs: Record<string, { default?: unknown; description: string }>
+    }
+    const threshold = action.inputs.threshold
+    expect(threshold).toBeDefined()
+    expect(threshold).not.toHaveProperty('default')
+    expect(threshold?.description).toContain('(mode: full only)')
   })
 
   it('reads both modes, and defaults to the full scan', () => {

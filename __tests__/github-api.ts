@@ -41,8 +41,15 @@ export interface FakeGitHubOptions {
    */
   refuse?: Record<string, number | { status: number; after: number }>
   pageSize?: number
-  /** Hold every comment listing this long, so two runs can both list first. */
-  listDelayMs?: number
+  /**
+   * Answer none of the first this-many comment listings until all of them
+   * have arrived, so that many runs all list before any of them can write.
+   *
+   * A delay on every listing stood in for this and made it a race: a run
+   * whose listing arrived 10 ms after another's was answered after the other
+   * run had already created its comment, found it, and never created its own.
+   */
+  holdListings?: number
 }
 
 export interface FakeGitHub {
@@ -62,6 +69,9 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
     id: comment.id ?? nextId++,
   }))
   const calls: string[] = []
+  let heldListings = 0
+  let releaseListings = () => {}
+  const listingsReleased = new Promise<void>((resolve) => (releaseListings = resolve))
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
@@ -89,7 +99,13 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
       return send(res, 200, { data: { viewer: { login: options.viewer ?? as.login } } })
     }
     if (call === `GET ${issueComments}`) {
-      if (options.listDelayMs) await new Promise((r) => setTimeout(r, options.listDelayMs))
+      const hold = options.holdListings ?? 0
+      if (heldListings < hold) {
+        if (++heldListings === hold) releaseListings()
+        // Every held listing reads the comments only after the last one has
+        // arrived, and none of their runs can have written anything by then.
+        await listingsReleased
+      }
       const perPage = Math.min(Number(url.searchParams.get('per_page') ?? 30), pageSize)
       const page = Number(url.searchParams.get('page') ?? 1)
       const slice = comments.slice((page - 1) * perPage, page * perPage)

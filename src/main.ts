@@ -37,6 +37,7 @@ function runLint(inputs: ActionInputs, hooks: LintHooks): LintResult {
     configExplicit: inputs.configExplicit,
     mode: inputs.mode,
     threshold: inputs.threshold,
+    thresholdExplicit: inputs.thresholdExplicit,
     base: detectBaseRef({
       pullRequestBase: github.context.payload.pull_request?.base?.ref,
       pullRequestBaseSha: github.context.payload.pull_request?.base?.sha,
@@ -47,7 +48,8 @@ function runLint(inputs: ActionInputs, hooks: LintHooks): LintResult {
     }),
     allowFetch: true,
     onNotice: (message) => core.info(message),
-    // Through the run, which puts it on the comment and the summary as well.
+    // Through the run, which annotates every warning and puts one about the
+    // comparison on the comment and the summary as well.
     onWarning: hooks.onWarning,
   })
   return result

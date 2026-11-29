@@ -72,11 +72,28 @@ describe('exit codes', () => {
         expect(await runAction(rt)).toBe(2)
         // The copy here parses; every surface has to say the broken one is
         // the base's, and none may point at a line of this one.
-        const [annotation] = seen.errors.filter((e) => e.properties?.title === 'Unreadable catalog')
-        expect(annotation?.properties).toEqual({ title: 'Unreadable catalog', file: 'App/L.xcstrings' })
+        const [annotation] = seen.errors.filter((e) => e.properties?.file !== undefined)
+        expect(annotation?.properties).toEqual({ title: 'Unreadable on the base', file: 'App/L.xcstrings' })
         for (const text of [annotation?.message, seen.summaries[0], seen.comments[0]]) {
           expect(text).toMatch(/unreadable at [0-9a-f]{40}, the base this change is compared against/)
         }
+      },
+    )
+  })
+
+  it('titles each unreadable copy by whose it is', async () => {
+    // Regression: a catalog broken on the base was titled "Unreadable
+    // catalog" like one broken here, while the copy here parses.
+    await withRepo(
+      { 'App/L.xcstrings': '{ not json', 'App/M.xcstrings': translated },
+      { 'App/L.xcstrings': translated, 'App/M.xcstrings': '{ nope' },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(2)
+        expect(issueAnnotations(seen).map((a) => [a.properties?.file, a.properties?.title])).toEqual([
+          ['App/M.xcstrings', 'Unreadable catalog'],
+          ['App/L.xcstrings', 'Unreadable on the base'],
+        ])
       },
     )
   })
@@ -423,6 +440,35 @@ describe('a comparison against the base tip instead of the merge base', () => {
   })
 })
 
+describe('full mode with a base it cannot use', () => {
+  it('warns that it dropped the new/pre-existing split', async () => {
+    // Regression: only a log line said so, and a run that had lost the split
+    // looked the same in the checks UI as one that never had a base.
+    await withRepo({ 'App/L.xcstrings': '{ not json' }, { 'App/L.xcstrings': translated }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, baseRef: 'main' })
+      // The repair passes; it only loses the split.
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message)).toEqual([
+        expect.stringMatching(
+          /^could not read 1 catalog file\(s\) at [0-9a-f]{40}, .* -- reporting every issue without marking which are new$/,
+        ),
+      ])
+      expect(seen.infos.join('\n')).not.toContain('could not read')
+      // There is no comparison left to call approximate.
+      expect(seen.comments[0]).not.toContain('Approximate comparison')
+    })
+  })
+
+  it('and still stops in ratchet mode', async () => {
+    await withRepo({ 'App/L.xcstrings': translated }, {}, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'no-such-branch' })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/^Ratchet mode could not resolve the base branch/)
+      expect(seen.warnings).toEqual([])
+    })
+  })
+})
+
 describe('annotations', () => {
   /** `count` keys with no German, and one that has it so German is a target. */
   function backlog(count: number, extra: Record<string, unknown> = {}): string {
@@ -615,5 +661,47 @@ describe('annotations', () => {
         ])
       },
     )
+  })
+})
+
+describe('a threshold in ratchet mode', () => {
+  const strings = catalog({
+    ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+    old_gap: { localizations: { en: unit('translated', 'Old') } },
+  })
+
+  it('warns that it is not applied, without calling the comparison approximate', async () => {
+    // Regression: the warning went through the hook that carries the base
+    // caveats, so the comment and the summary printed "Approximate
+    // comparison: threshold 90% is not applied" over an exact comparison.
+    await withRepo({ 'App/L.xcstrings': strings }, { 'App/L.xcstrings': strings }, async (dir) => {
+      const { rt, seen } = fakeRuntime({
+        cwd: dir,
+        inputs: { mode: 'ratchet', threshold: '90' },
+        baseRef: 'main',
+      })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message)).toEqual([
+        expect.stringMatching(/^threshold 90% is not applied in ratchet mode/),
+      ])
+      for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+        expect(surface).not.toContain('Approximate comparison')
+      }
+    })
+  })
+
+  it.each([
+    ['an explicit 100', '100', ['threshold 100% is not applied in ratchet mode']],
+    ['no threshold', undefined, []],
+    ['an empty one, which is no threshold', '', []],
+  ])('warns about %s accordingly', async (_, threshold, expected) => {
+    // Regression: action.yml defaulted the input to '100', so `threshold: 100`
+    // looked like no threshold and was never warned about.
+    await withRepo({ 'App/L.xcstrings': strings }, { 'App/L.xcstrings': strings }, async (dir) => {
+      const inputs = { mode: 'ratchet', ...(threshold === undefined ? {} : { threshold }) }
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs, baseRef: 'main' })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message.split(',')[0])).toEqual(expected)
+    })
   })
 })

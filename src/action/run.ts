@@ -2,7 +2,12 @@ import type { AnnotationProperties } from '@actions/core'
 import { ConfigError } from '../core/config.js'
 import { BaseRefError } from '../core/revision.js'
 import { CatalogParseError, type Issue } from '../core/types.js'
-import { exitCodeFor, type LintResult } from '../lint.js'
+import {
+  BaseCatalogParseError,
+  exitCodeFor,
+  type LintResult,
+  type WarningTopic,
+} from '../lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations, type Annotation } from '../report/annotations.js'
 import { renderComment, truncate } from '../report/comment.js'
 import {
@@ -54,8 +59,8 @@ export interface ActionRuntime {
 
 /** What the run hands `lint()` to hear from it. */
 export interface LintHooks {
-  /** `lint()`'s `onWarning`: a base comparison that is only approximate. */
-  onWarning(message: string): void
+  /** `lint()`'s `onWarning`: an approximate base comparison, or an unapplied threshold. */
+  onWarning(message: string, topic: WarningTopic): void
 }
 
 /**
@@ -91,11 +96,14 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   const instance = readCommentInstance((name) => rt.getInput(name))
   // A warning about the comparison went only to the checks UI, while the
   // comment and the summary -- where "new" and "pre-existing" are read --
-  // presented it as exact. It goes to all three now.
+  // presented it as exact. It goes to all three now. Any other warning stays
+  // out of those caveats, but holds an annotation slot all the same.
   const caveats: string[] = []
+  let warned = 0
   const result = rt.lint(inputs, {
-    onWarning: (message) => {
-      caveats.push(message)
+    onWarning: (message, topic) => {
+      warned++
+      if (topic === 'comparison') caveats.push(message)
       rt.warning(message)
     },
   })
@@ -104,8 +112,11 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
     // setFailed below is the tenth error, so nine files get an annotation.
     const shown = result.parseErrors.slice(0, DEFAULT_MAX_PER_LEVEL - 1)
     for (const parseError of shown) {
+      // A base copy's annotation sits on the file here, which may well parse,
+      // so its title says up front whose copy is broken.
+      const onBase = parseError instanceof BaseCatalogParseError
       rt.error(parseError.message, {
-        title: 'Unreadable catalog',
+        title: onBase ? 'Unreadable on the base' : 'Unreadable catalog',
         file: parseError.file,
         ...(parseError.line === undefined ? {} : { startLine: parseError.line }),
       })
@@ -131,7 +142,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   const failing = exitCodeFor(result) !== 0
   const closing = failing ? (inputs.fail ? 'error' : 'warning') : undefined
   if (inputs.annotations) {
-    const dropped = emitAnnotations(rt, annotatedIssues(report), closing, caveats.length)
+    const dropped = emitAnnotations(rt, annotatedIssues(report), closing, warned)
     if (dropped > 0) report.annotationsDropped = dropped
   }
 
@@ -218,7 +229,8 @@ export function annotatedIssues(report: ReportInput): Issue[] {
  * is counted as dropped so the comment and the summary still add up.
  *
  * `warned` is how many warnings the check raised before this -- an
- * approximate base comparison -- which hold slots of their own.
+ * approximate base comparison, an unapplied threshold -- which hold slots of
+ * their own.
  */
 function emitAnnotations(
   rt: ActionRuntime,

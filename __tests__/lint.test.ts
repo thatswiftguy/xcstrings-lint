@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { ConfigError, parseConfig } from '../src/core/config.js'
-import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
+import { CatalogParseError } from '../src/core/types.js'
+import { BaseCatalogParseError, BaseRefError, exitCodeFor, lint } from '../src/lint.js'
 import {
   branchRepo,
   commit,
@@ -636,14 +637,41 @@ describe('comparing against a base branch', () => {
     })
   })
 
+  it('says so for an explicit 100 too, and not for the default', () => {
+    // Regression: only a threshold other than 100 was warned about, because
+    // the action could not tell `threshold: 100` from no threshold at all.
+    withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': before }, (dir) => {
+      const said = (options: Partial<Parameters<typeof lint>[0]>) => {
+        const warnings: string[] = []
+        run(dir, { baseRef: 'main', mode: 'ratchet', onWarning: (m) => warnings.push(m), ...options })
+        return warnings
+      }
+      const unapplied = [
+        'threshold 100% is not applied in ratchet mode, which blocks only on new issues. ' +
+          'Use mode: full to gate on coverage.',
+      ]
+      expect(said({ threshold: 100, thresholdExplicit: true })).toEqual(unapplied)
+      // A caller that does not say is taken at its word: it passed one.
+      expect(said({ threshold: 100 })).toEqual(unapplied)
+      expect(said({ threshold: 100, thresholdExplicit: false })).toEqual([])
+    })
+  })
+
   it('degrades to no comparison in full mode when the base cannot be resolved', () => {
     withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
       const notices: string[] = []
-      const { report } = run(dir, { baseRef: 'no-such-branch', onNotice: (m) => notices.push(m) })
-      // Still a complete check; it just cannot say which problems are new.
+      const warnings: string[] = []
+      const { report } = run(dir, {
+        baseRef: 'no-such-branch',
+        onNotice: (m) => notices.push(m),
+        onWarning: (m) => warnings.push(m),
+      })
+      // Still a complete check; it just cannot say which problems are new --
+      // and says so as a warning, since the reader is expecting the split.
       expect(report.comparedToBase).toBe(false)
       expect(report.blocking.map((i) => i.key).sort()).toEqual(['fresh_gap', 'old_gap'])
-      expect(notices.join(' ')).toMatch(/could not resolve the base branch/)
+      expect(warnings.join(' ')).toMatch(/could not resolve the base branch/)
+      expect(notices.join(' ')).not.toMatch(/could not resolve the base branch/)
     })
   })
 
@@ -667,6 +695,25 @@ describe('comparing against a base branch', () => {
       },
     )
   })
+
+  it('marks which unreadable copy is the base’s, not only in the wording', () => {
+    // Regression: only the message said the broken copy was the base's, so
+    // nothing reporting it could tell without parsing English.
+    withRepo(
+      { 'App/L.xcstrings': '{ not json', 'App/M.xcstrings': after },
+      { 'App/L.xcstrings': after, 'App/M.xcstrings': '{ nope' },
+      (dir) => {
+        const { parseErrors } = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(parseErrors.map((e) => [e.file, e instanceof BaseCatalogParseError])).toEqual([
+          ['App/M.xcstrings', false],
+          ['App/L.xcstrings', true],
+        ])
+        expect(parseErrors[1]).toBeInstanceOf(CatalogParseError)
+        expect(parseErrors[1]).toMatchObject({ revision: 'base' })
+        expect(parseErrors[0]).not.toHaveProperty('revision')
+      },
+    )
+  })
 })
 
 describe('a base with a catalog that cannot be read', () => {
@@ -685,13 +732,23 @@ describe('a base with a catalog that cannot be read', () => {
       branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': translatedOnly })
       const base = gitIn(dir, 'rev-parse', 'main')
       const notices: string[] = []
-      const result = run(dir, { baseRef: 'main', onNotice: (m) => notices.push(m) })
+      const warnings: Array<[string, string]> = []
+      const result = run(dir, {
+        baseRef: 'main',
+        onNotice: (m) => notices.push(m),
+        onWarning: (m, topic) => warnings.push([topic, m]),
+      })
       // The repair this pull request makes is exactly what should pass.
       expect(result.parseErrors).toEqual([])
       expect(result.report.comparedToBase).toBe(false)
       expect(exitCodeFor(result)).toBe(0)
-      expect(notices.join('\n')).toContain(`could not read 1 catalog file(s) at ${base}`)
-      expect(notices.join('\n')).toContain('App/L.xcstrings (invalid JSON')
+      // A warning, not a line in the log: the split the reader expects is gone.
+      expect(warnings).toEqual([
+        ['comparison', expect.stringContaining(`could not read 1 catalog file(s) at ${base}`)],
+      ])
+      expect(warnings[0]?.[1]).toContain('App/L.xcstrings (invalid JSON')
+      expect(warnings[0]?.[1]).toContain('reporting every issue without marking which are new')
+      expect(notices.join('\n')).not.toContain('could not read')
     })
   })
 
