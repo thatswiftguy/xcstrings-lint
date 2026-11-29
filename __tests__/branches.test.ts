@@ -606,6 +606,36 @@ describe('duplicate source strings in substitutions', () => {
     expect(issuesFor('file')).toEqual([])
     expect(issuesFor('photo')).toEqual(['files_count'])
   })
+
+  it('tells apart two strings that swap texts between their substitutions', () => {
+    // "3 photos in 2 albums" and "3 albums in 2 photos" share every branch
+    // text; only which substitution says what differs.
+    const counted = (first: string, second: string) => ({
+      localizations: {
+        en: {
+          ...unit('%1$#@a@ in %2$#@b@'),
+          substitutions: {
+            [first]: { argNum: 1, formatSpecifier: 'lld', ...plural({ other: '%arg photos' }) },
+            [second]: { argNum: 2, formatSpecifier: 'lld', ...plural({ other: '%arg albums' }) },
+          },
+        },
+      },
+    })
+    expect(duplicates({ 'photos.in': counted('a', 'b'), 'albums.in': counted('b', 'a') })).toEqual(
+      [],
+    )
+    expect(duplicates({ 'photos.in': counted('a', 'b'), 'photos.also': counted('a', 'b') })).toEqual(
+      ['photos.also'],
+    )
+  })
+
+  it('quotes what a duplicated plural says, not its bare format string', () => {
+    const found = analyzeStrings({
+      'photos.uploaded': { localizations: { en: photos('uploaded') } },
+      'photos.sent': { localizations: { en: photos('uploaded') } },
+    }).issues.filter((i) => i.class === 'duplicateValue')
+    expect(found.map((i) => i.detail)).toEqual(['"%arg photos uploaded" — also on line 4'])
+  })
 })
 
 describe('plural coverage of a substitution', () => {
