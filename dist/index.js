@@ -15638,11 +15638,77 @@ class Request {
     }
   }
 
-  onUpgrade (statusCode, headers, socket) {
+  /**
+   * @param {number|null} statusCode
+   * @param {Buffer[]|null} headers
+   * @param {import('node:stream').Duplex} socket
+   * @param {string} [statusText]
+   */
+  onUpgrade (statusCode, headers, socket, statusText = '') {
+    this.onFinally()
+
     assert(!this.aborted)
     assert(!this.completed)
 
-    return this[kHandler].onUpgrade(statusCode, headers, socket)
+    if (statusCode !== null) {
+      this.#publishUpgradeHeaders(statusCode, headers, statusText)
+    }
+
+    const result = this[kHandler].onUpgrade(statusCode, headers, socket)
+
+    if (!this.aborted) {
+      this.completed = true
+      if (statusCode !== null) {
+        this.#publishUpgradeTrailers()
+      }
+    }
+
+    return result
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {import('node:http2').IncomingHttpHeaders} headers
+   * @param {(headers: import('node:http2').IncomingHttpHeaders) => Buffer[]} parseHeaders
+   * @param {string} [statusText]
+   */
+  onUpgradeResponse (statusCode, headers, parseHeaders, statusText = '') {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.headers.hasSubscribers) {
+      this.#publishUpgradeHeaders(statusCode, parseHeaders(headers), statusText)
+    }
+    this.#publishUpgradeTrailers()
+  }
+
+  /**
+   * @param {Error} error
+   */
+  onUpgradeError (error) {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.error.hasSubscribers) {
+      channels.error.publish({ request: this, error })
+    }
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {Buffer[]} headers
+   * @param {string} statusText
+   */
+  #publishUpgradeHeaders (statusCode, headers, statusText) {
+    if (channels.headers.hasSubscribers) {
+      channels.headers.publish({ request: this, response: { statusCode, headers, statusText } })
+    }
+  }
+
+  #publishUpgradeTrailers () {
+    if (channels.trailers.hasSubscribers) {
+      channels.trailers.publish({ request: this, trailers: [] })
+    }
   }
 
   onComplete (trailers) {
@@ -16780,7 +16846,7 @@ function defaultFactory (origin, opts) {
 }
 
 class Agent extends DispatcherBase {
-  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
     if (typeof factory !== 'function') {
       throw new InvalidArgumentError('factory must be a function.')
     }
@@ -16799,11 +16865,15 @@ class Agent extends DispatcherBase {
       connect = { ...connect }
     }
 
+    if (tls && typeof tls !== 'function') {
+      tls = { ...tls }
+    }
+
     this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
       ? options.interceptors.Agent
       : [createRedirectInterceptor({ maxRedirections })]
 
-    this[kOptions] = { ...util.deepClone(options), connect }
+    this[kOptions] = { ...util.deepClone(options), connect, tls }
     this[kOptions].interceptors = options.interceptors
       ? { ...options.interceptors }
       : undefined
@@ -17541,7 +17611,7 @@ class Parser {
   }
 
   onUpgrade (head) {
-    const { upgrade, client, socket, headers, statusCode } = this
+    const { upgrade, client, socket, headers, statusCode, statusText } = this
 
     assert(upgrade)
     assert(client[kSocket] === socket)
@@ -17576,9 +17646,10 @@ class Parser {
     client.emit('disconnect', client[kUrl], [client], new InformationalError('upgrade'))
 
     try {
-      request.onUpgrade(statusCode, headers, socket)
-    } catch (err) {
-      util.destroy(socket, err)
+      request.onUpgrade(statusCode, headers, socket, statusText)
+    } catch (error) {
+      util.errorRequest(client, request, error)
+      util.destroy(socket, error)
     }
 
     client[kResume]()
@@ -17835,8 +17906,6 @@ async function connectH1 (client, socket) {
   socket[kParser] = new Parser(client, socket, llhttpInstance)
 
   addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     const parser = this[kParser]
 
     // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -17985,7 +18054,7 @@ async function connectH1 (client, socket) {
 
 function clearIdleSocketValidation (socket) {
   if (socket[kIdleSocketValidationTimeout]) {
-    clearTimeout(socket[kIdleSocketValidationTimeout])
+    clearImmediate(socket[kIdleSocketValidationTimeout])
     socket[kIdleSocketValidationTimeout] = null
   }
 
@@ -17994,15 +18063,23 @@ function clearIdleSocketValidation (socket) {
 
 function scheduleIdleSocketValidation (client, socket) {
   socket[kIdleSocketValidation] = 1
-  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+  // Yield to the check phase (after poll) so unsolicited bytes / FIN / RST
+  // already pending on this idle keep-alive socket are processed before the
+  // next request is written (GHSA-35p6-xmwp-9g52).
+  //
+  // setTimeout(0) pays Node's ~1ms timer floor on every sequential reuse
+  // (#5493). setImmediate avoids that, but an *unref'd* Immediate lets poll
+  // block for ~500ms when the event loop is otherwise idle (#5600 / #5606).
+  // A ref'd Immediate both keeps the pending request alive and makes poll
+  // return immediately — the hybrid those issues asked for.
+  socket[kIdleSocketValidationTimeout] = setImmediate(() => {
     socket[kIdleSocketValidationTimeout] = null
     socket[kIdleSocketValidation] = 2
 
     if (client[kSocket] === socket && !socket.destroyed) {
       client[kResume]()
     }
-  }, 0)
-  socket[kIdleSocketValidationTimeout].unref?.()
+  })
 }
 
 /**
@@ -18151,12 +18228,22 @@ function writeH1 (client, request) {
   const socket = client[kSocket]
   clearIdleSocketValidation(socket)
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    util.errorRequest(client, request, err || new RequestAbortedError())
+    if (request.completed) {
+      if (request.upgrade || request.method === 'CONNECT') {
+        util.destroy(socket, new InformationalError('aborted'))
+      }
+      return
+    }
+
+    util.errorRequest(client, request, error || new RequestAbortedError())
 
     util.destroy(body)
     util.destroy(socket, new InformationalError('aborted'))
@@ -18613,6 +18700,7 @@ module.exports = connectH1
 
 
 const assert = __nccwpck_require__(4589)
+const { errorMonitor } = __nccwpck_require__(8474)
 const { pipeline } = __nccwpck_require__(7075)
 const util = __nccwpck_require__(3440)
 const {
@@ -18689,6 +18777,15 @@ function parseH2Headers (headers) {
   return result
 }
 
+/**
+ * @param {import('node:http2').IncomingHttpHeaders} headers
+ * @returns {Buffer[]}
+ */
+function parseH2ResponseHeaders (headers) {
+  const { [HTTP2_HEADER_STATUS]: _statusCode, ...realHeaders } = headers
+  return parseH2Headers(realHeaders)
+}
+
 async function connectH2 (client, socket) {
   client[kSocket] = socket
 
@@ -18738,8 +18835,6 @@ async function connectH2 (client, socket) {
   socket[kHTTP2Session] = session
 
   util.addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     this[kError] = err
 
     this[kClient][kOnError](err)
@@ -18813,8 +18908,6 @@ function resumeH2 (client) {
 }
 
 function onHttp2SessionError (err) {
-  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
   this[kSocket][kError] = err
   this[kClient][kOnError](err)
 }
@@ -18909,22 +19002,32 @@ function writeH2 (client, request) {
   headers[HTTP2_HEADER_AUTHORITY] = host || `${hostname}${port ? `:${port}` : ''}`
   headers[HTTP2_HEADER_METHOD] = method
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    err = err || new RequestAbortedError()
+    if (request.completed) {
+      if (method === 'CONNECT' && stream != null) {
+        util.destroy(stream, error || new RequestAbortedError())
+      }
+      return
+    }
 
-    util.errorRequest(client, request, err)
+    error = error || new RequestAbortedError()
+
+    util.errorRequest(client, request, error)
 
     if (stream != null) {
-      util.destroy(stream, err)
+      util.destroy(stream, error)
     }
 
     // We do not destroy the socket as we can continue using the session
     // the stream get's destroyed and the session remains to create new streams
-    util.destroy(body, err)
+    util.destroy(body, error)
     client[kQueue][client[kRunningIdx]++] = null
     client[kResume]()
   }
@@ -18943,25 +19046,57 @@ function writeH2 (client, request) {
 
   if (method === 'CONNECT') {
     session.ref()
-    // We are already connected, streams are pending, first request
-    // will create a new stream. We trigger a request to create the stream and wait until
-    // `ready` event is triggered
     // We disabled endStream to allow the user to write to the stream
     stream = session.request(headers, { endStream: false, signal })
+    let upgradeResponseFinished = false
 
-    if (stream.id && !stream.pending) {
-      request.onUpgrade(null, null, stream)
-      ++session[kOpenStreams]
-      client[kQueue][client[kRunningIdx]++] = null
-    } else {
-      stream.once('ready', () => {
-        request.onUpgrade(null, null, stream)
-        ++session[kOpenStreams]
-        client[kQueue][client[kRunningIdx]++] = null
-      })
+    /**
+     * @param {import('node:http2').IncomingHttpHeaders} headers
+     */
+    const onResponse = (headers) => {
+      upgradeResponseFinished = true
+      stream.off(errorMonitor, onUpgradeError)
+      request.onUpgradeResponse(Number(headers[HTTP2_HEADER_STATUS]), headers, parseH2ResponseHeaders)
     }
 
+    /**
+     * @param {Error} error
+     */
+    const onUpgradeError = (error) => {
+      upgradeResponseFinished = true
+      stream.off('response', onResponse)
+      request.onUpgradeError(error)
+    }
+
+    const onReady = () => {
+      try {
+        request.onUpgrade(null, null, stream)
+      } catch (error) {
+        stream.off('response', onResponse)
+        abort(error)
+        return
+      }
+
+      if (request.aborted) {
+        return
+      }
+
+      stream.off('error', abort)
+      stream.once(errorMonitor, onUpgradeError)
+      client[kQueue][client[kRunningIdx]++] = null
+    }
+
+    stream.once('response', onResponse)
+    stream.once('error', abort)
+    ++session[kOpenStreams]
+    onReady()
+
     stream.once('close', () => {
+      if (!upgradeResponseFinished && request.completed) {
+        stream.off('response', onResponse)
+        stream.off(errorMonitor, onUpgradeError)
+        request.onUpgradeError(new InformationalError(`HTTP/2: "stream error" received - code ${stream.rstCode}`))
+      }
       session[kOpenStreams] -= 1
       if (session[kOpenStreams] === 0) session.unref()
     })
@@ -19470,9 +19605,10 @@ class Client extends DispatcherBase {
     // h2
     maxConcurrentStreams,
     allowH2,
-    webSocket
+    webSocket,
+    eventSource
   } = {}) {
-    super({ webSocket })
+    super({ webSocket, eventSource })
 
     if (keepAlive !== undefined) {
       throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -19993,6 +20129,7 @@ module.exports = Client
 
 
 
+const buffer = __nccwpck_require__(4573)
 const Dispatcher = __nccwpck_require__(883)
 const {
   ClientDestroyedError,
@@ -20005,6 +20142,7 @@ const kOnDestroyed = Symbol('onDestroyed')
 const kOnClosed = Symbol('onClosed')
 const kInterceptedDispatch = Symbol('Intercepted Dispatch')
 const kWebSocketOptions = Symbol('webSocketOptions')
+const kEventSourceOptions = Symbol('eventSourceOptions')
 
 class DispatcherBase extends Dispatcher {
   constructor (opts) {
@@ -20015,12 +20153,19 @@ class DispatcherBase extends Dispatcher {
     this[kClosed] = false
     this[kOnClosed] = []
     this[kWebSocketOptions] = opts?.webSocket ?? {}
+    this[kEventSourceOptions] = opts?.eventSource ?? {}
   }
 
   get webSocketOptions () {
     return {
       maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
       maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+    }
+  }
+
+  get eventSourceOptions () {
+    return {
+      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
     }
   }
 
@@ -21660,6 +21805,7 @@ class RetryHandler {
     this.end = null
     this.etag = null
     this.resume = null
+    this.headersSent = false
 
     // Handle possible onConnect duplication
     this.handler.onConnect(reason => {
@@ -21670,6 +21816,20 @@ class RetryHandler {
         this.reason = reason
       }
     })
+  }
+
+  checkpointResponseEnd (headers, resume) {
+    if (this.end == null && this.opts.method !== 'HEAD') {
+      const contentLength = headers['content-length']
+      this.end = contentLength != null ? Number(contentLength) - 1 : null
+
+      assert(
+        this.end == null || Number.isFinite(this.end),
+        'invalid content-length'
+      )
+    }
+
+    this.resume = this.end != null ? resume : null
   }
 
   onRequestSent () {
@@ -21760,7 +21920,12 @@ class RetryHandler {
     this.retryCount += 1
 
     if (statusCode >= 300) {
-      if (this.retryOpts.statusCodes.includes(statusCode) === false) {
+      // Only expose a response if no earlier attempt has reached the caller.
+      // Otherwise abort this attempt so the error settles the existing body
+      // instead of replacing it with a new response.
+      if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
+        this.headersSent = true
+        this.checkpointResponseEnd(headers, resume)
         return this.handler.onHeaders(
           statusCode,
           rawHeaders,
@@ -21829,8 +21994,15 @@ class RetryHandler {
 
       const { start, size, end = size - 1 } = contentRange
 
-      assert(this.start === start, 'content-range mismatch')
-      assert(this.end == null || this.end === end, 'content-range mismatch')
+      if (this.start !== start || (this.end != null && this.end !== end)) {
+        this.abort(
+          new RequestRetryError('Content-Range mismatch', statusCode, {
+            headers,
+            data: { count: this.retryCount }
+          })
+        )
+        return false
+      }
 
       this.resume = resume
       return true
@@ -21842,6 +22014,7 @@ class RetryHandler {
         const range = parseRangeHeader(headers['content-range'])
 
         if (range == null) {
+          this.headersSent = true
           return this.handler.onHeaders(
             statusCode,
             rawHeaders,
@@ -21880,6 +22053,7 @@ class RetryHandler {
       )
 
       this.resume = resume
+      this.headersSent = true
       this.etag = headers.etag != null ? headers.etag : null
 
       // Weak etags are not useful for comparison nor cache
@@ -21919,7 +22093,7 @@ class RetryHandler {
   }
 
   onError (err) {
-    if (this.aborted || isDisturbed(this.opts.body)) {
+    if (this.aborted || isDisturbed(this.opts.body) || (this.headersSent && this.resume == null)) {
       return this.handler.onError(err)
     }
 
@@ -26353,6 +26527,7 @@ module.exports = {
 /***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
 
 
+const buffer = __nccwpck_require__(4573)
 const { Transform } = __nccwpck_require__(7075)
 const { isASCIINumber, isValidLastEventId } = __nccwpck_require__(4811)
 
@@ -26376,6 +26551,63 @@ const COLON = 0x3A
  * @type {32} SPACE
  */
 const SPACE = 0x20
+
+const defaultMaxEventSize = buffer.kStringMaxLength
+
+const DATA = Buffer.from('data')
+const EVENT = Buffer.from('event')
+const ID = Buffer.from('id')
+const RETRY = Buffer.from('retry')
+
+// Each data field creates a string node, and each unconsumed input chunk keeps
+// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+const minParserItems = 1024
+const maxParserItems = 131072
+const bytesPerParserItem = 128
+
+function isASCIINumberBytes (buffer, start) {
+  if (start >= buffer.length) {
+    return false
+  }
+
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] < 0x30 || buffer[i] > 0x39) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isValidLastEventIdBytes (buffer, start) {
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] === 0x00) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isFieldName (line, length, field) {
+  if (length !== field.length) {
+    return false
+  }
+
+  for (let i = 0; i < length; i++) {
+    if (line[i] !== field[i]) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function createMaxEventSizeExceededError () {
+  const error = new Error('EventSource message size exceeded')
+  error.aborted = false
+  return error
+}
 
 /**
  * @typedef {object} EventSourceStreamEvent
@@ -26417,11 +26649,21 @@ class EventSourceStream extends Transform {
   eventEndCheck = false
 
   /**
-   * @type {Buffer}
+   * @type {Buffer[]}
    */
-  buffer = null
+  chunks = []
 
+  chunkIndex = 0
   pos = 0
+  lineChunkIndex = 0
+  linePos = 0
+  lineLength = 0
+  eventSize = 0
+  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+  dataLineCount = 0
+  maxEventSize
+  maxDataLines
+  maxBufferedChunks
 
   event = {
     data: undefined,
@@ -26432,6 +26674,7 @@ class EventSourceStream extends Transform {
 
   /**
    * @param {object} options
+   * @param {number} [options.maxEventSize]
    * @param {eventSourceSettings} options.eventSourceSettings
    * @param {Function} [options.push]
    */
@@ -26443,6 +26686,12 @@ class EventSourceStream extends Transform {
     super(options)
 
     this.state = options.eventSourceSettings || {}
+    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize
+    const parserItemLimit = this.maxEventSize > 0
+      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+      : 0
+    this.maxDataLines = parserItemLimit
+    this.maxBufferedChunks = parserItemLimit
     if (options.push) {
       this.push = options.push
     }
@@ -26460,92 +26709,28 @@ class EventSourceStream extends Transform {
       return
     }
 
-    // Cache the chunk in the buffer, as the data might not be complete while
-    // processing it
-    // TODO: Investigate if there is a more performant way to handle
-    // incoming chunks
-    // see: https://github.com/nodejs/undici/issues/2630
-    if (this.buffer) {
-      this.buffer = Buffer.concat([this.buffer, chunk])
-    } else {
-      this.buffer = chunk
+    // A leading line ending can immediately release the currently buffered
+    // line, even when it uses the final allowed chunk slot.
+    if (this.maxEventSize > 0 &&
+        this.chunks.length >= this.maxBufferedChunks &&
+        chunk[0] !== LF && chunk[0] !== CR) {
+      callback(createMaxEventSizeExceededError())
+      return
     }
+    this.chunks.push(chunk)
 
     // Strip leading byte-order-mark if we opened the stream and started
     // the processing of the incoming data
     if (this.checkBOM) {
-      switch (this.buffer.length) {
-        case 1:
-          // Check if the first byte is the same as the first byte of the BOM
-          if (this.buffer[0] === BOM[0]) {
-            // If it is, we need to wait for more data
-            callback()
-            return
-          }
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-
-          // The buffer only contains one byte so we need to wait for more data
-          callback()
-          return
-        case 2:
-          // Check if the first two bytes are the same as the first two bytes
-          // of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1]
-          ) {
-            // If it is, we need to wait for more data, because the third byte
-            // is needed to determine if it is the BOM or not
-            callback()
-            return
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-          break
-        case 3:
-          // Check if the first three bytes are the same as the first three
-          // bytes of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // If it is, we can drop the buffered data, as it is only the BOM
-            this.buffer = Buffer.alloc(0)
-            // Set the checkBOM flag to false as we don't need to check for the
-            // BOM anymore
-            this.checkBOM = false
-
-            // Await more data
-            callback()
-            return
-          }
-          // If it is not the BOM, we can start processing the data
-          this.checkBOM = false
-          break
-        default:
-          // The buffer is longer than 3 bytes, so we can drop the BOM if it is
-          // present
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // Remove the BOM from the buffer
-            this.buffer = this.buffer.subarray(3)
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          this.checkBOM = false
-          break
+      if (this.handleBOM()) {
+        callback()
+        return
       }
     }
 
-    while (this.pos < this.buffer.length) {
+    while (this.hasCurrentByte()) {
+      const byte = this.currentByte()
+
       // If the previous line ended with an end-of-line, we need to check
       // if the next character is also an end-of-line.
       if (this.eventEndCheck) {
@@ -26558,10 +26743,9 @@ class EventSourceStream extends Transform {
         if (this.crlfCheck) {
           // If the current character is a line feed, we can remove it
           // from the buffer and reset the crlfCheck flag
-          if (this.buffer[this.pos] === LF) {
-            this.buffer = this.buffer.subarray(this.pos + 1)
-            this.pos = 0
+          if (byte === LF) {
             this.crlfCheck = false
+            this.consumeCurrentByte()
 
             // It is possible that the line feed is not the end of the
             // event. We need to check if the next character is an
@@ -26577,19 +26761,17 @@ class EventSourceStream extends Transform {
           this.crlfCheck = false
         }
 
-        if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+        if (byte === LF || byte === CR) {
           // If the current character is a carriage return, we need to
           // set the crlfCheck flag to true, as we need to check if the
           // next character is a line feed so we can remove it from the
           // buffer
-          if (this.buffer[this.pos] === CR) {
+          if (byte === CR) {
             this.crlfCheck = true
           }
 
-          this.buffer = this.buffer.subarray(this.pos + 1)
-          this.pos = 0
-          if (
-            this.event.data !== undefined || this.event.event || this.event.id || this.event.retry) {
+          this.consumeCurrentByte()
+          if (this.hasPendingEvent()) {
             this.processEvent(this.event)
           }
           this.clearEvent()
@@ -26603,22 +26785,23 @@ class EventSourceStream extends Transform {
 
       // If the current character is an end-of-line, we can process the
       // line
-      if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+      if (byte === LF || byte === CR) {
         // If the current character is a carriage return, we need to
         // set the crlfCheck flag to true, as we need to check if the
         // next character is a line feed
-        if (this.buffer[this.pos] === CR) {
+        if (byte === CR) {
           this.crlfCheck = true
         }
 
         // In any case, we can process the line as we reached an
         // end-of-line character
-        this.parseLine(this.buffer.subarray(0, this.pos), this.event)
-
-        // Remove the processed line from the buffer
-        this.buffer = this.buffer.subarray(this.pos + 1)
-        // Reset the position as we removed the processed line from the buffer
-        this.pos = 0
+        try {
+          this.parseLine(this.readLine(), this.event)
+        } catch (error) {
+          callback(error)
+          return
+        }
+        this.consumeCurrentByte()
         // A line was processed and this could be the end of the event. We need
         // to check if the next line is empty to determine if the event is
         // finished.
@@ -26626,15 +26809,28 @@ class EventSourceStream extends Transform {
         continue
       }
 
-      this.pos++
+      // readLine() is only called after CR or LF. Reject an unfinished line
+      // before it can retain an unbounded number of decoded chunks. The seven
+      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+        callback(createMaxEventSizeExceededError())
+        return
+      }
+      this.advanceCursor()
     }
 
     callback()
   }
 
+  _destroy (error, callback) {
+    this.chunks.length = 0
+    this.clearEvent()
+    super._destroy(error, callback)
+  }
+
   /**
    * @param {Buffer} line
-   * @param {EventStreamEvent} event
+   * @param {EventSourceStreamEvent} event
    */
   parseLine (line, event) {
     // If the line is empty (a blank line)
@@ -26651,65 +26847,72 @@ class EventSourceStream extends Transform {
       return
     }
 
-    let field = ''
-    let value = ''
+    let fieldLength = line.length
+    let valueStart = line.length
 
     // If the line contains a U+003A COLON character (:)
     if (colonPosition !== -1) {
-      // Collect the characters on the line before the first U+003A COLON
-      // character (:), and let field be that string.
-      // TODO: Investigate if there is a more performant way to extract the
-      // field
-      // see: https://github.com/nodejs/undici/issues/2630
-      field = line.subarray(0, colonPosition).toString('utf8')
+      fieldLength = colonPosition
 
       // Collect the characters on the line after the first U+003A COLON
       // character (:), and let value be that string.
       // If value starts with a U+0020 SPACE character, remove it from value.
-      let valueStart = colonPosition + 1
+      valueStart = colonPosition + 1
       if (line[valueStart] === SPACE) {
         ++valueStart
       }
-      // TODO: Investigate if there is a more performant way to extract the
-      // value
-      // see: https://github.com/nodejs/undici/issues/2630
-      value = line.subarray(valueStart).toString('utf8')
-
-      // Otherwise, the string is not empty but does not contain a U+003A COLON
-      // character (:)
-    } else {
-      // Process the field using the steps described below, using the whole
-      // line as the field name, and the empty string as the field value.
-      field = line.toString('utf8')
-      value = ''
     }
 
-    // Modify the event with the field name and value. The value is also
-    // decoded as UTF-8
-    switch (field) {
-      case 'data':
-        if (event[field] === undefined) {
-          event[field] = value
-        } else {
-          event[field] += `\n${value}`
-        }
-        break
-      case 'retry':
-        if (isASCIINumber(value)) {
-          event[field] = value
-        }
-        break
-      case 'id':
-        if (isValidLastEventId(value)) {
-          event[field] = value
-        }
-        break
-      case 'event':
-        if (value.length > 0) {
-          event[field] = value
-        }
-        break
+    if (isFieldName(line, fieldLength, DATA)) {
+      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+        throw createMaxEventSizeExceededError()
+      }
+      const valueBytes = line.length - valueStart
+      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes
+      this.setEventFieldSize('data', dataSize)
+
+      const value = line.toString('utf8', valueStart)
+
+      if (event.data === undefined) {
+        event.data = value
+      } else {
+        event.data += `\n${value}`
+      }
+      this.dataLineCount++
+      return
     }
+
+    if (isFieldName(line, fieldLength, RETRY)) {
+      if (isASCIINumberBytes(line, valueStart)) {
+        this.setEventFieldSize('retry', line.length - valueStart)
+        event.retry = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, ID)) {
+      if (isValidLastEventIdBytes(line, valueStart)) {
+        this.setEventFieldSize('id', line.length - valueStart)
+        event.id = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, EVENT)) {
+      if (valueStart < line.length) {
+        this.setEventFieldSize('event', line.length - valueStart)
+        event.event = line.toString('utf8', valueStart)
+      }
+    }
+  }
+
+  setEventFieldSize (field, size) {
+    const eventSize = this.eventSize - this.eventFieldSizes[field] + size
+    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+      throw createMaxEventSizeExceededError()
+    }
+    this.eventSize = eventSize
+    this.eventFieldSizes[field] = size
   }
 
   /**
@@ -26738,12 +26941,159 @@ class EventSourceStream extends Transform {
   }
 
   clearEvent () {
-    this.event = {
-      data: undefined,
-      event: undefined,
-      id: undefined,
-      retry: undefined
+    this.event.data = undefined
+    this.event.event = undefined
+    this.event.id = undefined
+    this.event.retry = undefined
+    this.eventSize = 0
+    this.dataLineCount = 0
+    this.eventFieldSizes.data = 0
+    this.eventFieldSizes.event = 0
+    this.eventFieldSizes.id = 0
+    this.eventFieldSizes.retry = 0
+  }
+
+  hasPendingEvent () {
+    return this.event.data !== undefined ||
+      this.event.event !== undefined ||
+      this.event.id !== undefined ||
+      this.event.retry !== undefined
+  }
+
+  hasCurrentByte () {
+    return this.chunkIndex < this.chunks.length &&
+      this.pos < this.chunks[this.chunkIndex].length
+  }
+
+  currentByte () {
+    return this.chunks[this.chunkIndex][this.pos]
+  }
+
+  consumeCurrentByte () {
+    this.advanceCursor()
+    this.syncLineStartToCursor()
+  }
+
+  advanceCursor () {
+    this.pos++
+
+    while (this.chunkIndex < this.chunks.length && this.pos >= this.chunks[this.chunkIndex].length) {
+      this.chunkIndex++
+      this.pos = 0
     }
+  }
+
+  syncLineStartToCursor () {
+    this.lineChunkIndex = this.chunkIndex
+    this.linePos = this.pos
+    this.lineLength = 0
+    this.dropConsumedChunks()
+  }
+
+  dropConsumedChunks () {
+    if (this.lineChunkIndex > 0) {
+      const consumed = this.lineChunkIndex
+      this.chunks.splice(0, consumed)
+      this.lineChunkIndex = 0
+      this.chunkIndex -= consumed
+    }
+
+    if (this.chunkIndex === this.chunks.length) {
+      this.chunks.length = 0
+      this.chunkIndex = 0
+      this.pos = 0
+      this.lineChunkIndex = 0
+      this.linePos = 0
+    }
+  }
+
+  readLine () {
+    if (this.lineChunkIndex === this.chunkIndex) {
+      return this.chunks[this.chunkIndex].subarray(this.linePos, this.pos)
+    }
+
+    const chunks = []
+    let length = 0
+
+    for (let i = this.lineChunkIndex; i <= this.chunkIndex; i++) {
+      const chunk = this.chunks[i]
+      const start = i === this.lineChunkIndex ? this.linePos : 0
+      const end = i === this.chunkIndex ? this.pos : chunk.length
+      const slice = chunk.subarray(start, end)
+      length += slice.length
+      chunks.push(slice)
+    }
+
+    return Buffer.concat(chunks, length)
+  }
+
+  peekBufferedByte (offset) {
+    let chunkIndex = this.lineChunkIndex
+    let pos = this.linePos
+
+    while (chunkIndex < this.chunks.length) {
+      const chunk = this.chunks[chunkIndex]
+      const remaining = chunk.length - pos
+
+      if (offset < remaining) {
+        return chunk[pos + offset]
+      }
+
+      offset -= remaining
+      chunkIndex++
+      pos = 0
+    }
+  }
+
+  discardLeadingBytes (count) {
+    while (count > 0 && this.lineChunkIndex < this.chunks.length) {
+      const chunk = this.chunks[this.lineChunkIndex]
+      const remaining = chunk.length - this.linePos
+
+      if (count < remaining) {
+        this.linePos += count
+        count = 0
+      } else {
+        count -= remaining
+        this.lineChunkIndex++
+        this.linePos = 0
+      }
+    }
+
+    this.chunkIndex = this.lineChunkIndex
+    this.pos = this.linePos
+    this.dropConsumedChunks()
+  }
+
+  handleBOM () {
+    const first = this.peekBufferedByte(0)
+    const second = this.peekBufferedByte(1)
+    const third = this.peekBufferedByte(2)
+
+    if (second === undefined) {
+      if (first === BOM[0]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return true
+    }
+
+    if (third === undefined) {
+      if (first === BOM[0] && second === BOM[1]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return false
+    }
+
+    if (first === BOM[0] && second === BOM[1] && third === BOM[2]) {
+      this.discardLeadingBytes(3)
+    }
+
+    this.checkBOM = false
+    return !this.hasCurrentByte()
   }
 }
 
@@ -26770,6 +27120,7 @@ const { isNetworkError } = __nccwpck_require__(9051)
 const { delay } = __nccwpck_require__(4811)
 const { kEnumerableProperty } = __nccwpck_require__(3440)
 const { environmentSettingsObject } = __nccwpck_require__(3168)
+const { getGlobalDispatcher } = __nccwpck_require__(2581)
 
 let experimentalWarned = false
 
@@ -27051,6 +27402,7 @@ class EventSource extends EventTarget {
 
       const eventSourceStream = new EventSourceStream({
         eventSourceSettings: this.#state,
+        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
         push: (event) => {
           this.dispatchEvent(createFastMessageEvent(
             event.type,
@@ -27229,7 +27581,8 @@ webidl.converters.EventSourceInitDict = webidl.dictionaryConverter([
   },
   {
     key: 'dispatcher', // undici only
-    converter: webidl.converters.any
+    converter: webidl.converters.any,
+    defaultValue: () => getGlobalDispatcher()
   }
 ])
 
@@ -32325,8 +32678,10 @@ async function httpNetworkFetch (
   // 19. Run these steps in parallel:
 
   //    1. Run these steps, but abort when fetchParams is canceled:
-  fetchParams.controller.onAborted = onAborted
-  fetchParams.controller.on('terminated', onAborted)
+  if (!fetchParams.controller.resume) {
+    fetchParams.controller.on('terminated', onAborted)
+  }
+
   fetchParams.controller.resume = async () => {
     // 1. While true
     while (true) {
@@ -32495,8 +32850,6 @@ async function httpNetworkFetch (
           }
           location = headersList.get('location', true)
 
-          this.body = new Readable({ read: resume })
-
           const decoders = []
 
           const willFollow = location && request.redirect === 'follow' &&
@@ -32514,7 +32867,7 @@ async function httpNetworkFetch (
             // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
             const maxContentEncodings = 5
             if (codings.length > maxContentEncodings) {
-              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
+              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
               return true
             }
 
@@ -32546,6 +32899,8 @@ async function httpNetworkFetch (
               }
             }
           }
+
+          this.body = new Readable({ read: resume })
 
           const onError = this.onError.bind(this)
 
@@ -32591,10 +32946,6 @@ async function httpNetworkFetch (
         onComplete () {
           if (this.abort) {
             fetchParams.controller.off('terminated', this.abort)
-          }
-
-          if (fetchParams.controller.onAborted) {
-            fetchParams.controller.off('terminated', fetchParams.controller.onAborted)
           }
 
           fetchParams.controller.ended = true
@@ -38012,7 +38363,7 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
         // is specified, the server needs to include the same field and one of
         // the selected subprotocol values in its response for the connection to
         // be established.
-        if (!requestProtocols.includes(secProtocol)) {
+        if (requestProtocols === null || !requestProtocols.includes(secProtocol)) {
           failWebsocketConnection(ws, 'Protocol was not set in the opening handshake.')
           return
         }
@@ -38773,7 +39124,12 @@ class PerMessageDeflate {
 
         if (this.#maxPayloadSize > 0 && this.#inflate[kLength] > this.#maxPayloadSize) {
           callback(new MessageSizeExceededError())
+          // The inflater may still hold buffered input that can emit a late
+          // zlib error. Remove the data listener, then deterministically stop
+          // the stream so a subsequent 'error' cannot fire without a listener
+          // (which would terminate the process as an unhandled error event).
           this.#inflate.removeAllListeners()
+          this.#inflate.destroy()
           this.#inflate = null
           return
         }
@@ -39066,6 +39422,20 @@ class ByteParser extends Writable {
         if (isControlFrame(this.#info.opcode)) {
           this.#loop = this.parseControlFrame(body)
           this.#state = parserStates.INFO
+
+          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+          // stop parsing and resume on drain so a PING flood cannot grow the
+          // outbound queue without bound.
+          const socket = this.ws[kResponse].socket
+          if (this.#loop && socket.writableNeedDrain) {
+            this.#loop = false
+            socket.once('drain', () => {
+              if (this.destroyed) return
+              this.#loop = true
+              this.run(callback)
+            })
+            return
+          }
         } else {
           if (!this.#info.compressed) {
             if (!this.writeFragments(body)) {
@@ -49593,6 +49963,36 @@ exports.visitAsync = visitAsync;
 /******/ 	};
 /******/ })();
 /******/ 
+/******/ /* webpack/runtime/create fake namespace object */
+/******/ (() => {
+/******/ 	var getProto = Object.getPrototypeOf ? (obj) => (Object.getPrototypeOf(obj)) : (obj) => (obj.__proto__);
+/******/ 	var leafPrototypes;
+/******/ 	// create a fake namespace object
+/******/ 	// mode & 1: value is a module id, require it
+/******/ 	// mode & 2: merge all properties of value into the ns
+/******/ 	// mode & 4: return value when already ns object
+/******/ 	// mode & 16: return value when it's Promise-like
+/******/ 	// mode & 8|1: behave like require
+/******/ 	__nccwpck_require__.t = function(value, mode) {
+/******/ 		if(mode & 1) value = this(value);
+/******/ 		if(mode & 8) return value;
+/******/ 		if(typeof value === 'object' && value) {
+/******/ 			if((mode & 4) && value.__esModule) return value;
+/******/ 			if((mode & 16) && typeof value.then === 'function') return value;
+/******/ 		}
+/******/ 		var ns = Object.create(null);
+/******/ 		__nccwpck_require__.r(ns);
+/******/ 		var def = {};
+/******/ 		leafPrototypes = leafPrototypes || [null, getProto({}), getProto([]), getProto(getProto)];
+/******/ 		for(var current = mode & 2 && value; typeof current == 'object' && !~leafPrototypes.indexOf(current); current = getProto(current)) {
+/******/ 			Object.getOwnPropertyNames(current).forEach((key) => (def[key] = () => (value[key])));
+/******/ 		}
+/******/ 		def['default'] = () => (value);
+/******/ 		__nccwpck_require__.d(ns, def);
+/******/ 		return ns;
+/******/ 	};
+/******/ })();
+/******/ 
 /******/ /* webpack/runtime/define property getters */
 /******/ (() => {
 /******/ 	// define getter functions for harmony exports
@@ -49610,12 +50010,69 @@ exports.visitAsync = visitAsync;
 /******/ 	__nccwpck_require__.o = (obj, prop) => (Object.prototype.hasOwnProperty.call(obj, prop))
 /******/ })();
 /******/ 
+/******/ /* webpack/runtime/make namespace object */
+/******/ (() => {
+/******/ 	// define __esModule on exports
+/******/ 	__nccwpck_require__.r = (exports) => {
+/******/ 		if(typeof Symbol !== 'undefined' && Symbol.toStringTag) {
+/******/ 			Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' });
+/******/ 		}
+/******/ 		Object.defineProperty(exports, '__esModule', { value: true });
+/******/ 	};
+/******/ })();
+/******/ 
 /******/ /* webpack/runtime/compat */
 /******/ 
 /******/ if (typeof __nccwpck_require__ !== 'undefined') __nccwpck_require__.ab = new URL('.', import.meta.url).pathname.slice(import.meta.url.match(/^file:\/\/\/\w:/) ? 1 : 0, -1) + "/";
 /******/ 
 /************************************************************************/
 var __webpack_exports__ = {};
+
+// NAMESPACE OBJECT: ./node_modules/@actions/core/lib/platform.js
+var platform_namespaceObject = {};
+__nccwpck_require__.r(platform_namespaceObject);
+__nccwpck_require__.d(platform_namespaceObject, {
+  arch: () => (arch),
+  getDetails: () => (getDetails),
+  isLinux: () => (isLinux),
+  isMacOS: () => (isMacOS),
+  isWindows: () => (isWindows),
+  platform: () => (platform)
+});
+
+// NAMESPACE OBJECT: ./node_modules/@actions/core/lib/core.js
+var core_namespaceObject = {};
+__nccwpck_require__.r(core_namespaceObject);
+__nccwpck_require__.d(core_namespaceObject, {
+  ExitCode: () => (ExitCode),
+  addPath: () => (addPath),
+  debug: () => (debug),
+  endGroup: () => (endGroup),
+  error: () => (error),
+  exportVariable: () => (exportVariable),
+  getBooleanInput: () => (getBooleanInput),
+  getIDToken: () => (getIDToken),
+  getInput: () => (getInput),
+  getMultilineInput: () => (getMultilineInput),
+  getState: () => (getState),
+  group: () => (group),
+  info: () => (info),
+  isDebug: () => (isDebug),
+  markdownSummary: () => (markdownSummary),
+  notice: () => (notice),
+  platform: () => (platform_namespaceObject),
+  saveState: () => (saveState),
+  setCommandEcho: () => (setCommandEcho),
+  setFailed: () => (setFailed),
+  setOutput: () => (setOutput),
+  setSecret: () => (setSecret),
+  startGroup: () => (startGroup),
+  summary: () => (summary),
+  toPlatformPath: () => (toPlatformPath),
+  toPosixPath: () => (toPosixPath),
+  toWin32Path: () => (toWin32Path),
+  warning: () => (warning)
+});
 
 // EXTERNAL MODULE: external "os"
 var external_os_ = __nccwpck_require__(857);
@@ -49626,7 +50083,7 @@ var external_os_ = __nccwpck_require__(857);
  * Sanitizes an input into a string so it can be passed into issueCommand safely
  * @param input input to sanitize into a string
  */
-function utils_toCommandValue(input) {
+function toCommandValue(input) {
     if (input === null || input === undefined) {
         return '';
     }
@@ -49641,7 +50098,7 @@ function utils_toCommandValue(input) {
  * @returns The command properties to send with the actual annotation command
  * See IssueCommandProperties: https://github.com/actions/runner/blob/main/src/Runner.Worker/ActionCommandManager.cs#L646
  */
-function utils_toCommandProperties(annotationProperties) {
+function toCommandProperties(annotationProperties) {
     if (!Object.keys(annotationProperties).length) {
         return {};
     }
@@ -49691,12 +50148,12 @@ function utils_toCommandProperties(annotationProperties) {
  * This is an internal utility function that powers the public API functions
  * such as setSecret, warning, error, and exportVariable.
  */
-function command_issueCommand(command, properties, message) {
+function issueCommand(command, properties, message) {
     const cmd = new Command(command, properties, message);
     process.stdout.write(cmd.toString() + external_os_.EOL);
 }
-function command_issue(name, message = '') {
-    command_issueCommand(name, {}, message);
+function issue(name, message = '') {
+    issueCommand(name, {}, message);
 }
 const CMD_STRING = '::';
 class Command {
@@ -49733,13 +50190,13 @@ class Command {
     }
 }
 function escapeData(s) {
-    return utils_toCommandValue(s)
+    return toCommandValue(s)
         .replace(/%/g, '%25')
         .replace(/\r/g, '%0D')
         .replace(/\n/g, '%0A');
 }
 function escapeProperty(s) {
-    return utils_toCommandValue(s)
+    return toCommandValue(s)
         .replace(/%/g, '%25')
         .replace(/\r/g, '%0D')
         .replace(/\n/g, '%0A')
@@ -49759,7 +50216,7 @@ var external_fs_ = __nccwpck_require__(9896);
 
 
 
-function file_command_issueFileCommand(command, message) {
+function issueFileCommand(command, message) {
     const filePath = process.env[`GITHUB_${command}`];
     if (!filePath) {
         throw new Error(`Unable to find environment variable for file command ${command}`);
@@ -49767,13 +50224,13 @@ function file_command_issueFileCommand(command, message) {
     if (!external_fs_.existsSync(filePath)) {
         throw new Error(`Missing file at path: ${filePath}`);
     }
-    external_fs_.appendFileSync(filePath, `${utils_toCommandValue(message)}${external_os_.EOL}`, {
+    external_fs_.appendFileSync(filePath, `${toCommandValue(message)}${external_os_.EOL}`, {
         encoding: 'utf8'
     });
 }
-function file_command_prepareKeyValueMessage(key, value) {
+function prepareKeyValueMessage(key, value) {
     const delimiter = `ghadelimiter_${external_crypto_namespaceObject.randomUUID()}`;
-    const convertedValue = utils_toCommandValue(value);
+    const convertedValue = toCommandValue(value);
     // These should realistically never happen, but just in case someone finds a
     // way to exploit uuid generation let's not allow keys or values that contain
     // the delimiter.
@@ -49790,8 +50247,10 @@ function file_command_prepareKeyValueMessage(key, value) {
 var external_path_ = __nccwpck_require__(6928);
 // EXTERNAL MODULE: external "http"
 var external_http_ = __nccwpck_require__(8611);
+var external_http_namespaceObject = /*#__PURE__*/__nccwpck_require__.t(external_http_, 2);
 // EXTERNAL MODULE: external "https"
 var external_https_ = __nccwpck_require__(5692);
+var external_https_namespaceObject = /*#__PURE__*/__nccwpck_require__.t(external_https_, 2);
 ;// CONCATENATED MODULE: ./node_modules/@actions/http-client/lib/proxy.js
 function getProxyUrl(reqUrl) {
     const usingSsl = reqUrl.protocol === 'https:';
@@ -49884,7 +50343,7 @@ class DecodedURL extends URL {
 }
 //# sourceMappingURL=proxy.js.map
 // EXTERNAL MODULE: ./node_modules/tunnel/index.js
-var node_modules_tunnel = __nccwpck_require__(770);
+var tunnel = __nccwpck_require__(770);
 // EXTERNAL MODULE: ./node_modules/undici/index.js
 var undici = __nccwpck_require__(6752);
 ;// CONCATENATED MODULE: ./node_modules/@actions/http-client/lib/index.js
@@ -49962,7 +50421,7 @@ const HttpResponseRetryCodes = [
     HttpCodes.ServiceUnavailable,
     HttpCodes.GatewayTimeout
 ];
-const RetryableHttpVerbs = (/* unused pure expression or super */ null && (['OPTIONS', 'GET', 'DELETE', 'HEAD']));
+const RetryableHttpVerbs = ['OPTIONS', 'GET', 'DELETE', 'HEAD'];
 const ExponentialBackoffCeiling = 10;
 const ExponentialBackoffTimeSlice = 5;
 class HttpClientError extends Error {
@@ -50008,7 +50467,7 @@ function isHttps(requestUrl) {
     const parsedUrl = new URL(requestUrl);
     return parsedUrl.protocol === 'https:';
 }
-class lib_HttpClient {
+class HttpClient {
     constructor(userAgent, handlers, requestOptions) {
         this._ignoreSslError = false;
         this._allowRedirects = true;
@@ -50311,7 +50770,7 @@ class lib_HttpClient {
     }
     getAgentDispatcher(serverUrl) {
         const parsedUrl = new URL(serverUrl);
-        const proxyUrl = pm.getProxyUrl(parsedUrl);
+        const proxyUrl = getProxyUrl(parsedUrl);
         const useProxy = proxyUrl && proxyUrl.hostname;
         if (!useProxy) {
             return;
@@ -50322,7 +50781,7 @@ class lib_HttpClient {
         const info = {};
         info.parsedUrl = requestUrl;
         const usingSsl = info.parsedUrl.protocol === 'https:';
-        info.httpModule = usingSsl ? https : http;
+        info.httpModule = usingSsl ? external_https_namespaceObject : external_http_namespaceObject;
         const defaultPort = usingSsl ? 443 : 80;
         info.options = {};
         info.options.host = info.parsedUrl.hostname;
@@ -50421,7 +50880,7 @@ class lib_HttpClient {
     }
     _getAgent(parsedUrl) {
         let agent;
-        const proxyUrl = pm.getProxyUrl(parsedUrl);
+        const proxyUrl = getProxyUrl(parsedUrl);
         const useProxy = proxyUrl && proxyUrl.hostname;
         if (this._keepAlive && useProxy) {
             agent = this._proxyAgent;
@@ -50436,7 +50895,7 @@ class lib_HttpClient {
         const usingSsl = parsedUrl.protocol === 'https:';
         let maxSockets = 100;
         if (this.requestOptions) {
-            maxSockets = this.requestOptions.maxSockets || http.globalAgent.maxSockets;
+            maxSockets = this.requestOptions.maxSockets || external_http_.globalAgent.maxSockets;
         }
         // This is `useProxy` again, but we need to check `proxyURl` directly for TypeScripts's flow analysis.
         if (proxyUrl && proxyUrl.hostname) {
@@ -50461,7 +50920,7 @@ class lib_HttpClient {
         // if tunneling agent isn't assigned create a new agent
         if (!agent) {
             const options = { keepAlive: this._keepAlive, maxSockets };
-            agent = usingSsl ? new https.Agent(options) : new http.Agent(options);
+            agent = usingSsl ? new external_https_.Agent(options) : new external_http_.Agent(options);
             this._agent = agent;
         }
         if (usingSsl && this._ignoreSslError) {
@@ -50484,7 +50943,7 @@ class lib_HttpClient {
             return proxyAgent;
         }
         const usingSsl = parsedUrl.protocol === 'https:';
-        proxyAgent = new ProxyAgent(Object.assign({ uri: proxyUrl.href, pipelining: !this._keepAlive ? 0 : 1 }, ((proxyUrl.username || proxyUrl.password) && {
+        proxyAgent = new undici.ProxyAgent(Object.assign({ uri: proxyUrl.href, pipelining: !this._keepAlive ? 0 : 1 }, ((proxyUrl.username || proxyUrl.password) && {
             token: `Basic ${Buffer.from(`${proxyUrl.username}:${proxyUrl.password}`).toString('base64')}`
         })));
         this._proxyAgentDispatcher = proxyAgent;
@@ -50615,7 +51074,7 @@ class BasicCredentialHandler {
         });
     }
 }
-class auth_BearerCredentialHandler {
+class BearerCredentialHandler {
     constructor(token) {
         this.token = token;
     }
@@ -50673,13 +51132,13 @@ var oidc_utils_awaiter = (undefined && undefined.__awaiter) || function (thisArg
 
 
 
-class oidc_utils_OidcClient {
+class OidcClient {
     static createHttpClient(allowRetry = true, maxRetry = 10) {
         const requestOptions = {
             allowRetries: allowRetry,
             maxRetries: maxRetry
         };
-        return new HttpClient('actions/oidc-client', [new BearerCredentialHandler(oidc_utils_OidcClient.getRequestToken())], requestOptions);
+        return new HttpClient('actions/oidc-client', [new BearerCredentialHandler(OidcClient.getRequestToken())], requestOptions);
     }
     static getRequestToken() {
         const token = process.env['ACTIONS_ID_TOKEN_REQUEST_TOKEN'];
@@ -50698,7 +51157,7 @@ class oidc_utils_OidcClient {
     static getCall(id_token_url) {
         return oidc_utils_awaiter(this, void 0, void 0, function* () {
             var _a;
-            const httpclient = oidc_utils_OidcClient.createHttpClient();
+            const httpclient = OidcClient.createHttpClient();
             const res = yield httpclient
                 .getJson(id_token_url)
                 .catch(error => {
@@ -50717,13 +51176,13 @@ class oidc_utils_OidcClient {
         return oidc_utils_awaiter(this, void 0, void 0, function* () {
             try {
                 // New ID Token is requested from action service
-                let id_token_url = oidc_utils_OidcClient.getIDTokenUrl();
+                let id_token_url = OidcClient.getIDTokenUrl();
                 if (audience) {
                     const encodedAudience = encodeURIComponent(audience);
                     id_token_url = `${id_token_url}&audience=${encodedAudience}`;
                 }
                 debug(`ID token url is ${id_token_url}`);
-                const id_token = yield oidc_utils_OidcClient.getCall(id_token_url);
+                const id_token = yield OidcClient.getCall(id_token_url);
                 setSecret(id_token);
                 return id_token;
             }
@@ -51012,7 +51471,7 @@ const _summary = new Summary();
 /**
  * @deprecated use `core.summary`
  */
-const markdownSummary = (/* unused pure expression or super */ null && (_summary));
+const markdownSummary = _summary;
 const summary = _summary;
 //# sourceMappingURL=summary.js.map
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/path-utils.js
@@ -51046,7 +51505,7 @@ function toWin32Path(pth) {
  * @return string The platform-specific path.
  */
 function toPlatformPath(pth) {
-    return pth.replace(/[/\\]/g, path.sep);
+    return pth.replace(/[/\\]/g, external_path_.sep);
 }
 //# sourceMappingURL=path-utils.js.map
 // EXTERNAL MODULE: external "string_decoder"
@@ -52121,16 +52580,16 @@ var exec_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arg
  * @param     options            optional exec options.  See ExecOptions
  * @returns   Promise<number>    exit code
  */
-function exec_exec(commandLine, args, options) {
+function exec(commandLine, args, options) {
     return exec_awaiter(this, void 0, void 0, function* () {
-        const commandArgs = tr.argStringToArray(commandLine);
+        const commandArgs = argStringToArray(commandLine);
         if (commandArgs.length === 0) {
             throw new Error(`Parameter 'commandLine' cannot be null or empty.`);
         }
         // Path to tool to execute should be first arg
         const toolPath = commandArgs[0];
         args = commandArgs.slice(1).concat(args || []);
-        const runner = new tr.ToolRunner(toolPath, args, options);
+        const runner = new ToolRunner(toolPath, args, options);
         return runner.exec();
     });
 }
@@ -52150,8 +52609,8 @@ function getExecOutput(commandLine, args, options) {
         let stdout = '';
         let stderr = '';
         //Using string decoder covers the case where a mult-byte character is split
-        const stdoutDecoder = new StringDecoder('utf8');
-        const stderrDecoder = new StringDecoder('utf8');
+        const stdoutDecoder = new external_string_decoder_.StringDecoder('utf8');
+        const stderrDecoder = new external_string_decoder_.StringDecoder('utf8');
         const originalStdoutListener = (_a = options === null || options === void 0 ? void 0 : options.listeners) === null || _a === void 0 ? void 0 : _a.stdout;
         const originalStdErrListener = (_b = options === null || options === void 0 ? void 0 : options.listeners) === null || _b === void 0 ? void 0 : _b.stderr;
         const stdErrListener = (data) => {
@@ -52167,7 +52626,7 @@ function getExecOutput(commandLine, args, options) {
             }
         };
         const listeners = Object.assign(Object.assign({}, options === null || options === void 0 ? void 0 : options.listeners), { stdout: stdOutListener, stderr: stdErrListener });
-        const exitCode = yield exec_exec(commandLine, args, Object.assign(Object.assign({}, options), { listeners }));
+        const exitCode = yield exec(commandLine, args, Object.assign(Object.assign({}, options), { listeners }));
         //flush any remaining characters
         stdout += stdoutDecoder.end();
         stderr += stderrDecoder.end();
@@ -52192,10 +52651,10 @@ var platform_awaiter = (undefined && undefined.__awaiter) || function (thisArg, 
 
 
 const getWindowsInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
-    const { stdout: version } = yield exec.getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Version"', undefined, {
+    const { stdout: version } = yield getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Version"', undefined, {
         silent: true
     });
-    const { stdout: name } = yield exec.getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Caption"', undefined, {
+    const { stdout: name } = yield getExecOutput('powershell -command "(Get-CimInstance -ClassName Win32_OperatingSystem).Caption"', undefined, {
         silent: true
     });
     return {
@@ -52205,7 +52664,7 @@ const getWindowsInfo = () => platform_awaiter(void 0, void 0, void 0, function* 
 });
 const getMacOsInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
     var _a, _b, _c, _d;
-    const { stdout } = yield exec.getExecOutput('sw_vers', undefined, {
+    const { stdout } = yield getExecOutput('sw_vers', undefined, {
         silent: true
     });
     const version = (_b = (_a = stdout.match(/ProductVersion:\s*(.+)/)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : '';
@@ -52216,7 +52675,7 @@ const getMacOsInfo = () => platform_awaiter(void 0, void 0, void 0, function* ()
     };
 });
 const getLinuxInfo = () => platform_awaiter(void 0, void 0, void 0, function* () {
-    const { stdout } = yield exec.getExecOutput('lsb_release', ['-i', '-r', '-s'], {
+    const { stdout } = yield getExecOutput('lsb_release', ['-i', '-r', '-s'], {
         silent: true
     });
     const [name, version] = stdout.trim().split('\n');
@@ -52321,7 +52780,7 @@ function exportVariable(name, val) {
  * console.log(`Using token: ${apiToken}`); // Outputs: "Using token: ***"
  * ```
  */
-function core_setSecret(secret) {
+function setSecret(secret) {
     issueCommand('add-mask', {}, secret);
 }
 /**
@@ -52336,7 +52795,7 @@ function addPath(inputPath) {
     else {
         issueCommand('add-path', {}, inputPath);
     }
-    process.env['PATH'] = `${inputPath}${path.delimiter}${process.env['PATH']}`;
+    process.env['PATH'] = `${inputPath}${external_path_.delimiter}${process.env['PATH']}`;
 }
 /**
  * Gets the value of an input.
@@ -52405,10 +52864,10 @@ function getBooleanInput(name, options) {
 function setOutput(name, value) {
     const filePath = process.env['GITHUB_OUTPUT'] || '';
     if (filePath) {
-        return file_command_issueFileCommand('OUTPUT', file_command_prepareKeyValueMessage(name, value));
+        return issueFileCommand('OUTPUT', prepareKeyValueMessage(name, value));
     }
     process.stdout.write(external_os_.EOL);
-    command_issueCommand('set-output', { name }, utils_toCommandValue(value));
+    issueCommand('set-output', { name }, toCommandValue(value));
 }
 /**
  * Enables or disables the echoing of commands into stdout for the rest of the step.
@@ -52443,8 +52902,8 @@ function isDebug() {
  * Writes debug message to user log
  * @param message debug message
  */
-function core_debug(message) {
-    command_issueCommand('debug', {}, message);
+function debug(message) {
+    issueCommand('debug', {}, message);
 }
 /**
  * Adds an error issue
@@ -52452,7 +52911,7 @@ function core_debug(message) {
  * @param properties optional properties to add to the annotation.
  */
 function error(message, properties = {}) {
-    command_issueCommand('error', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    issueCommand('error', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a warning issue
@@ -52460,7 +52919,7 @@ function error(message, properties = {}) {
  * @param properties optional properties to add to the annotation.
  */
 function warning(message, properties = {}) {
-    command_issueCommand('warning', utils_toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+    issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Adds a notice issue
@@ -53091,7 +53550,7 @@ function expand(template, context) {
 }
 
 // pkg/dist-src/parse.js
-function parse(options) {
+function dist_bundle_parse(options) {
   let method = options.method.toUpperCase();
   let url = (options.url || "/").replace(/:([a-z]\w+)/g, "{$1}");
   let headers = Object.assign({}, options.headers);
@@ -53157,7 +53616,7 @@ function parse(options) {
 
 // pkg/dist-src/endpoint-with-defaults.js
 function endpointWithDefaults(defaults, route, options) {
-  return parse(merge(defaults, route, options));
+  return dist_bundle_parse(merge(defaults, route, options));
 }
 
 // pkg/dist-src/with-defaults.js
@@ -53168,7 +53627,7 @@ function withDefaults(oldDefaults, newDefaults) {
     DEFAULTS: DEFAULTS2,
     defaults: withDefaults.bind(null, DEFAULTS2),
     merge: merge.bind(null, DEFAULTS2),
-    parse
+    parse: dist_bundle_parse
   });
 }
 
@@ -57441,6 +57900,174 @@ function getOctokit(token, options, ...additionalPlugins) {
     return new GitHubWithPlugins(getOctokitOptions(token, options));
 }
 //# sourceMappingURL=github.js.map
+;// CONCATENATED MODULE: ./src/core/language.ts
+/**
+ * One spelling per language, whichever file it came from.
+ *
+ * Folders are often named the old way, `pt_BR.lproj` or `zh_Hans.lproj`,
+ * while String Catalogs write BCP 47, `pt-BR`. Apple's bundle lookup treats
+ * the two as the same locale. Kept apart, they made two languages, each
+ * reported missing from every catalog that spelled it the other way, and a
+ * coverage table with two half-translated rows for one Portuguese.
+ *
+ * The same goes for the seven long names Xcode once gave folders, which
+ * Foundation still reads as their codes: `English.lproj` is `en`. Left as
+ * they were, `English` was one more language, reported missing from every
+ * String Catalog key in a repository whose catalogs say `en`.
+ *
+ * Otherwise only the separator changes. `pt` and `pt-BR`, or `zh-Hans` and
+ * `zh-CN`, are different localizations and stay so; the case is left as
+ * written; `Base` has nothing to change. Applied where languages enter -- the
+ * parsers and the config -- so every consumer downstream sees the same
+ * identifier.
+ */
+function canonicalLanguage(language) {
+    return LONG_NAMES.get(language) ?? language.replace(/_/g, '-');
+}
+/**
+ * The long names Foundation's resource lookup pairs with a code (CFBundle's
+ * common language names), spelled exactly as it spells them. Nothing else:
+ * guessing a code for some other folder name could merge two languages.
+ */
+const LONG_NAMES = new Map([
+    ['English', 'en'],
+    ['French', 'fr'],
+    ['German', 'de'],
+    ['Italian', 'it'],
+    ['Dutch', 'nl'],
+    ['Spanish', 'es'],
+    ['Japanese', 'ja'],
+]);
+/**
+ * `Base.lproj` is not a language. It holds the development language's
+ * strings for every locale without a file of its own, so it is only ever a
+ * source -- never a translation target, in any catalog.
+ */
+const BASE = 'Base';
+/**
+ * The one language a scan is developed in.
+ *
+ * Every catalog has to agree on it. When each legacy table picked its own --
+ * Base here, en there, the alphabetically first translation where it had
+ * neither -- one catalog's source became a gap in every other: each key next
+ * to an en InfoPlist.strings read "no Base translation", and each String
+ * Catalog key next to a Base.lproj table did too.
+ *
+ * The configured `sourceLanguage` if there is one (`Base` names no language,
+ * so it does not count), else the language the String Catalogs declare --
+ * the most common, `en` winning a tie -- else `en`, Xcode's default.
+ */
+function developmentLanguage(catalogs, configured) {
+    if (configured !== undefined && configured !== BASE)
+        return configured;
+    const declared = new Map();
+    for (const catalog of catalogs) {
+        if (catalog.format !== 'xcstrings')
+            continue;
+        declared.set(catalog.sourceLanguage, (declared.get(catalog.sourceLanguage) ?? 0) + 1);
+    }
+    const ranked = [...declared].sort(([a, m], [b, n]) => n - m || Number(b === 'en') - Number(a === 'en') || a.localeCompare(b));
+    return ranked[0]?.[0] ?? 'en';
+}
+
+;// CONCATENATED MODULE: ./src/core/coverage.ts
+
+/**
+ * Translated share per language, and the gate that compares it to a threshold.
+ *
+ * Two rules run this file, and both exist because of the same failure: a
+ * percentage that says 100 when the catalog is not complete.
+ *
+ * 1. The percentage rounds *down*. 2999 of 3000 strings is 99.9666...%, and
+ *    rounding that to the nearest tenth gives 100.0 -- a number no reader can
+ *    distinguish from a finished translation.
+ * 2. The gate never looks at the percentage at all. It compares the counts, so
+ *    `threshold: 100` means "every string", not "a figure that rounds to 100".
+ */
+function computeCoverage(assessments) {
+    const tally = new Map();
+    for (const assessment of assessments) {
+        for (const language of assessment.targets) {
+            if (!tally.has(language))
+                tally.set(language, { translatable: 0, translated: 0 });
+        }
+        for (const { pairs } of assessment.entries) {
+            for (const pair of pairs) {
+                const counts = tally.get(pair.language);
+                if (!counts)
+                    continue;
+                counts.translatable++;
+                if (pair.complete)
+                    counts.translated++;
+            }
+        }
+    }
+    const coverage = {};
+    for (const [language, counts] of tally) {
+        coverage[language] = {
+            language,
+            translatable: counts.translatable,
+            translated: counts.translated,
+            percent: percentOf(counts.translated, counts.translatable),
+        };
+    }
+    return coverage;
+}
+/** 0-100 to one decimal, rounded down. 100 only when nothing is outstanding. */
+function percentOf(translated, translatable) {
+    if (translatable === 0)
+        return 100;
+    if (translated >= translatable)
+        return 100;
+    return Math.floor((translated / translatable) * 1000) / 10;
+}
+/**
+ * Whether `translated` of `translatable` strings reaches `threshold` percent.
+ *
+ * Multiplied out rather than divided: `29 / 100 * 100` is 28.999999999999996,
+ * so a language exactly at the threshold failed it, and the report said "`de`
+ * at 29%, below the 29% threshold". The threshold may be fractional ("57.5"),
+ * which leaves float error in `threshold * translatable` too, so the
+ * comparison allows a tolerance far below one string's worth (100 units here)
+ * and far above that error. `threshold: 100` still means every string: 2999 of
+ * 3000 is short by 100 units.
+ */
+function meetsThreshold(translated, translatable, threshold) {
+    if (translatable === 0)
+        return true;
+    return translated * 100 + 1e-9 * translatable >= threshold * translatable;
+}
+/** Languages that do not reach the threshold. */
+function belowThreshold(coverage, threshold, options = {}) {
+    const sourceLanguages = new Set(options.sourceLanguages ?? []);
+    const languages = options.required ?? Object.keys(coverage);
+    const shortfalls = [];
+    for (const language of languages) {
+        const entry = coverage[language];
+        if (!entry) {
+            // Never assessed. Either it is the source language -- in which case there
+            // is nothing to translate and nothing to report; Base.lproj, which only
+            // ever holds the source, included -- or the user named a language no
+            // catalog has, which is worth saying out loud.
+            if (sourceLanguages.has(language) || language === BASE)
+                continue;
+            shortfalls.push({ language, percent: 0, threshold, translatable: 0, translated: 0 });
+            continue;
+        }
+        // Counts, not the rounded percentage. See the note at the top of the file.
+        if (meetsThreshold(entry.translated, entry.translatable, threshold))
+            continue;
+        shortfalls.push({
+            language,
+            percent: entry.percent,
+            threshold,
+            translatable: entry.translatable,
+            translated: entry.translated,
+        });
+    }
+    return shortfalls.sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language));
+}
+
 ;// CONCATENATED MODULE: ./src/core/types.ts
 /**
  * Domain model shared by the parsers, the analyzer and the reporters.
@@ -57465,6 +58092,20 @@ class CatalogParseError extends Error {
         this.line = line;
         this.column = column;
     }
+}
+/**
+ * Whatever a parser threw, as a parse error that names the file.
+ *
+ * Everything a parser throws is about the file it was reading -- a stack
+ * overflow on absurd nesting included. Letting anything but a
+ * `CatalogParseError` escape ended the run with exit 1 and a stack trace that
+ * named no file, which reads as "a translation is missing".
+ */
+function asCatalogParseError(file, error) {
+    if (error instanceof CatalogParseError)
+        return error;
+    const reason = error instanceof Error ? error.message : String(error);
+    return new CatalogParseError(file, `could not be read: ${reason}`);
 }
 /**
  * Per-(key, language) translation states. These are mutually exclusive: a pair
@@ -57505,26 +58146,139 @@ const STATE_PRECEDENCE = [
 
 ;// CONCATENATED MODULE: ./src/report/model.ts
 
-/** Inline code that survives a Markdown table cell. */
+/**
+ * Catalog text reaches every surface -- keys, values quoted in messages, branch
+ * names, file paths -- and keys in Apple catalogs are routinely the English
+ * text itself: HTML for `NSAttributedString`, SwiftUI Markdown links, a support
+ * `@handle`. Rendered raw, that text becomes live links, pings, closed
+ * `<details>` and `<!--` comments that swallow the rest of the report. So none
+ * of it is ever written into Markdown except through `code()` or `escapeText()`.
+ */
+/**
+ * Line terminators as CommonMark and GFM see them. A lone `\r` ends a line just
+ * as `\n` does, and splits a table row in two.
+ */
+const LINE_BREAKS = /\r\n|[\r\n\u2028\u2029]/g;
+/** Invisible, and enough to stop GitHub linking `@name` or `#123` after rendering. */
+const JOINER = '\u200d';
+/**
+ * Inline code: the one context Markdown leaves alone -- no HTML, no links, no
+ * mentions, no issue references -- so keys and paths go in one.
+ *
+ * The fence is one backtick longer than the longest run inside the value. A
+ * fixed fence lets a value containing exactly that run close the span early,
+ * and everything after it renders live.
+ */
 function code(value) {
     if (value === '')
         return '``';
-    const fence = value.includes('`') ? '``' : '`';
-    const padded = value.startsWith('`') || value.endsWith('`') ? ` ${value} ` : value;
-    return `${fence}${padded.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')}${fence}`;
+    const text = value.replace(LINE_BREAKS, ' ');
+    const longestRun = (text.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0);
+    const fence = '`'.repeat(longestRun + 1);
+    // A backtick against the fence would merge with it, and CommonMark strips one
+    // space from each end when both ends are spaces. Padding keeps both intact.
+    const pad = text.startsWith('`') || text.endsWith('`') || (/^ [^]* $/.test(text) && text.trim() !== '')
+        ? ' '
+        : '';
+    return `${fence}${pad}${text}${pad}${fence}`;
+}
+/**
+ * Catalog text as inert prose, for messages that quote keys and values in
+ * running text.
+ *
+ * Backslash escapes alone are not enough on GitHub: mentions and issue
+ * references are linked from the rendered text, after the escapes are gone, so
+ * `\@octocat` still pings octocat. A zero-width joiner after the `@` or `#`
+ * breaks the pattern without changing what a reader sees.
+ */
+function escapeText(value) {
+    return value
+        .replace(LINE_BREAKS, ' ')
+        .replace(/[\\`*~[\]$]/g, '\\$&')
+        .replace(/_/g, (match, offset, all) => 
+    // `snake_case` cannot open emphasis, and escaping it would make every key
+    // in a message harder to read in the raw `report` output.
+    isWordChar(all[offset - 1]) && isWordChar(all[offset + 1]) ? match : '\\_')
+        .replace(/[&<>]/g, (char) => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : '&gt;'))
+        .replace(/@(?=[A-Za-z0-9])|#(?=\d)/g, `$&${JOINER}`);
+}
+function isWordChar(char) {
+    return char !== undefined && /[\p{L}\p{N}]/u.test(char);
 }
 function percent(value) {
     return `${Number.isInteger(value) ? value : value.toFixed(1)}%`;
 }
 function table(headers, rows) {
+    // GFM splits a row on every unescaped pipe, inside code spans too, and turns
+    // `\|` back into `|` before reading the cell. Escaping here rather than in
+    // code() keeps a key in a list item reading exactly as it is.
+    const cells = (row) => row.map((cell) => cell.replace(/\|/g, '\\|')).join(' | ');
     return [
-        `| ${headers.join(' | ')} |`,
+        `| ${cells(headers)} |`,
         `|${headers.map(() => '---').join('|')}|`,
-        ...rows.map((row) => `| ${row.join(' | ')} |`),
+        ...rows.map((row) => `| ${cells(row)} |`),
     ].join('\n');
 }
 function pluralise(count, singular, plural = `${singular}s`) {
     return `${count} ${count === 1 ? singular : plural}`;
+}
+/**
+ * How many files could not be read, and how many of them only on the base.
+ *
+ * Ratchet mode stops on a file broken on the base while the copy here may
+ * parse. Counted with the rest, "could not read 2 files" sent the author
+ * looking in their change for a second broken file that is not there.
+ */
+function unreadableCount(errors, noun) {
+    const all = pluralise(errors.length, noun);
+    const onBase = errors.filter((error) => error.revision === 'base').length;
+    if (onBase === 0)
+        return all;
+    if (onBase === errors.length)
+        return `${all} on the base`;
+    return `${all}, ${onBase} of them on the base`;
+}
+/**
+ * Cut Markdown this module rendered down to size, and keep it well formed.
+ *
+ * The last resort when re-rendering with fewer rows was not enough. A cut at an
+ * arbitrary offset lands mid table row, mid code span, or inside an open
+ * `<details>` -- which then swallows the notice saying anything was cut -- and
+ * can split an emoji in half. So the cut is on a line boundary (nothing we
+ * render spans lines: `code()` and `escapeText()` fold every line break), each
+ * `<details>` left open is closed after a blank line that ends any table, and
+ * `ending` -- the notice, and the comment's footer -- goes after all of it.
+ *
+ * `fits` measures in whatever unit the destination limits: characters for a
+ * comment, UTF-8 bytes for the job summary.
+ */
+function cutToFit(body, ending, fits) {
+    const lines = body.split('\n');
+    const assemble = (count) => {
+        const kept = lines.slice(0, count);
+        // Only our own tags start a line; catalog text inside one is escaped.
+        let open = 0;
+        for (const line of kept) {
+            if (line.startsWith('<details>'))
+                open++;
+            else if (line === '</details>')
+                open = Math.max(0, open - 1);
+        }
+        const text = kept.join('\n').trimEnd();
+        return text === '' ? ending : `${text}${'\n\n</details>'.repeat(open)}\n\n${ending}`;
+    };
+    // Most lines that fit. Closing tags make the length not quite monotonic in
+    // the line count, so this can stop a line short -- never a line over.
+    let low = 0;
+    let high = lines.length;
+    while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (fits(assemble(mid)))
+            low = mid;
+        else
+            high = mid - 1;
+    }
+    return assemble(low);
 }
 /**
  * How the two partitions turn into the sections a reader sees.
@@ -57542,6 +58296,81 @@ function carriedIssues(input) {
 function warningIssues(input) {
     const preExisting = new Set(input.preExisting);
     return input.nonBlocking.filter((issue) => !preExisting.has(issue));
+}
+/**
+ * Blocking issues, by whether the base branch had them too.
+ *
+ * Full mode blocks on the backlog as well, so without this a change that adds
+ * one gap to a catalog with fifty reads as fifty-one issues with nothing to say
+ * which is the author's -- and past the row cap, their key may not be named at
+ * all. The old ones still block, so they stay out of `carriedIssues`, whose
+ * "not introduced by this change" would read as an excuse for a failure.
+ */
+function blockingSplit(input) {
+    if (!input.comparedToBase)
+        return { introduced: input.blocking, carried: [] };
+    const preExisting = new Set(input.preExisting);
+    return {
+        introduced: input.blocking.filter((issue) => !preExisting.has(issue)),
+        carried: input.blocking.filter((issue) => preExisting.has(issue)),
+    };
+}
+/**
+ * How many warnings the change introduced. Zero without a base: then nothing
+ * is known to be new, and the warnings are simply everything non-blocking.
+ */
+function newWarningCount(input) {
+    return input.comparedToBase ? warningIssues(input).length : 0;
+}
+/**
+ * A line per reason the base comparison is approximate, or why there is none,
+ * for under the verdict.
+ *
+ * The runner shows the same warning as an annotation, but the comment and the
+ * summary are where the split is read, and they presented it as exact. A run
+ * that was given a base and lost the split read just like one that never had
+ * a base, so that says why too -- never as "approximate", which it is not.
+ */
+function renderBaseCaveats(input) {
+    const label = input.comparedToBase ? 'Approximate comparison' : 'No base comparison';
+    return (input.baseCaveats ?? []).map((caveat) => `> ⚠️ **${label}:** ${escapeText(caveat)}`);
+}
+/** Whether `language` is held to the threshold: every target is, unless `required` names some. */
+function isGated(input, language) {
+    return input.required === undefined || input.required.includes(language);
+}
+/**
+ * What a passing run can say about coverage, worded once so the comment and
+ * the summary cannot disagree. `where` goes after a claim about every string,
+ * e.g. " across 2 files".
+ *
+ * A pass is not the same as complete. With a threshold under 100, or with
+ * `missing` moved to warnOn, a run passes with strings still untranslated, and
+ * "fully translated" would be a claim the coverage table -- and the Warnings
+ * section -- contradicts. And with `required`, only those languages were held
+ * to anything: a language outside it can sit at 50% on a passing run, so the
+ * claim is about the required languages, never every language.
+ */
+function passingCoverage(input, where = '') {
+    const measured = Object.values(input.result.coverage);
+    // Only source languages: nothing was measured, so "every language is fully
+    // translated" would be true of nothing and read as a result.
+    if (measured.length === 0)
+        return `No target languages to check${where}.`;
+    const gated = measured.filter((coverage) => isGated(input, coverage.language));
+    // Every required language is a source language, which a pass implies once
+    // something was measured: a required language no catalog has falls short.
+    if (gated.length === 0)
+        return `No required language to check${where}.`;
+    const subject = input.required === undefined ? 'Every language' : 'Every required language';
+    // Counts, not the rounded percentage, for the same reason the gate uses them.
+    const lowest = gated
+        .filter((coverage) => coverage.translated < coverage.translatable)
+        .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0];
+    if (!lowest)
+        return `${subject} is fully translated${where}.`;
+    return (`${subject} meets the ${input.threshold}% threshold — ` +
+        `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`);
 }
 function coverageRows(input) {
     const errorsByLanguage = new Map();
@@ -57561,18 +58390,43 @@ function coverageRows(input) {
         };
     });
 }
+/**
+ * Every target language's standing coverage, and whether it was held to the
+ * threshold.
+ *
+ * Only a language the gate compared gets a threshold and a verdict. Ratchet
+ * mode compares none -- it gates on new issues -- so a `✓` beside "100%" on a
+ * language at 50% claimed a check that never ran; the columns go, and a line
+ * says why. A language outside `required` is reported but never gated, so it
+ * reads "not gated" rather than a tick beside a threshold it is below.
+ */
 function renderCoverageTable(input) {
     const rows = coverageRows(input);
     if (rows.length === 0)
         return '_No target languages found._';
-    const shortfalls = new Set(input.shortfalls.map((shortfall) => shortfall.language));
-    return table(['Language', 'Coverage', 'Translated', 'Threshold', 'Status'], rows.map((row) => [
+    const standing = (row) => [
         code(row.language),
         percent(row.percent),
         `${row.translated} / ${row.translatable}`,
-        percent(input.threshold),
-        shortfalls.has(row.language) ? '✕ below' : '✓',
-    ]));
+    ];
+    if (input.mode === 'ratchet') {
+        return [
+            table(['Language', 'Coverage', 'Translated'], rows.map(standing)),
+            '_Not gated: ratchet mode blocks on new issues, not on coverage._',
+        ].join('\n\n');
+    }
+    const shortfalls = new Set(input.shortfalls.map((shortfall) => shortfall.language));
+    return table(['Language', 'Coverage', 'Translated', 'Threshold', 'Status'], rows.map((row) => {
+        if (!isGated(input, row.language))
+            return [...standing(row), '—', 'not gated'];
+        return [
+            ...standing(row),
+            // As configured, as the comment quotes it: percent() rounds to one
+            // place, and 99.95 read as a tick against "100.0%".
+            `${input.threshold}%`,
+            shortfalls.has(row.language) ? '✕ below' : '✓',
+        ];
+    }));
 }
 /** Section headings. */
 const CLASS_LABELS = {
@@ -57611,6 +58465,10 @@ const MAX_LANGUAGES_PER_CELL = 8;
  * eight near-identical rows is eight times the reading for the same fact. One
  * row saying `de, es, fr, it, ja, ko, pt-BR, zh-Hans -- 3 missing` is the
  * finding; the per-language split only matters when it actually differs.
+ *
+ * `languages` are the targets. A source language gets rows of its own, never
+ * a share of a target's: an empty English string is fixed in the source, not
+ * by a translator, and `de, en` read as two languages being translated.
  */
 function groupLanguagesByIssues(languages, issues) {
     const empty = () => Object.fromEntries(ALL_ISSUE_CLASSES.map((c) => [c, 0]));
@@ -57618,13 +58476,20 @@ function groupLanguagesByIssues(languages, issues) {
     for (const issue of issues) {
         if (!issue.language)
             continue;
-        const counts = perLanguage.get(issue.language);
-        if (counts)
-            counts[issue.class]++;
+        let counts = perLanguage.get(issue.language);
+        if (!counts) {
+            // Not a target, so a source language -- but a key declared twice in
+            // en.lproj, or an English plural without `one`, is still a problem in
+            // en, and dropping it here made the totals disagree with the headline.
+            counts = empty();
+            perLanguage.set(issue.language, counts);
+        }
+        counts[issue.class]++;
     }
+    const targets = new Set(languages);
     const grouped = new Map();
     for (const [language, counts] of perLanguage) {
-        const key = JSON.stringify(counts);
+        const key = JSON.stringify([targets.has(language), counts]);
         const existing = grouped.get(key);
         if (existing)
             existing.languages.push(language);
@@ -57640,18 +58505,34 @@ function groupLanguagesByIssues(languages, issues) {
         .map((group) => ({ ...group, languages: group.languages.sort() }))
         .sort((a, b) => b.total - a.total || (a.languages[0] ?? '').localeCompare(b.languages[0] ?? ''));
 }
-/** `de, fr, ja`, or `all 12 languages` when the group covers every one. */
-function renderLanguageCell(languages, totalLanguages) {
+/**
+ * `de, fr, ja`, or `all 12 languages` when the cell covers every target.
+ *
+ * Any other language is a source language -- an empty English string, an
+ * English plural with a broken specifier -- and is named after the targets
+ * and marked as the source. Counted among them, `de, en` in a de/fr project
+ * read as "all 2 languages" with fr fully translated.
+ */
+function renderLanguageCell(languages, targets, max = MAX_LANGUAGES_PER_CELL) {
     if (languages.length === 0)
         return '—';
-    if (totalLanguages > 1 && languages.length === totalLanguages) {
-        return `all ${totalLanguages} languages`;
+    const isTarget = new Set(targets);
+    const unique = [...new Set(languages)];
+    const translated = unique.filter((language) => isTarget.has(language));
+    const sources = unique
+        .filter((language) => !isTarget.has(language))
+        .map((language) => `${code(language)} (source)`);
+    let named;
+    if (targets.length > 1 && translated.length === targets.length) {
+        named = `all ${targets.length} languages`;
     }
-    if (languages.length > MAX_LANGUAGES_PER_CELL) {
-        const shown = languages.slice(0, MAX_LANGUAGES_PER_CELL).map(code).join(', ');
-        return `${shown} +${languages.length - MAX_LANGUAGES_PER_CELL} more`;
+    else if (translated.length > max) {
+        named = `${translated.slice(0, max).map(code).join(', ')} +${translated.length - max} more`;
     }
-    return languages.map(code).join(', ');
+    else {
+        named = translated.map(code).join(', ');
+    }
+    return [named, ...sources].filter(Boolean).join(', ');
 }
 /**
  * Counts per language group, with a column only for the classes that actually
@@ -57669,42 +58550,90 @@ function renderLanguageTable(languages, issues) {
         return '';
     const headers = ['Languages', ...classes.map((c) => CLASS_COLUMNS[c]), 'Total'];
     const rows = groups.map((group) => [
-        renderLanguageCell(group.languages, languages.length),
+        renderLanguageCell(group.languages, languages),
         ...classes.map((c) => (group.counts[c] === 0 ? '—' : String(group.counts[c]))),
         group.total === 0 ? '✓ clean' : `**${group.total}**`,
     ]);
-    return table(headers, rows);
+    const rendered = table(headers, rows);
+    // A duplicate key or a stale key belongs to no language, so it has no row.
+    // Say so, or the table totals come up short of the headline count.
+    const unscoped = issues.filter((issue) => !issue.language);
+    if (unscoped.length === 0)
+        return rendered;
+    const labels = [...new Set(unscoped.map((issue) => CLASS_LABELS[issue.class]))];
+    return `${rendered}\n\n_+ ${pluralise(unscoped.length, 'issue')} not tied to a language (${labels.join(', ')})._`;
+}
+/**
+ * Whether rows need to say which catalog they are in: whenever there is more
+ * than one. An app and its widget extension routinely share literal keys like
+ * "Cancel", and a row naming only the key sends the reviewer to the wrong file.
+ */
+function showsCatalogs(input) {
+    return input.result.catalogs.length > 1;
 }
 function renderKeySections(issues, languages, maxRows, options = {}) {
     const collapsed = options.collapsed ?? true;
+    const note = options.note ? ` — ${options.note}` : '';
+    const rowOptions = {
+        // A list of fixed issues can still span catalogs the head no longer has.
+        showCatalog: options.showCatalog || new Set(issues.map((issue) => issue.catalog)).size > 1,
+        details: options.details ?? false,
+        maxLanguages: options.allLanguages ? Number.POSITIVE_INFINITY : MAX_LANGUAGES_PER_CELL,
+        overflowHint: options.overflowHint ? ` — ${options.overflowHint}` : '',
+    };
     const sections = [];
     for (const issueClass of ALL_ISSUE_CLASSES) {
         const forClass = issues.filter((issue) => issue.class === issueClass);
         if (forClass.length === 0)
             continue;
         const body = STATE_ISSUE_CLASSES.includes(issueClass)
-            ? renderKeyTable(forClass, languages, maxRows)
-            : renderMessageList(forClass, maxRows);
+            ? renderKeyTable(forClass, languages, maxRows, rowOptions)
+            : renderMessageList(forClass, maxRows, rowOptions);
         sections.push(collapsed
             ? [
-                `<details><summary><b>${CLASS_LABELS[issueClass]}</b> · ${forClass.length}</summary>`,
+                `<details><summary><b>${CLASS_LABELS[issueClass]}</b> · ${forClass.length}${note}</summary>`,
                 '',
                 body,
                 '',
                 '</details>',
             ].join('\n')
-            : [`**${CLASS_LABELS[issueClass]}** · ${forClass.length}`, '', body].join('\n'));
+            : [`**${CLASS_LABELS[issueClass]}** · ${forClass.length}${note}`, '', body].join('\n'));
     }
     return sections;
 }
-/** Key -> the languages it is missing from, so each key appears once. */
-function renderKeyTable(issues, languages, maxRows) {
+/**
+ * A language table and then every class section, flat, for a block that is
+ * already collapsed as a whole.
+ *
+ * The blank lines between the parts are load-bearing. A GFM table runs until a
+ * blank line, so a class heading glued to the row above it renders as one more
+ * row of that table, and after a list it becomes part of the last bullet. Both
+ * surfaces render through here so neither can drop them again.
+ */
+function renderIssueBreakdown(issues, languages, maxRows, options = {}) {
+    return [
+        renderLanguageTable(languages, issues),
+        ...renderKeySections(issues, languages, maxRows, { ...options, collapsed: false }),
+    ]
+        .filter(Boolean)
+        .join('\n\n');
+}
+/**
+ * Key -> the languages it is missing from, so each key appears once.
+ *
+ * Once per branch, when the issue names one. A plural or device variation can
+ * be half translated, and "`pl` is missing" sends a reviewer to a catalog where
+ * pl plainly has a translation -- what it lacks is `plural.one`. Languages that
+ * lack the same branch still share a row.
+ */
+function renderKeyTable(issues, languages, maxRows, options) {
     const rows = new Map();
     for (const issue of issues) {
-        const id = JSON.stringify([issue.catalog, issue.key]);
+        const detail = issue.detail ?? '';
+        const id = JSON.stringify([issue.catalog, issue.key, detail]);
         let row = rows.get(id);
         if (!row) {
-            row = { catalog: issue.catalog, key: issue.key, languages: [] };
+            row = { catalog: issue.catalog, key: issue.key, detail, languages: [] };
             rows.set(id, row);
         }
         if (issue.language)
@@ -57713,31 +58642,65 @@ function renderKeyTable(issues, languages, maxRows) {
     const all = [...rows.values()];
     // Widest blast radius first: a key missing everywhere matters more than one
     // missing in a single locale.
-    all.sort((a, b) => b.languages.length - a.languages.length || a.key.localeCompare(b.key));
-    const showCatalog = new Set(all.map((r) => r.catalog)).size > 1;
+    all.sort((a, b) => b.languages.length - a.languages.length ||
+        a.key.localeCompare(b.key) ||
+        a.detail.localeCompare(b.detail));
+    const showDetail = all.some((row) => row.detail !== '');
     const shown = all.slice(0, maxRows);
-    const headers = [...(showCatalog ? ['Catalog'] : []), 'Key', 'Languages'];
+    const headers = [
+        ...(options.showCatalog ? ['Catalog'] : []),
+        'Key',
+        'Languages',
+        ...(showDetail ? ['Detail'] : []),
+    ];
     const body = shown.map((row) => [
-        ...(showCatalog ? [code(row.catalog)] : []),
+        ...(options.showCatalog ? [code(row.catalog)] : []),
         code(row.key),
-        renderLanguageCell(row.languages.sort(), languages.length),
+        renderLanguageCell(row.languages.sort(), languages, options.maxLanguages),
+        ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
     ]);
+    const hidden = all.length - shown.length;
+    const more = overflowLine(hidden, shown.length, showDetail ? 'row' : 'key', options.overflowHint);
+    if (shown.length === 0)
+        return more;
     const rendered = table(headers, body);
-    return all.length > shown.length
-        ? `${rendered}\n\n_+ ${all.length - shown.length} more keys._`
-        : rendered;
+    return more ? `${rendered}\n\n${more}` : rendered;
+}
+/** "+ 3 more keys", or, when a size budget left no room for any, "3 keys not listed". */
+function overflowLine(hidden, shown, noun, hint) {
+    if (hidden === 0)
+        return '';
+    return shown === 0
+        ? `_${pluralise(hidden, noun)} not listed${hint}._`
+        : `_+ ${pluralise(hidden, `more ${noun}`)}${hint}._`;
 }
 /** Structural issues carry a specific message, so they read better as a list. */
-function renderMessageList(issues, maxRows) {
+function renderMessageList(issues, maxRows, options) {
     const shown = issues.slice(0, maxRows);
-    const lines = shown.map((issue) => `- ${code(issue.key)} — ${issue.message}`);
-    if (issues.length > shown.length) {
-        lines.push('', `_+ ${issues.length - shown.length} more._`);
-    }
-    return lines.join('\n');
+    // The issue's own file rather than the catalog: for a legacy table that is
+    // the one .lproj file a reviewer has to open, not the table's synthetic name.
+    const where = (issue) => (options.showCatalog ? ` in ${code(issue.loc.file)}` : '');
+    const extra = (issue) => 
+    // State messages already end in their detail; saying it twice helps nobody.
+    options.details && issue.detail && !issue.message.includes(issue.detail)
+        ? ` (${escapeText(clip(issue.detail))})`
+        : '';
+    const lines = shown.map((issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}${extra(issue)}`);
+    const more = overflowLine(issues.length - shown.length, shown.length, 'issue', options.overflowHint);
+    if (more)
+        lines.push('', more);
+    return lines.join('\n').trimStart();
+}
+/** Longest detail worth quoting. Some quote a whole source string. */
+const MAX_DETAIL_LENGTH = 120;
+/** Shorten by code point, so an emoji at the cut is not split in half. */
+function clip(text, max = MAX_DETAIL_LENGTH) {
+    const chars = Array.from(text);
+    return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : text;
 }
 
 ;// CONCATENATED MODULE: ./src/report/comment.ts
+
 
 /**
  * Hidden marker used to find our own comment on re-runs.
@@ -57748,9 +58711,19 @@ function renderMessageList(issues, maxRows) {
 const COMMENT_MARKER = '<!-- xcstrings-lint -->';
 /** GitHub rejects comment bodies over 65536 characters. Leave headroom. */
 const MAX_COMMENT_LENGTH = 60000;
-const MAX_DETAIL_ROWS = 40;
-/** Context, not the finding -- show less of it. */
-const MAX_CONTEXT_ROWS = 20;
+/**
+ * Rows per section, tried in order until the comment fits. Long keys -- SwiftUI
+ * makes a paragraph of legal text a key -- can push the full 40 past GitHub's
+ * limit. Fewer rows keeps every section, its count and the footer; cutting the
+ * body would lose whatever came last.
+ */
+const ROW_BUDGETS = [
+    { detail: 40, context: 20 },
+    { detail: 20, context: 10 },
+    { detail: 10, context: 5 },
+    { detail: 3, context: 1 },
+    { detail: 0, context: 0 },
+];
 /**
  * Render the sticky comment.
  *
@@ -57760,59 +58733,152 @@ const MAX_CONTEXT_ROWS = 20;
  * detail matters, but not before they know whether it concerns them.
  */
 function renderComment(input) {
+    let body = '';
+    for (const rows of ROW_BUDGETS) {
+        body = renderWithin(input, rows);
+        if (body.length <= MAX_COMMENT_LENGTH)
+            return body;
+    }
+    return truncate(body);
+}
+function renderWithin(input, rows) {
     const status = input.passed ? '**passed**' : '**failed**';
     const lines = [`### 🌍 xcstrings-lint — ${status}`, '', headline(input), ''];
+    for (const caveat of renderBaseCaveats(input))
+        lines.push(caveat, '');
     const summary = renderLanguageTable(input.result.languages, input.blocking);
     if (summary)
         lines.push(summary, '');
-    for (const section of renderKeySections(input.blocking, input.result.languages, MAX_DETAIL_ROWS)) {
+    // In full mode with a base the backlog blocks too. The author's own issues
+    // come first with their own row budget, so a long backlog cannot push them
+    // out of the comment, and the rest are labelled for what they are.
+    const { introduced, carried } = blockingSplit(input);
+    const note = carried.length > 0 ? 'new in this change' : undefined;
+    for (const section of renderKeySections(introduced, input.result.languages, rows.detail, {
+        ...rowOptions(input),
+        note,
+    })) {
         lines.push(section, '');
     }
+    lines.push(...collapsedSection(input, carried, 'Already on the base branch', 'still blocking', rows));
     // Everything that does not block gets a section of its own rather than a bare
     // count, and pre-existing problems are kept apart from warnings. A reviewer
     // who wants to know what else is off should not have to guess which of these
     // two very different things they are looking at.
-    lines.push(...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change'), ...collapsedSection(input, warningIssues(input), 'Warnings', 'not blocking'));
+    lines.push(...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change', rows), ...collapsedSection(input, warningIssues(input), 'Warnings', warningsNote(input), rows));
     if (input.fixed.length > 0) {
         lines.push(`✅ ${pluralise(input.fixed.length, 'issue')} fixed by this change.`, '');
     }
     lines.push(footer(input));
-    return truncate(lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd());
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
 }
-function collapsedSection(input, issues, label, note) {
+function collapsedSection(input, issues, label, note, rows) {
     if (issues.length === 0)
         return [];
-    const body = [
-        renderLanguageTable(input.result.languages, issues),
-        ...renderKeySections(issues, input.result.languages, MAX_CONTEXT_ROWS, { collapsed: false }),
-    ].filter(Boolean);
     return [
         `<details><summary><b>${label}</b> · ${issues.length} — ${note}</summary>`,
         '',
-        body.join('\n\n'),
+        renderIssueBreakdown(issues, input.result.languages, rows.context, rowOptions(input)),
         '',
         '</details>',
         '',
     ];
 }
+/**
+ * The comment is a glance and leaves rows out; the job summary names every key,
+ * so the line counting what is left out says where to find it.
+ */
+function rowOptions(input) {
+    return { showCatalog: showsCatalogs(input), overflowHint: 'see the job summary' };
+}
+/** With a base, everything in Warnings is this change's; say so. */
+function warningsNote(input) {
+    return input.comparedToBase ? 'new in this change, not blocking' : 'not blocking';
+}
 function headline(input) {
     const base = input.baseLabel ? code(input.baseLabel) : 'the base branch';
     if (input.blocking.length === 0) {
-        if (input.shortfalls.length > 0) {
-            return (`**${pluralise(input.shortfalls.length, 'language')}** below the ${input.threshold}% threshold: ` +
-                input.shortfalls.map((s) => `\`${s.language}\` at ${s.percent}%`).join(', ') +
-                '.');
+        if (input.shortfalls.length > 0)
+            return `${belowThresholdSentence(input.shortfalls, input.threshold)}.`;
+        if (input.mode === 'ratchet') {
+            // Nothing new blocks, which is not the same as nothing new: a fresh
+            // needs_review or a %d/%ld change is a warning, so it passes, and it is
+            // listed below as this change's own.
+            const fresh = newWarningCount(input);
+            return fresh > 0
+                ? `No new blocking issues vs ${base} — ${pluralise(fresh, 'new warning')}.`
+                : `No new localization issues vs ${base}.`;
         }
-        if (input.mode === 'ratchet')
-            return `No new localization issues vs ${base}.`;
-        return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`;
+        return passingCoverage(input, ` across ${pluralise(input.filesScanned, 'file')}`);
     }
     const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size;
-    const languages = new Set(input.blocking.map((issue) => issue.language).filter(Boolean)).size;
     const noun = input.mode === 'ratchet' ? 'new issue' : 'issue';
-    const against = input.mode === 'ratchet' ? ` vs ${base}` : '';
-    return (`**${pluralise(input.blocking.length, noun)}**${against} — ` +
-        `${pluralise(keys, 'key')} across ${pluralise(languages, 'language')}.`);
+    const against = input.mode === 'ratchet'
+        ? ` vs ${base}`
+        : input.comparedToBase
+            ? ` (${blockingSplit(input).introduced.length} new vs ${base})`
+            : '';
+    const where = languagesAffected(input);
+    const issues = `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`;
+    const residual = residualShortfalls(input);
+    if (residual.length === 0)
+        return issues;
+    const fixing = input.blocking.length === 1 ? 'it' : 'them';
+    return `${issues} Fixing ${fixing} still leaves ${belowThresholdSentence(residual, input.threshold)}.`;
+}
+/**
+ * ` across 2 languages`, ` across 1 language and the source language`, or
+ * ` in the source language`.
+ *
+ * A language that is not a target is a source language: an empty English
+ * string is not one more language waiting on a translator, and counting it
+ * made "across 2 languages" of a project with one. A duplicate or stale key
+ * belongs to no language at all; "across 0 languages" is not a fact anyone
+ * needs, so nothing is said.
+ */
+function languagesAffected(input) {
+    const targets = new Set(input.result.languages);
+    const affected = new Set();
+    for (const issue of input.blocking)
+        if (issue.language)
+            affected.add(issue.language);
+    const translated = [...affected].filter((language) => targets.has(language)).length;
+    const sources = affected.size - translated;
+    const source = sources === 0 ? '' : sources === 1 ? 'the source language' : `${sources} source languages`;
+    if (translated === 0)
+        return source ? ` in ${source}` : '';
+    const across = ` across ${pluralise(translated, 'language')}`;
+    return source ? `${across} and ${source}` : across;
+}
+function belowThresholdSentence(shortfalls, threshold) {
+    return (
+    // The threshold as the user wrote it: rounding 99.95 to one place says 100.
+    `**${pluralise(shortfalls.length, 'language')}** below the ${threshold}% threshold: ` +
+        shortfalls.map((s) => `${code(s.language)} at ${percent(s.percent)}`).join(', '));
+}
+/** The classes that are one untranslated string each, so fixing one lifts coverage. */
+const INCOMPLETE = new Set(['missing', 'empty', 'new']);
+/**
+ * Languages that stay below the threshold once every listed issue is fixed.
+ *
+ * The comment counts issues and leaves percentages to the job summary, and
+ * under the default failOn that is the whole story: every untranslated string
+ * blocks, so fixing the list clears the shortfall too. With missing or new
+ * moved to warnOn it is not. The run fails on a de crash *and* on fr's
+ * coverage, and a comment naming only the crash sends the author back for a
+ * second failure it never mentioned.
+ */
+function residualShortfalls(input) {
+    return input.shortfalls.filter((shortfall) => {
+        // A required language no catalog has: nothing listed can fix that.
+        if (shortfall.translatable === 0)
+            return true;
+        const fixable = input.blocking.filter((issue) => issue.language === shortfall.language && INCOMPLETE.has(issue.class)).length;
+        // The gate's own comparison, on the counts after the fix. Dividing first
+        // put 29 of 100 at 28.999...%, so the comment said a fix that clears a 29%
+        // gate would still leave the language below it.
+        return !meetsThreshold(shortfall.translated + fixable, shortfall.translatable, shortfall.threshold);
+    });
 }
 function footer(input) {
     const parts = [`${pluralise(input.filesScanned, 'file')} checked`];
@@ -57827,75 +58893,44 @@ function footer(input) {
  * Trim an over-long body without losing the marker, which is what makes the
  * comment sticky -- a truncated body that dropped it would orphan the comment
  * and post a fresh one on every push.
+ *
+ * The footer is kept whole rather than rebuilt around the marker: it is the
+ * line that says how many annotations were dropped and where to find them,
+ * and a report big enough to be cut is exactly the one that needs it. The
+ * notice goes outside every `<details>`, or nobody would see it.
  */
 function truncate(body, limit = MAX_COMMENT_LENGTH) {
     if (body.length <= limit)
         return body;
-    const notice = '\n\n_Report truncated._\n';
-    const marker = body.endsWith('</sub>') ? `\n<sub>${COMMENT_MARKER}</sub>` : `\n${COMMENT_MARKER}`;
-    const room = limit - notice.length - marker.length;
-    return `${body.slice(0, Math.max(0, room)).trimEnd()}${notice}${marker}`;
+    const notice = '_Report truncated._ The full list is in the job summary.';
+    const bare = `<sub>${COMMENT_MARKER}</sub>`;
+    const lastBreak = body.lastIndexOf('\n');
+    const lastLine = body.slice(lastBreak + 1);
+    const hasFooter = lastLine.startsWith('<sub>') && lastLine.includes(COMMENT_MARKER);
+    const head = hasFooter ? body.slice(0, Math.max(0, lastBreak)) : body;
+    // A footer that would crowd out the report itself is not worth keeping.
+    const footer = hasFooter && lastLine.length <= limit / 4 ? lastLine : bare;
+    const fits = (text) => text.length <= limit;
+    const cut = cutToFit(head, `${notice}\n\n${footer}`, fits);
+    if (fits(cut))
+        return cut;
+    // A limit too small for the notice: the marker is the one thing that must stay.
+    return fits(bare) ? bare : COMMENT_MARKER;
 }
-function isOurComment(body) {
-    return typeof body === 'string' && body.includes(COMMENT_MARKER);
-}
-
-;// CONCATENATED MODULE: ./src/action/comment.ts
-
-
-
 /**
- * Post or update the sticky comment.
- *
- * Never fatal. On a pull request from a fork the token is read-only and this
- * 403s; that is a permissions fact about forks, not a problem with the code
- * under review, so it degrades to a notice and the annotations and job summary
- * carry the result. Switching to `pull_request_target` to get a writable token
- * would run untrusted code with secrets, which is not a trade worth making.
+ * Whether a body is a report this action rendered: the marker has to close it,
+ * where footer() and truncate() put it. Anywhere else -- in a code fence, in
+ * prose -- it is someone quoting the marker, not our report.
  */
-async function postComment(body, token) {
-    const context = github_context;
-    const issueNumber = context.payload.pull_request?.number;
-    if (!issueNumber) {
-        info(`no pull request associated with the "${context.eventName}" event; skipping comment`);
-        return;
-    }
-    if (!token) {
-        info('no github-token supplied; skipping comment');
-        return;
-    }
-    try {
-        const octokit = getOctokit(token);
-        const { owner, repo } = context.repo;
-        const comments = await octokit.paginate(octokit.rest.issues.listComments, {
-            owner,
-            repo,
-            issue_number: issueNumber,
-            per_page: 100,
-        });
-        const ours = comments.filter((comment) => isOurComment(comment.body));
-        // Prefer one the bot wrote, so a human quoting the marker cannot hijack it.
-        const existing = ours.find((comment) => comment.user?.type === 'Bot') ?? ours[0];
-        if (existing) {
-            await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-            core_debug(`updated comment ${existing.id}`);
-        }
-        else {
-            await octokit.rest.issues.createComment({ owner, repo, issue_number: issueNumber, body });
-            core_debug('created a new comment');
-        }
-    }
-    catch (error) {
-        const status = error.status;
-        if (status === 403 || status === 404) {
-            info('Cannot comment on this pull request (the token is read-only, which is normal for ' +
-                'forks). Results are in the annotations and the job summary.');
-            return;
-        }
-        warning(`Could not post the comment: ${error.message}`);
-    }
+function isOurComment(body) {
+    if (typeof body !== 'string')
+        return false;
+    const end = body.trimEnd();
+    return end.endsWith(COMMENT_MARKER) || end.endsWith(`${COMMENT_MARKER}</sub>`);
 }
 
+;// CONCATENATED MODULE: external "node:path"
+const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
 ;// CONCATENATED MODULE: external "node:fs"
 const external_node_fs_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:fs");
 // EXTERNAL MODULE: ./node_modules/yaml/dist/index.js
@@ -57903,978 +58938,2657 @@ var dist = __nccwpck_require__(8815);
 // EXTERNAL MODULE: ./node_modules/picomatch/index.js
 var picomatch = __nccwpck_require__(4006);
 var picomatch_default = /*#__PURE__*/__nccwpck_require__.n(picomatch);
-;// CONCATENATED MODULE: ./node_modules/zod/v3/helpers/util.js
-var util;
-(function (util) {
-    util.assertEqual = (_) => { };
-    function assertIs(_arg) { }
-    util.assertIs = assertIs;
-    function assertNever(_x) {
-        throw new Error();
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/util.js
+
+// functions
+function assertEqual(val) {
+    return val;
+}
+function assertNotEqual(val) {
+    return val;
+}
+function toZod() {
+    return (schema) => schema;
+}
+function assertIs(_arg) { }
+function assertNever(_x) {
+    throw new Error("Unexpected value in exhaustive check");
+}
+function assert(_) { }
+function getEnumValues(entries) {
+    const numericValues = Object.values(entries).filter((v) => typeof v === "number");
+    const values = Object.entries(entries)
+        .filter(([k, _]) => numericValues.indexOf(+k) === -1)
+        .map(([_, v]) => v);
+    return values;
+}
+function joinValues(array, separator = "|") {
+    return array.map((val) => stringifyPrimitive(val)).join(separator);
+}
+function jsonStringifyReplacer(_, value) {
+    if (typeof value === "bigint")
+        return value.toString();
+    return value;
+}
+// the accessor lives on a shared prototype: an own accessor makes every box a dictionary-mode object (~360 B and a slow load per read against ~100 B and an inlined getter here)
+class Cached {
+    constructor(getter) {
+        this._getter = getter;
+        this._value = undefined;
     }
-    util.assertNever = assertNever;
-    util.arrayToEnum = (items) => {
-        const obj = {};
-        for (const item of items) {
-            obj[item] = item;
+    get value() {
+        const getter = this._getter;
+        if (getter !== undefined) {
+            this._value = getter();
+            this._getter = undefined;
         }
-        return obj;
-    };
-    util.getValidEnumValues = (obj) => {
-        const validKeys = util.objectKeys(obj).filter((k) => typeof obj[obj[k]] !== "number");
-        const filtered = {};
-        for (const k of validKeys) {
-            filtered[k] = obj[k];
-        }
-        return util.objectValues(filtered);
-    };
-    util.objectValues = (obj) => {
-        return util.objectKeys(obj).map(function (e) {
-            return obj[e];
-        });
-    };
-    util.objectKeys = typeof Object.keys === "function" // eslint-disable-line ban/ban
-        ? (obj) => Object.keys(obj) // eslint-disable-line ban/ban
-        : (object) => {
-            const keys = [];
-            for (const key in object) {
-                if (Object.prototype.hasOwnProperty.call(object, key)) {
-                    keys.push(key);
-                }
+        return this._value;
+    }
+}
+function cached(getter) {
+    return new Cached(getter);
+}
+function nullish(input) {
+    return input === null || input === undefined;
+}
+function cleanRegex(source) {
+    const start = source.startsWith("^") ? 1 : 0;
+    const end = source.endsWith("$") ? source.length - 1 : source.length;
+    return source.slice(start, end);
+}
+function floatSafeRemainder(val, step) {
+    const ratio = val / step;
+    const roundedRatio = Math.round(ratio);
+    // `val` and `step` each round to a double before the division rounds again, so a true decimal multiple's quotient can sit up to 1.5 of these scaled epsilons from the integer. A 1x tolerance therefore rejected 2.03 as a multiple of 0.07; 4x covers the worst case with margin.
+    const tolerance = 4 * Number.EPSILON * Math.max(Math.abs(ratio), 1);
+    if (Math.abs(ratio - roundedRatio) < tolerance)
+        return 0;
+    return ratio - roundedRatio;
+}
+const EVALUATING = /* @__PURE__*/ (/* unused pure expression or super */ null && (Symbol("evaluating")));
+function defineLazy(object, key, getter) {
+    let value = undefined;
+    Object.defineProperty(object, key, {
+        get() {
+            if (value === EVALUATING) {
+                // Circular reference detected, return undefined to break the cycle
+                return undefined;
             }
-            return keys;
-        };
-    util.find = (arr, checker) => {
-        for (const item of arr) {
-            if (checker(item))
-                return item;
+            if (value === undefined) {
+                value = EVALUATING;
+                value = getter();
+            }
+            return value;
+        },
+        set(v) {
+            Object.defineProperty(object, key, {
+                value: v,
+                // configurable: true,
+            });
+            // object[key] = v;
+        },
+        configurable: true,
+    });
+}
+function objectClone(obj) {
+    return Object.create(Object.getPrototypeOf(obj), Object.getOwnPropertyDescriptors(obj));
+}
+function util_assignProp(target, prop, value) {
+    Object.defineProperty(target, prop, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+    });
+}
+/**
+ * Whichever object a def's `shape` currently answers from: the one the caller passed until the first read, the frozen copy after it.
+ *
+ * Its keys and descriptors read without invoking anything, which is what lets a discriminated union check its discriminator, and the cycle walk read a shape, without resolving a getter that references the schema being constructed. A def that answers `shape` from an accessor of its own has none.
+ */
+function rawShape(def) {
+    const desc = Object.getOwnPropertyDescriptor(def, "shape");
+    return desc?.get ? desc.get.raw : desc?.value;
+}
+// where a builder reads its source's keys and descriptors, resolving only a shape a def answers for itself. A shape resolves by object spread, so only its enumerable keys are ever part of it.
+function sourceShape(schema) {
+    return rawShape(schema._zod.def) ?? schema._zod.def.shape;
+}
+// a key whose value is not settled yet, self-caching so every read after the first gets the same one
+function deferProp(target, key, getter) {
+    Object.defineProperty(target, key, {
+        get() {
+            const value = getter();
+            util_assignProp(this, key, value);
+            return value;
+        },
+        enumerable: true,
+        configurable: true,
+    });
+}
+// Writes a settled key. A plain assignment is much cheaper than `defineProperty` and produces the same descriptor, but it runs whatever setter already answers to the key — an accessor this shape deferred, or an inherited one, which `__proto__` has on every object and prototype pollution can add for any name.
+function putProp(target, key, value) {
+    if (key in target)
+        util_assignProp(target, key, value);
+    else
+        target[key] = value;
+}
+/**
+ * Copies `keys` of `source`'s shape onto `target`, each value passed through `wrap`.
+ *
+ * A key the source has resolved is copied through now, so the derived shape states it outright and nothing has to resolve it to learn what it holds. A key the source still defers stays deferred, and reads back through the source's own `shape`, so it resolves once and both shapes get that one schema.
+ */
+function mirrorShape(target, source, keys, wrap) {
+    const raw = sourceShape(source);
+    for (const key of keys) {
+        const desc = Object.getOwnPropertyDescriptor(raw, key);
+        if (!desc.enumerable)
+            continue;
+        if (desc.get) {
+            deferProp(target, key, () => {
+                const value = source._zod.def.shape[key];
+                return wrap ? wrap(value, key) : value;
+            });
         }
-        return undefined;
-    };
-    util.isInteger = typeof Number.isInteger === "function"
-        ? (val) => Number.isInteger(val) // eslint-disable-line ban/ban
-        : (val) => typeof val === "number" && Number.isFinite(val) && Math.floor(val) === val;
-    function joinValues(array, separator = " | ") {
-        return array.map((val) => (typeof val === "string" ? `'${val}'` : val)).join(separator);
+        else
+            putProp(target, key, wrap ? wrap(desc.value, key) : desc.value);
     }
-    util.joinValues = joinValues;
-    util.jsonStringifyReplacer = (_, value) => {
-        if (typeof value === "bigint") {
-            return value.toString();
+}
+// same, for a plain shape a caller passed rather than a schema's
+function mirrorProps(target, source) {
+    for (const key of Reflect.ownKeys(source)) {
+        const desc = Object.getOwnPropertyDescriptor(source, key);
+        if (!desc.enumerable)
+            continue;
+        if (desc.get)
+            deferProp(target, key, () => source[key]);
+        else
+            putProp(target, key, desc.value);
+    }
+}
+function mergeDefs(...defs) {
+    const mergedDescriptors = {};
+    for (const def of defs) {
+        const descriptors = Object.getOwnPropertyDescriptors(def);
+        Object.assign(mergedDescriptors, descriptors);
+    }
+    return Object.defineProperties({}, mergedDescriptors);
+}
+function cloneDef(schema) {
+    return mergeDefs(schema._zod.def);
+}
+function getElementAtPath(obj, path) {
+    if (!path)
+        return obj;
+    return path.reduce((acc, key) => acc?.[key], obj);
+}
+function promiseAllObject(promisesObj) {
+    const keys = Object.keys(promisesObj);
+    const promises = keys.map((key) => promisesObj[key]);
+    return Promise.all(promises).then((results) => {
+        const resolvedObj = {};
+        for (let i = 0; i < keys.length; i++) {
+            resolvedObj[keys[i]] = results[i];
         }
-        return value;
-    };
-})(util || (util = {}));
-var objectUtil;
-(function (objectUtil) {
-    objectUtil.mergeShapes = (first, second) => {
-        return {
-            ...first,
-            ...second, // second overwrites first
-        };
-    };
-})(objectUtil || (objectUtil = {}));
-const ZodParsedType = util.arrayToEnum([
-    "string",
-    "nan",
-    "number",
-    "integer",
-    "float",
-    "boolean",
-    "date",
-    "bigint",
-    "symbol",
-    "function",
-    "undefined",
-    "null",
-    "array",
-    "object",
-    "unknown",
-    "promise",
-    "void",
-    "never",
-    "map",
-    "set",
-]);
+        return resolvedObj;
+    });
+}
+function randomString(length = 10) {
+    const chars = "abcdefghijklmnopqrstuvwxyz";
+    let str = "";
+    for (let i = 0; i < length; i++) {
+        str += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return str;
+}
+function esc(str) {
+    return JSON.stringify(str);
+}
+function slugify(input) {
+    return input
+        .toLowerCase()
+        .trim()
+        .replace(/[^\w\s-]/g, "")
+        .replace(/[\s_-]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+}
+const captureStackTrace = ("captureStackTrace" in Error ? Error.captureStackTrace : (..._args) => { });
+function util_isObject(data) {
+    return typeof data === "object" && data !== null && !Array.isArray(data);
+}
+const util_allowsEval = /* @__PURE__*/ cached(() => {
+    // Skip the probe under `jitless`: strict CSPs report the caught `new Function` as a `securitypolicyviolation` even though the throw is swallowed.
+    if (globalConfig.jitless) {
+        return false;
+    }
+    // @ts-ignore
+    if (typeof navigator !== "undefined" && navigator?.userAgent?.includes("Cloudflare")) {
+        return false;
+    }
+    try {
+        const F = Function;
+        new F("");
+        return true;
+    }
+    catch (_) {
+        return false;
+    }
+});
+function util_isPlainObject(o) {
+    if (util_isObject(o) === false)
+        return false;
+    // modified constructor
+    const ctor = o.constructor;
+    if (ctor === undefined)
+        return true;
+    if (typeof ctor !== "function")
+        return true;
+    // modified prototype
+    const prot = ctor.prototype;
+    if (util_isObject(prot) === false)
+        return false;
+    // ctor doesn't have static `isPrototypeOf`
+    if (Object.prototype.hasOwnProperty.call(prot, "isPrototypeOf") === false) {
+        return false;
+    }
+    return true;
+}
+function shallowClone(o) {
+    if (util_isPlainObject(o))
+        return { ...o };
+    if (Array.isArray(o))
+        return [...o];
+    if (o instanceof Map)
+        return new Map(o);
+    if (o instanceof Set)
+        return new Set(o);
+    return o;
+}
+function numKeys(data) {
+    let keyCount = 0;
+    for (const key in data) {
+        if (Object.prototype.hasOwnProperty.call(data, key)) {
+            keyCount++;
+        }
+    }
+    return keyCount;
+}
 const getParsedType = (data) => {
     const t = typeof data;
     switch (t) {
         case "undefined":
-            return ZodParsedType.undefined;
+            return "undefined";
         case "string":
-            return ZodParsedType.string;
+            return "string";
         case "number":
-            return Number.isNaN(data) ? ZodParsedType.nan : ZodParsedType.number;
+            return Number.isNaN(data) ? "nan" : "number";
         case "boolean":
-            return ZodParsedType.boolean;
+            return "boolean";
         case "function":
-            return ZodParsedType.function;
+            return "function";
         case "bigint":
-            return ZodParsedType.bigint;
+            return "bigint";
         case "symbol":
-            return ZodParsedType.symbol;
+            return "symbol";
         case "object":
             if (Array.isArray(data)) {
-                return ZodParsedType.array;
+                return "array";
             }
             if (data === null) {
-                return ZodParsedType.null;
+                return "null";
             }
             if (data.then && typeof data.then === "function" && data.catch && typeof data.catch === "function") {
-                return ZodParsedType.promise;
+                return "promise";
             }
             if (typeof Map !== "undefined" && data instanceof Map) {
-                return ZodParsedType.map;
+                return "map";
             }
             if (typeof Set !== "undefined" && data instanceof Set) {
-                return ZodParsedType.set;
+                return "set";
             }
             if (typeof Date !== "undefined" && data instanceof Date) {
-                return ZodParsedType.date;
+                return "date";
             }
-            return ZodParsedType.object;
+            // @ts-ignore
+            if (typeof File !== "undefined" && data instanceof File) {
+                return "file";
+            }
+            return "object";
         default:
-            return ZodParsedType.unknown;
+            throw new Error(`Unknown data type: ${t}`);
     }
 };
-
-;// CONCATENATED MODULE: ./node_modules/zod/v3/ZodError.js
-
-const ZodIssueCode = util.arrayToEnum([
-    "invalid_type",
-    "invalid_literal",
-    "custom",
-    "invalid_union",
-    "invalid_union_discriminator",
-    "invalid_enum_value",
-    "unrecognized_keys",
-    "invalid_arguments",
-    "invalid_return_type",
-    "invalid_date",
-    "invalid_string",
-    "too_small",
-    "too_big",
-    "invalid_intersection_types",
-    "not_multiple_of",
-    "not_finite",
+const propertyKeyTypes = /* @__PURE__*/ new Set(["string", "number", "symbol"]);
+const primitiveTypes = /* @__PURE__*/ new Set([
+    "string",
+    "number",
+    "bigint",
+    "boolean",
+    "symbol",
+    "undefined",
 ]);
-const quotelessJson = (obj) => {
-    const json = JSON.stringify(obj, null, 2);
-    return json.replace(/"([^"]+)":/g, "$1:");
-};
-class ZodError extends Error {
-    get errors() {
-        return this.issues;
-    }
-    constructor(issues) {
-        super();
-        this.issues = [];
-        this.addIssue = (sub) => {
-            this.issues = [...this.issues, sub];
-        };
-        this.addIssues = (subs = []) => {
-            this.issues = [...this.issues, ...subs];
-        };
-        const actualProto = new.target.prototype;
-        if (Object.setPrototypeOf) {
-            // eslint-disable-next-line ban/ban
-            Object.setPrototypeOf(this, actualProto);
-        }
-        else {
-            this.__proto__ = actualProto;
-        }
-        this.name = "ZodError";
-        this.issues = issues;
-    }
-    format(_mapper) {
-        const mapper = _mapper ||
-            function (issue) {
-                return issue.message;
-            };
-        const fieldErrors = { _errors: [] };
-        const processError = (error) => {
-            for (const issue of error.issues) {
-                if (issue.code === "invalid_union") {
-                    issue.unionErrors.map(processError);
-                }
-                else if (issue.code === "invalid_return_type") {
-                    processError(issue.returnTypeError);
-                }
-                else if (issue.code === "invalid_arguments") {
-                    processError(issue.argumentsError);
-                }
-                else if (issue.path.length === 0) {
-                    fieldErrors._errors.push(mapper(issue));
-                }
-                else {
-                    let curr = fieldErrors;
-                    let i = 0;
-                    while (i < issue.path.length) {
-                        const el = issue.path[i];
-                        const terminal = i === issue.path.length - 1;
-                        if (!terminal) {
-                            curr[el] = curr[el] || { _errors: [] };
-                            // if (typeof el === "string") {
-                            //   curr[el] = curr[el] || { _errors: [] };
-                            // } else if (typeof el === "number") {
-                            //   const errorArray: any = [];
-                            //   errorArray._errors = [];
-                            //   curr[el] = curr[el] || errorArray;
-                            // }
-                        }
-                        else {
-                            curr[el] = curr[el] || { _errors: [] };
-                            curr[el]._errors.push(mapper(issue));
-                        }
-                        curr = curr[el];
-                        i++;
-                    }
-                }
-            }
-        };
-        processError(this);
-        return fieldErrors;
-    }
-    static assert(value) {
-        if (!(value instanceof ZodError)) {
-            throw new Error(`Not a ZodError: ${value}`);
-        }
-    }
-    toString() {
-        return this.message;
-    }
-    get message() {
-        return JSON.stringify(this.issues, util.jsonStringifyReplacer, 2);
-    }
-    get isEmpty() {
-        return this.issues.length === 0;
-    }
-    flatten(mapper = (issue) => issue.message) {
-        const fieldErrors = {};
-        const formErrors = [];
-        for (const sub of this.issues) {
-            if (sub.path.length > 0) {
-                const firstEl = sub.path[0];
-                fieldErrors[firstEl] = fieldErrors[firstEl] || [];
-                fieldErrors[firstEl].push(mapper(sub));
-            }
-            else {
-                formErrors.push(mapper(sub));
-            }
-        }
-        return { formErrors, fieldErrors };
-    }
-    get formErrors() {
-        return this.flatten();
-    }
+function escapeRegex(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
-ZodError.create = (issues) => {
-    const error = new ZodError(issues);
-    return error;
-};
-
-;// CONCATENATED MODULE: ./node_modules/zod/v3/locales/en.js
-
-
-const errorMap = (issue, _ctx) => {
-    let message;
-    switch (issue.code) {
-        case ZodIssueCode.invalid_type:
-            if (issue.received === ZodParsedType.undefined) {
-                message = "Required";
-            }
-            else {
-                message = `Expected ${issue.expected}, received ${issue.received}`;
-            }
-            break;
-        case ZodIssueCode.invalid_literal:
-            message = `Invalid literal value, expected ${JSON.stringify(issue.expected, util.jsonStringifyReplacer)}`;
-            break;
-        case ZodIssueCode.unrecognized_keys:
-            message = `Unrecognized key(s) in object: ${util.joinValues(issue.keys, ", ")}`;
-            break;
-        case ZodIssueCode.invalid_union:
-            message = `Invalid input`;
-            break;
-        case ZodIssueCode.invalid_union_discriminator:
-            message = `Invalid discriminator value. Expected ${util.joinValues(issue.options)}`;
-            break;
-        case ZodIssueCode.invalid_enum_value:
-            message = `Invalid enum value. Expected ${util.joinValues(issue.options)}, received '${issue.received}'`;
-            break;
-        case ZodIssueCode.invalid_arguments:
-            message = `Invalid function arguments`;
-            break;
-        case ZodIssueCode.invalid_return_type:
-            message = `Invalid function return type`;
-            break;
-        case ZodIssueCode.invalid_date:
-            message = `Invalid date`;
-            break;
-        case ZodIssueCode.invalid_string:
-            if (typeof issue.validation === "object") {
-                if ("includes" in issue.validation) {
-                    message = `Invalid input: must include "${issue.validation.includes}"`;
-                    if (typeof issue.validation.position === "number") {
-                        message = `${message} at one or more positions greater than or equal to ${issue.validation.position}`;
-                    }
-                }
-                else if ("startsWith" in issue.validation) {
-                    message = `Invalid input: must start with "${issue.validation.startsWith}"`;
-                }
-                else if ("endsWith" in issue.validation) {
-                    message = `Invalid input: must end with "${issue.validation.endsWith}"`;
-                }
-                else {
-                    util.assertNever(issue.validation);
-                }
-            }
-            else if (issue.validation !== "regex") {
-                message = `Invalid ${issue.validation}`;
-            }
-            else {
-                message = "Invalid";
-            }
-            break;
-        case ZodIssueCode.too_small:
-            if (issue.type === "array")
-                message = `Array must contain ${issue.exact ? "exactly" : issue.inclusive ? `at least` : `more than`} ${issue.minimum} element(s)`;
-            else if (issue.type === "string")
-                message = `String must contain ${issue.exact ? "exactly" : issue.inclusive ? `at least` : `over`} ${issue.minimum} character(s)`;
-            else if (issue.type === "number")
-                message = `Number must be ${issue.exact ? `exactly equal to ` : issue.inclusive ? `greater than or equal to ` : `greater than `}${issue.minimum}`;
-            else if (issue.type === "bigint")
-                message = `Number must be ${issue.exact ? `exactly equal to ` : issue.inclusive ? `greater than or equal to ` : `greater than `}${issue.minimum}`;
-            else if (issue.type === "date")
-                message = `Date must be ${issue.exact ? `exactly equal to ` : issue.inclusive ? `greater than or equal to ` : `greater than `}${new Date(Number(issue.minimum))}`;
-            else
-                message = "Invalid input";
-            break;
-        case ZodIssueCode.too_big:
-            if (issue.type === "array")
-                message = `Array must contain ${issue.exact ? `exactly` : issue.inclusive ? `at most` : `less than`} ${issue.maximum} element(s)`;
-            else if (issue.type === "string")
-                message = `String must contain ${issue.exact ? `exactly` : issue.inclusive ? `at most` : `under`} ${issue.maximum} character(s)`;
-            else if (issue.type === "number")
-                message = `Number must be ${issue.exact ? `exactly` : issue.inclusive ? `less than or equal to` : `less than`} ${issue.maximum}`;
-            else if (issue.type === "bigint")
-                message = `BigInt must be ${issue.exact ? `exactly` : issue.inclusive ? `less than or equal to` : `less than`} ${issue.maximum}`;
-            else if (issue.type === "date")
-                message = `Date must be ${issue.exact ? `exactly` : issue.inclusive ? `smaller than or equal to` : `smaller than`} ${new Date(Number(issue.maximum))}`;
-            else
-                message = "Invalid input";
-            break;
-        case ZodIssueCode.custom:
-            message = `Invalid input`;
-            break;
-        case ZodIssueCode.invalid_intersection_types:
-            message = `Intersection results could not be merged`;
-            break;
-        case ZodIssueCode.not_multiple_of:
-            message = `Number must be a multiple of ${issue.multipleOf}`;
-            break;
-        case ZodIssueCode.not_finite:
-            message = "Number must be finite";
-            break;
-        default:
-            message = _ctx.defaultError;
-            util.assertNever(issue);
-    }
-    return { message };
-};
-/* harmony default export */ const en = (errorMap);
-
-;// CONCATENATED MODULE: ./node_modules/zod/v3/errors.js
-
-let overrideErrorMap = en;
-
-function setErrorMap(map) {
-    overrideErrorMap = map;
+// zod-specific utils
+function clone(inst, def, params) {
+    const cl = new inst._zod.constr(def ?? inst._zod.def);
+    if (!def || params?.parent)
+        cl._zod.parent = inst;
+    return cl;
 }
-function getErrorMap() {
-    return overrideErrorMap;
-}
-
-;// CONCATENATED MODULE: ./node_modules/zod/v3/helpers/errorUtil.js
-var errorUtil;
-(function (errorUtil) {
-    errorUtil.errToObj = (message) => typeof message === "string" ? { message } : message || {};
-    // biome-ignore lint:
-    errorUtil.toString = (message) => typeof message === "string" ? message : message?.message;
-})(errorUtil || (errorUtil = {}));
-
-;// CONCATENATED MODULE: ./node_modules/zod/v3/helpers/parseUtil.js
-
-
-const makeIssue = (params) => {
-    const { data, path, errorMaps, issueData } = params;
-    const fullPath = [...path, ...(issueData.path || [])];
-    const fullIssue = {
-        ...issueData,
-        path: fullPath,
-    };
-    if (issueData.message !== undefined) {
-        return {
-            ...issueData,
-            path: fullPath,
-            message: issueData.message,
-        };
-    }
-    let errorMessage = "";
-    const maps = errorMaps
-        .filter((m) => !!m)
-        .slice()
-        .reverse();
-    for (const map of maps) {
-        errorMessage = map(fullIssue, { data, defaultError: errorMessage }).message;
-    }
-    return {
-        ...issueData,
-        path: fullPath,
-        message: errorMessage,
-    };
-};
-const EMPTY_PATH = (/* unused pure expression or super */ null && ([]));
-function addIssueToContext(ctx, issueData) {
-    const overrideMap = getErrorMap();
-    const issue = makeIssue({
-        issueData: issueData,
-        data: ctx.data,
-        path: ctx.path,
-        errorMaps: [
-            ctx.common.contextualErrorMap, // contextual error map is first priority
-            ctx.schemaErrorMap, // then schema-bound map if available
-            overrideMap, // then global override map
-            overrideMap === en ? undefined : en, // then global default map
-        ].filter((x) => !!x),
-    });
-    ctx.common.issues.push(issue);
-}
-class ParseStatus {
-    constructor() {
-        this.value = "valid";
-    }
-    dirty() {
-        if (this.value === "valid")
-            this.value = "dirty";
-    }
-    abort() {
-        if (this.value !== "aborted")
-            this.value = "aborted";
-    }
-    static mergeArray(status, results) {
-        const arrayValue = [];
-        for (const s of results) {
-            if (s.status === "aborted")
-                return parseUtil_INVALID;
-            if (s.status === "dirty")
-                status.dirty();
-            arrayValue.push(s.value);
-        }
-        return { status: status.value, value: arrayValue };
-    }
-    static async mergeObjectAsync(status, pairs) {
-        const syncPairs = [];
-        for (const pair of pairs) {
-            const key = await pair.key;
-            const value = await pair.value;
-            syncPairs.push({
-                key,
-                value,
-            });
-        }
-        return ParseStatus.mergeObjectSync(status, syncPairs);
-    }
-    static mergeObjectSync(status, pairs) {
-        const finalObject = {};
-        for (const pair of pairs) {
-            const { key, value } = pair;
-            if (key.status === "aborted")
-                return parseUtil_INVALID;
-            if (value.status === "aborted")
-                return parseUtil_INVALID;
-            if (key.status === "dirty")
-                status.dirty();
-            if (value.status === "dirty")
-                status.dirty();
-            if (key.value !== "__proto__" && (typeof value.value !== "undefined" || pair.alwaysSet)) {
-                finalObject[key.value] = value.value;
-            }
-        }
-        return { status: status.value, value: finalObject };
-    }
-}
-const parseUtil_INVALID = Object.freeze({
-    status: "aborted",
-});
-const DIRTY = (value) => ({ status: "dirty", value });
-const OK = (value) => ({ status: "valid", value });
-const isAborted = (x) => x.status === "aborted";
-const isDirty = (x) => x.status === "dirty";
-const isValid = (x) => x.status === "valid";
-const isAsync = (x) => typeof Promise !== "undefined" && x instanceof Promise;
-
-;// CONCATENATED MODULE: ./node_modules/zod/v3/types.js
-
-
-
-
-
-class ParseInputLazyPath {
-    constructor(parent, value, path, key) {
-        this._cachedPath = [];
-        this.parent = parent;
-        this.data = value;
-        this._path = path;
-        this._key = key;
-    }
-    get path() {
-        if (!this._cachedPath.length) {
-            if (Array.isArray(this._key)) {
-                this._cachedPath.push(...this._path, ...this._key);
-            }
-            else {
-                this._cachedPath.push(...this._path, this._key);
-            }
-        }
-        return this._cachedPath;
-    }
-}
-const handleResult = (ctx, result) => {
-    if (isValid(result)) {
-        return { success: true, data: result.value };
-    }
-    else {
-        if (!ctx.common.issues.length) {
-            throw new Error("Validation failed but no issues detected.");
-        }
-        return {
-            success: false,
-            get error() {
-                if (this._error)
-                    return this._error;
-                const error = new ZodError(ctx.common.issues);
-                this._error = error;
-                return this._error;
-            },
-        };
-    }
-};
-function processCreateParams(params) {
+function normalizeParams(_params) {
+    const params = _params;
     if (!params)
         return {};
-    const { errorMap, invalid_type_error, required_error, description } = params;
-    if (errorMap && (invalid_type_error || required_error)) {
-        throw new Error(`Can't use "invalid_type_error" or "required_error" in conjunction with custom error map.`);
+    if (typeof params === "string")
+        return { error: () => params };
+    if (params?.message !== undefined) {
+        if (params?.error !== undefined)
+            throw new Error("Cannot specify both `message` and `error` params");
+        params.error = params.message;
     }
-    if (errorMap)
-        return { errorMap: errorMap, description };
-    const customMap = (iss, ctx) => {
-        const { message } = params;
-        if (iss.code === "invalid_enum_value") {
-            return { message: message ?? ctx.defaultError };
+    delete params.message;
+    if (typeof params.error === "string")
+        return { ...params, error: () => params.error };
+    return params;
+}
+function createTransparentProxy(getter) {
+    let target;
+    return new Proxy({}, {
+        get(_, prop, receiver) {
+            target ?? (target = getter());
+            return Reflect.get(target, prop, receiver);
+        },
+        set(_, prop, value, receiver) {
+            target ?? (target = getter());
+            return Reflect.set(target, prop, value, receiver);
+        },
+        has(_, prop) {
+            target ?? (target = getter());
+            return Reflect.has(target, prop);
+        },
+        deleteProperty(_, prop) {
+            target ?? (target = getter());
+            return Reflect.deleteProperty(target, prop);
+        },
+        ownKeys(_) {
+            target ?? (target = getter());
+            return Reflect.ownKeys(target);
+        },
+        getOwnPropertyDescriptor(_, prop) {
+            target ?? (target = getter());
+            return Reflect.getOwnPropertyDescriptor(target, prop);
+        },
+        defineProperty(_, prop, descriptor) {
+            target ?? (target = getter());
+            return Reflect.defineProperty(target, prop, descriptor);
+        },
+    });
+}
+function stringifyPrimitive(value) {
+    if (typeof value === "bigint")
+        return value.toString() + "n";
+    if (typeof value === "string")
+        return `"${value}"`;
+    return `${value}`;
+}
+function optionalKeys(shape) {
+    return Object.keys(shape).filter((k) => {
+        return shape[k]._zod.optin !== undefined && shape[k]._zod.optout === "optional";
+    });
+}
+// Wrapped in a `@__PURE__` IIFE: esbuild never tree-shakes a top-level initializer that contains a member access on `Number`, so the bare object literal survived into every bundle.
+const NUMBER_FORMAT_RANGES = /*@__PURE__*/ (() => ({
+    safeint: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
+    int32: [-2147483648, 2147483647],
+    uint32: [0, 4294967295],
+    float32: [-3.4028234663852886e38, 3.4028234663852886e38],
+    float64: [-Number.MAX_VALUE, Number.MAX_VALUE],
+}))();
+const BIGINT_FORMAT_RANGES = {
+    int64: [/* @__PURE__*/ BigInt("-9223372036854775808"), /* @__PURE__*/ BigInt("9223372036854775807")],
+    uint64: [/* @__PURE__*/ BigInt(0), /* @__PURE__*/ BigInt("18446744073709551615")],
+};
+function pick(schema, mask) {
+    const currDef = schema._zod.def;
+    const checks = currDef.checks;
+    const hasChecks = checks && checks.length > 0;
+    if (hasChecks) {
+        throw new Error(".pick() cannot be used on object schemas containing refinements");
+    }
+    const newShape = {};
+    mirrorShape(newShape, schema, maskedKeys(schema, mask));
+    return clone(schema, mergeDefs(currDef, { shape: newShape, checks: [] }));
+}
+// the mask keys that select something, checked against the source's shape without resolving it
+function maskedKeys(schema, mask) {
+    const raw = sourceShape(schema);
+    const keys = [];
+    // `for...in` skips symbols, so a symbol in the mask would select nothing
+    for (const key of Reflect.ownKeys(mask)) {
+        if (!Object.getOwnPropertyDescriptor(raw, key)?.enumerable) {
+            throw new Error(`Unrecognized key: "${String(key)}"`);
         }
-        if (typeof ctx.data === "undefined") {
-            return { message: message ?? required_error ?? ctx.defaultError };
-        }
-        if (iss.code !== "invalid_type")
-            return { message: ctx.defaultError };
-        return { message: message ?? invalid_type_error ?? ctx.defaultError };
-    };
-    return { errorMap: customMap, description };
+        if (mask[key])
+            keys.push(key);
+    }
+    return keys;
 }
-class ZodType {
-    get description() {
-        return this._def.description;
+function util_omit(schema, mask) {
+    const currDef = schema._zod.def;
+    const checks = currDef.checks;
+    const hasChecks = checks && checks.length > 0;
+    if (hasChecks) {
+        throw new Error(".omit() cannot be used on object schemas containing refinements");
     }
-    _getType(input) {
-        return getParsedType(input.data);
+    const omitted = new Set(maskedKeys(schema, mask));
+    const newShape = {};
+    mirrorShape(newShape, schema, Reflect.ownKeys(sourceShape(schema)).filter((key) => !omitted.has(key)));
+    return clone(schema, mergeDefs(currDef, { shape: newShape, checks: [] }));
+}
+function extend(schema, shape) {
+    if (!util_isPlainObject(shape)) {
+        throw new Error("Invalid input to extend: expected a plain object");
     }
-    _getOrReturnCtx(input, ctx) {
-        return (ctx || {
-            common: input.parent.common,
-            data: input.data,
-            parsedType: getParsedType(input.data),
-            schemaErrorMap: this._def.errorMap,
-            path: input.path,
-            parent: input.parent,
-        });
-    }
-    _processInputParams(input) {
-        return {
-            status: new ParseStatus(),
-            ctx: {
-                common: input.parent.common,
-                data: input.data,
-                parsedType: getParsedType(input.data),
-                schemaErrorMap: this._def.errorMap,
-                path: input.path,
-                parent: input.parent,
-            },
-        };
-    }
-    _parseSync(input) {
-        const result = this._parse(input);
-        if (isAsync(result)) {
-            throw new Error("Synchronous parse encountered promise.");
-        }
-        return result;
-    }
-    _parseAsync(input) {
-        const result = this._parse(input);
-        return Promise.resolve(result);
-    }
-    parse(data, params) {
-        const result = this.safeParse(data, params);
-        if (result.success)
-            return result.data;
-        throw result.error;
-    }
-    safeParse(data, params) {
-        const ctx = {
-            common: {
-                issues: [],
-                async: params?.async ?? false,
-                contextualErrorMap: params?.errorMap,
-            },
-            path: params?.path || [],
-            schemaErrorMap: this._def.errorMap,
-            parent: null,
-            data,
-            parsedType: getParsedType(data),
-        };
-        const result = this._parseSync({ data, path: ctx.path, parent: ctx });
-        return handleResult(ctx, result);
-    }
-    "~validate"(data) {
-        const ctx = {
-            common: {
-                issues: [],
-                async: !!this["~standard"].async,
-            },
-            path: [],
-            schemaErrorMap: this._def.errorMap,
-            parent: null,
-            data,
-            parsedType: getParsedType(data),
-        };
-        if (!this["~standard"].async) {
-            try {
-                const result = this._parseSync({ data, path: [], parent: ctx });
-                return isValid(result)
-                    ? {
-                        value: result.value,
-                    }
-                    : {
-                        issues: ctx.common.issues,
-                    };
-            }
-            catch (err) {
-                if (err?.message?.toLowerCase()?.includes("encountered")) {
-                    this["~standard"].async = true;
-                }
-                ctx.common = {
-                    issues: [],
-                    async: true,
-                };
+    const checks = schema._zod.def.checks;
+    const hasChecks = checks && checks.length > 0;
+    if (hasChecks) {
+        // Only throw if new shape overlaps with existing shape. Use getOwnPropertyDescriptor to check key existence without accessing values
+        const existingShape = sourceShape(schema);
+        for (const key of Reflect.ownKeys(shape)) {
+            if (Object.getOwnPropertyDescriptor(existingShape, key) !== undefined) {
+                throw new Error("Cannot overwrite keys on object schemas containing refinements. Use `.safeExtend()` instead.");
             }
         }
-        return this._parseAsync({ data, path: [], parent: ctx }).then((result) => isValid(result)
-            ? {
-                value: result.value,
-            }
-            : {
-                issues: ctx.common.issues,
-            });
     }
-    async parseAsync(data, params) {
-        const result = await this.safeParseAsync(data, params);
-        if (result.success)
-            return result.data;
-        throw result.error;
-    }
-    async safeParseAsync(data, params) {
-        const ctx = {
-            common: {
-                issues: [],
-                contextualErrorMap: params?.errorMap,
-                async: true,
-            },
-            path: params?.path || [],
-            schemaErrorMap: this._def.errorMap,
-            parent: null,
-            data,
-            parsedType: getParsedType(data),
-        };
-        const maybeAsyncResult = this._parse({ data, path: ctx.path, parent: ctx });
-        const result = await (isAsync(maybeAsyncResult) ? maybeAsyncResult : Promise.resolve(maybeAsyncResult));
-        return handleResult(ctx, result);
-    }
-    refine(check, message) {
-        const getIssueProperties = (val) => {
-            if (typeof message === "string" || typeof message === "undefined") {
-                return { message };
-            }
-            else if (typeof message === "function") {
-                return message(val);
-            }
-            else {
-                return message;
-            }
-        };
-        return this._refinement((val, ctx) => {
-            const result = check(val);
-            const setError = () => ctx.addIssue({
-                code: ZodIssueCode.custom,
-                ...getIssueProperties(val),
-            });
-            if (typeof Promise !== "undefined" && result instanceof Promise) {
-                return result.then((data) => {
-                    if (!data) {
-                        setError();
-                        return false;
-                    }
-                    else {
-                        return true;
-                    }
-                });
-            }
-            if (!result) {
-                setError();
-                return false;
-            }
-            else {
-                return true;
-            }
-        });
-    }
-    refinement(check, refinementData) {
-        return this._refinement((val, ctx) => {
-            if (!check(val)) {
-                ctx.addIssue(typeof refinementData === "function" ? refinementData(val, ctx) : refinementData);
-                return false;
-            }
-            else {
-                return true;
-            }
-        });
-    }
-    _refinement(refinement) {
-        return new ZodEffects({
-            schema: this,
-            typeName: ZodFirstPartyTypeKind.ZodEffects,
-            effect: { type: "refinement", refinement },
-        });
-    }
-    superRefine(refinement) {
-        return this._refinement(refinement);
-    }
-    constructor(def) {
-        /** Alias of safeParseAsync */
-        this.spa = this.safeParseAsync;
-        this._def = def;
-        this.parse = this.parse.bind(this);
-        this.safeParse = this.safeParse.bind(this);
-        this.parseAsync = this.parseAsync.bind(this);
-        this.safeParseAsync = this.safeParseAsync.bind(this);
-        this.spa = this.spa.bind(this);
-        this.refine = this.refine.bind(this);
-        this.refinement = this.refinement.bind(this);
-        this.superRefine = this.superRefine.bind(this);
-        this.optional = this.optional.bind(this);
-        this.nullable = this.nullable.bind(this);
-        this.nullish = this.nullish.bind(this);
-        this.array = this.array.bind(this);
-        this.promise = this.promise.bind(this);
-        this.or = this.or.bind(this);
-        this.and = this.and.bind(this);
-        this.transform = this.transform.bind(this);
-        this.brand = this.brand.bind(this);
-        this.default = this.default.bind(this);
-        this.catch = this.catch.bind(this);
-        this.describe = this.describe.bind(this);
-        this.pipe = this.pipe.bind(this);
-        this.readonly = this.readonly.bind(this);
-        this.isNullable = this.isNullable.bind(this);
-        this.isOptional = this.isOptional.bind(this);
-        this["~standard"] = {
-            version: 1,
-            vendor: "zod",
-            validate: (data) => this["~validate"](data),
-        };
-    }
-    optional() {
-        return ZodOptional.create(this, this._def);
-    }
-    nullable() {
-        return ZodNullable.create(this, this._def);
-    }
-    nullish() {
-        return this.nullable().optional();
-    }
-    array() {
-        return ZodArray.create(this);
-    }
-    promise() {
-        return ZodPromise.create(this, this._def);
-    }
-    or(option) {
-        return ZodUnion.create([this, option], this._def);
-    }
-    and(incoming) {
-        return ZodIntersection.create(this, incoming, this._def);
-    }
-    transform(transform) {
-        return new ZodEffects({
-            ...processCreateParams(this._def),
-            schema: this,
-            typeName: ZodFirstPartyTypeKind.ZodEffects,
-            effect: { type: "transform", transform },
-        });
-    }
-    default(def) {
-        const defaultValueFunc = typeof def === "function" ? def : () => def;
-        return new ZodDefault({
-            ...processCreateParams(this._def),
-            innerType: this,
-            defaultValue: defaultValueFunc,
-            typeName: ZodFirstPartyTypeKind.ZodDefault,
-        });
-    }
-    brand() {
-        return new ZodBranded({
-            typeName: ZodFirstPartyTypeKind.ZodBranded,
-            type: this,
-            ...processCreateParams(this._def),
-        });
-    }
-    catch(def) {
-        const catchValueFunc = typeof def === "function" ? def : () => def;
-        return new ZodCatch({
-            ...processCreateParams(this._def),
-            innerType: this,
-            catchValue: catchValueFunc,
-            typeName: ZodFirstPartyTypeKind.ZodCatch,
-        });
-    }
-    describe(description) {
-        const This = this.constructor;
-        return new This({
-            ...this._def,
-            description,
-        });
-    }
-    pipe(target) {
-        return ZodPipeline.create(this, target);
-    }
-    readonly() {
-        return ZodReadonly.create(this);
-    }
-    isOptional() {
-        return this.safeParse(undefined).success;
-    }
-    isNullable() {
-        return this.safeParse(null).success;
-    }
+    return clone(schema, mergeDefs(schema._zod.def, { shape: extended(schema, shape) }));
 }
-const cuidRegex = /^c[^\s-]{8,}$/i;
-const cuid2Regex = /^[0-9a-z]+$/;
-const ulidRegex = /^[0-9A-HJKMNP-TV-Z]{26}$/i;
-// const uuidRegex =
-//   /^([a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}|00000000-0000-0000-0000-000000000000)$/i;
-const uuidRegex = /^[0-9a-fA-F]{8}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{4}\b-[0-9a-fA-F]{12}$/i;
-const nanoidRegex = /^[a-z0-9_-]{21}$/i;
-const jwtRegex = /^[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]*$/;
-const durationRegex = /^[-+]?P(?!$)(?:(?:[-+]?\d+Y)|(?:[-+]?\d+[.,]\d+Y$))?(?:(?:[-+]?\d+M)|(?:[-+]?\d+[.,]\d+M$))?(?:(?:[-+]?\d+W)|(?:[-+]?\d+[.,]\d+W$))?(?:(?:[-+]?\d+D)|(?:[-+]?\d+[.,]\d+D$))?(?:T(?=[\d+-])(?:(?:[-+]?\d+H)|(?:[-+]?\d+[.,]\d+H$))?(?:(?:[-+]?\d+M)|(?:[-+]?\d+[.,]\d+M$))?(?:[-+]?\d+(?:[.,]\d+)?S)?)??$/;
-// from https://stackoverflow.com/a/46181/1550155
-// old version: too slow, didn't support unicode
-// const emailRegex = /^((([a-z]|\d|[!#\$%&'\*\+\-\/=\?\^_`{\|}~]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])+(\.([a-z]|\d|[!#\$%&'\*\+\-\/=\?\^_`{\|}~]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])+)*)|((\x22)((((\x20|\x09)*(\x0d\x0a))?(\x20|\x09)+)?(([\x01-\x08\x0b\x0c\x0e-\x1f\x7f]|\x21|[\x23-\x5b]|[\x5d-\x7e]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(\\([\x01-\x09\x0b\x0c\x0d-\x7f]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF]))))*(((\x20|\x09)*(\x0d\x0a))?(\x20|\x09)+)?(\x22)))@((([a-z]|\d|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(([a-z]|\d|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])*([a-z]|\d|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])))\.)+(([a-z]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])|(([a-z]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])([a-z]|\d|-|\.|_|~|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])*([a-z]|[\u00A0-\uD7FF\uF900-\uFDCF\uFDF0-\uFFEF])))$/i;
-//old email regex
-// const emailRegex = /^(([^<>()[\].,;:\s@"]+(\.[^<>()[\].,;:\s@"]+)*)|(".+"))@((?!-)([^<>()[\].,;:\s@"]+\.)+[^<>()[\].,;:\s@"]{1,})[^-<>()[\].,;:\s@"]$/i;
-// eslint-disable-next-line
-// const emailRegex =
-//   /^(([^<>()[\]\\.,;:\s@\"]+(\.[^<>()[\]\\.,;:\s@\"]+)*)|(\".+\"))@((\[(((25[0-5])|(2[0-4][0-9])|(1[0-9]{2})|([0-9]{1,2}))\.){3}((25[0-5])|(2[0-4][0-9])|(1[0-9]{2})|([0-9]{1,2}))\])|(\[IPv6:(([a-f0-9]{1,4}:){7}|::([a-f0-9]{1,4}:){0,6}|([a-f0-9]{1,4}:){1}:([a-f0-9]{1,4}:){0,5}|([a-f0-9]{1,4}:){2}:([a-f0-9]{1,4}:){0,4}|([a-f0-9]{1,4}:){3}:([a-f0-9]{1,4}:){0,3}|([a-f0-9]{1,4}:){4}:([a-f0-9]{1,4}:){0,2}|([a-f0-9]{1,4}:){5}:([a-f0-9]{1,4}:){0,1})([a-f0-9]{1,4}|(((25[0-5])|(2[0-4][0-9])|(1[0-9]{2})|([0-9]{1,2}))\.){3}((25[0-5])|(2[0-4][0-9])|(1[0-9]{2})|([0-9]{1,2})))\])|([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])*(\.[A-Za-z]{2,})+))$/;
-// const emailRegex =
-//   /^[a-zA-Z0-9\.\!\#\$\%\&\'\*\+\/\=\?\^\_\`\{\|\}\~\-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
-// const emailRegex =
-//   /^(?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21\x23-\x5b\x5d-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\[(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?|[a-z0-9-]*[a-z0-9]:(?:[\x01-\x08\x0b\x0c\x0e-\x1f\x21-\x5a\x53-\x7f]|\\[\x01-\x09\x0b\x0c\x0e-\x7f])+)\])$/i;
-const emailRegex = /^(?!\.)(?!.*\.\.)([A-Z0-9_'+\-\.]*)[A-Z0-9_+-]@([A-Z0-9][A-Z0-9\-]*\.)+[A-Z]{2,}$/i;
-// const emailRegex =
-//   /^[a-z0-9.!#$%&’*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9\-]+)*$/i;
-// from https://thekevinscott.com/emojis-in-javascript/#writing-a-regular-expression
-const _emojiRegex = `^(\\p{Extended_Pictographic}|\\p{Emoji_Component})+$`;
-let emojiRegex;
-// faster, simpler, safer
-const ipv4Regex = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$/;
-const ipv4CidrRegex = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\/(3[0-2]|[12]?[0-9])$/;
-// const ipv6Regex =
-// /^(([a-f0-9]{1,4}:){7}|::([a-f0-9]{1,4}:){0,6}|([a-f0-9]{1,4}:){1}:([a-f0-9]{1,4}:){0,5}|([a-f0-9]{1,4}:){2}:([a-f0-9]{1,4}:){0,4}|([a-f0-9]{1,4}:){3}:([a-f0-9]{1,4}:){0,3}|([a-f0-9]{1,4}:){4}:([a-f0-9]{1,4}:){0,2}|([a-f0-9]{1,4}:){5}:([a-f0-9]{1,4}:){0,1})([a-f0-9]{1,4}|(((25[0-5])|(2[0-4][0-9])|(1[0-9]{2})|([0-9]{1,2}))\.){3}((25[0-5])|(2[0-4][0-9])|(1[0-9]{2})|([0-9]{1,2})))$/;
-const ipv6Regex = /^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))$/;
-const ipv6CidrRegex = /^(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))\/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$/;
-// https://stackoverflow.com/questions/7860392/determine-if-string-is-in-base64-using-javascript
-const base64Regex = /^([0-9a-zA-Z+/]{4})*(([0-9a-zA-Z+/]{2}==)|([0-9a-zA-Z+/]{3}=))?$/;
-// https://base64.guru/standards/base64url
-const base64urlRegex = /^([0-9a-zA-Z-_]{4})*(([0-9a-zA-Z-_]{2}(==)?)|([0-9a-zA-Z-_]{3}(=)?))?$/;
-// simple
-// const dateRegexSource = `\\d{4}-\\d{2}-\\d{2}`;
-// no leap year validation
-// const dateRegexSource = `\\d{4}-((0[13578]|10|12)-31|(0[13-9]|1[0-2])-30|(0[1-9]|1[0-2])-(0[1-9]|1\\d|2\\d))`;
-// with leap year validation
-const dateRegexSource = `((\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)|(02)-(0[1-9]|1\\d|2[0-8])))`;
-const dateRegex = new RegExp(`^${dateRegexSource}$`);
-function timeRegexSource(args) {
-    let secondsRegexSource = `[0-5]\\d`;
-    if (args.precision) {
-        secondsRegexSource = `${secondsRegexSource}\\.\\d{${args.precision}}`;
+// the source's keys, then the caller's overlaid on top
+function extended(schema, shape) {
+    const newShape = {};
+    mirrorShape(newShape, schema, Reflect.ownKeys(sourceShape(schema)));
+    mirrorProps(newShape, shape);
+    return newShape;
+}
+function safeExtend(schema, shape) {
+    if (!util_isPlainObject(shape)) {
+        throw new Error("Invalid input to safeExtend: expected a plain object");
     }
-    else if (args.precision == null) {
-        secondsRegexSource = `${secondsRegexSource}(\\.\\d+)?`;
+    return clone(schema, mergeDefs(schema._zod.def, { shape: extended(schema, shape) }));
+}
+function util_merge(a, b) {
+    if (!b?._zod?.def) {
+        throw new Error("Invalid input to merge: expected an object schema. To merge a plain shape, use `.extend()`.");
     }
-    const secondsQuantifier = args.precision ? "+" : "?"; // require seconds if precision is nonzero
-    return `([01]\\d|2[0-3]):[0-5]\\d(:${secondsRegexSource})${secondsQuantifier}`;
+    if (a._zod.def.checks?.length) {
+        throw new Error(".merge() cannot be used on object schemas containing refinements. Use .safeExtend() instead.");
+    }
+    const newShape = {};
+    mirrorShape(newShape, a, Reflect.ownKeys(sourceShape(a)));
+    mirrorShape(newShape, b, Reflect.ownKeys(sourceShape(b)));
+    const def = mergeDefs(a._zod.def, {
+        shape: newShape,
+        get catchall() {
+            return b._zod.def.catchall;
+        },
+        checks: b._zod.def.checks ?? [],
+    });
+    return clone(a, def);
 }
-function timeRegex(args) {
-    return new RegExp(`^${timeRegexSource(args)}$`);
+function partial(Class, schema, mask, name = "partial") {
+    const currDef = schema._zod.def;
+    const checks = currDef.checks;
+    const hasChecks = checks && checks.length > 0;
+    if (hasChecks) {
+        throw new Error(`.${name}() cannot be used on object schemas containing refinements`);
+    }
+    const selected = mask ? new Set(maskedKeys(schema, mask)) : undefined;
+    const newShape = {};
+    mirrorShape(newShape, schema, Reflect.ownKeys(sourceShape(schema)), Class &&
+        ((value, key) => (selected && !selected.has(key) ? value : new Class({ type: "optional", innerType: value }))));
+    return clone(schema, mergeDefs(schema._zod.def, { shape: newShape, checks: [] }));
 }
-// Adapted from https://stackoverflow.com/a/3143231
-function datetimeRegex(args) {
-    let regex = `${dateRegexSource}T${timeRegexSource(args)}`;
-    const opts = [];
-    opts.push(args.local ? `Z?` : `Z`);
-    if (args.offset)
-        opts.push(`([+-]\\d{2}:?\\d{2})`);
-    regex = `${regex}(${opts.join("|")})`;
-    return new RegExp(`^${regex}$`);
+function required(Class, schema, mask) {
+    const selected = mask ? new Set(maskedKeys(schema, mask)) : undefined;
+    const newShape = {};
+    mirrorShape(newShape, schema, Reflect.ownKeys(sourceShape(schema)), (value, key) => 
+    // overwrite with non-optional
+    selected && !selected.has(key) ? value : new Class({ type: "nonoptional", innerType: value }));
+    return clone(schema, mergeDefs(schema._zod.def, { shape: newShape }));
 }
-function isValidIP(ip, version) {
-    if ((version === "v4" || !version) && ipv4Regex.test(ip)) {
+// invalid_type | too_big | too_small | invalid_format | not_multiple_of | unrecognized_keys | invalid_union | invalid_key | invalid_element | invalid_value | custom
+function aborted(x, startIndex = 0) {
+    if (x.aborted === true)
         return true;
-    }
-    if ((version === "v6" || !version) && ipv6Regex.test(ip)) {
-        return true;
+    for (let i = startIndex; i < x.issues.length; i++) {
+        if (x.issues[i]?.continue !== true) {
+            return true;
+        }
     }
     return false;
 }
-function isValidJWT(jwt, alg) {
-    if (!jwtRegex.test(jwt))
+// Checks for explicit abort (continue === false), as opposed to implicit abort (continue === undefined). Used to respect `abort: true` in .refine() even for checks that have a `when` function.
+function explicitlyAborted(x, startIndex = 0) {
+    if (x.aborted === true)
+        return true;
+    for (let i = startIndex; i < x.issues.length; i++) {
+        if (x.issues[i]?.continue === false) {
+            return true;
+        }
+    }
+    return false;
+}
+function prefixIssues(path, issues) {
+    return issues.map((iss) => {
+        var _a;
+        (_a = iss).path ?? (_a.path = []);
+        iss.path.unshift(path);
+        return iss;
+    });
+}
+function unwrapMessage(message) {
+    return typeof message === "string" ? message : message?.message;
+}
+/* A check holds no link back to the schema it is attached to — the same check instance is shared by every clone of that schema — so the owner is stamped onto the issues a check just raised, at the only point where both are in scope. Runs on the failure path only; `start` is the issue count from before the check ran. */
+/** The leading size checks of `defChecks` that set an upper bound, each paired with it. */
+function sizeCaps(defChecks) {
+    const caps = [];
+    for (const ch of defChecks ?? []) {
+        const d = ch._zod.def;
+        // a later check may rewrite the value
+        if (!/_(length|size)$|_equals$/.test(d.check))
+            break;
+        const max = d.maximum ?? d.length ?? d.size;
+        if (max >= 0)
+            caps.push([max, ch]);
+    }
+    return caps;
+}
+function attachSchema(issues, start, inst) {
+    var _a;
+    for (let i = start; i < issues.length; i++) {
+        (_a = issues[i]).schema ?? (_a.schema = inst);
+    }
+}
+function finalizeIssue(iss, ctx, config) {
+    var _a;
+    // A schema that raised an issue itself owns it outright, and outranks any stamp an enclosing check left in `attachSchema`. String formats and z.custom() are schema and check at once, so when they act as a check they defer to that stamp instead.
+    const traits = iss.inst?._zod?.traits;
+    if (traits?.has("$ZodType")) {
+        if (traits.has("$ZodCheck"))
+            (_a = iss).schema ?? (_a.schema = iss.inst);
+        else
+            iss.schema = iss.inst;
+    }
+    // Decreasing specificity, first map to return a message wins. `inst` is whatever raised the issue, so a check's own map outranks the owning schema's.
+    const schemaError = iss.schema !== iss.inst ? iss.schema?._zod.def?.error : undefined;
+    const message = iss.message
+        ? iss.message
+        : (unwrapMessage(iss.inst?._zod.def?.error?.(iss)) ??
+            unwrapMessage(schemaError?.(iss)) ??
+            unwrapMessage(ctx?.error?.(iss)) ??
+            unwrapMessage(config.customError?.(iss)) ??
+            unwrapMessage(config.localeError?.(iss)) ??
+            "Invalid input");
+    // an explicit own-key copy beats object rest with excluded keys, which v8 routes through a generic runtime call; Object.keys rather than for-in so an issue pushed with a prototype does not leak inherited keys, and an own __proto__ key is dropped rather than assigned through the setter
+    const full = {};
+    for (const k of Object.keys(iss)) {
+        if (k === "inst" || k === "schema" || k === "continue" || k === "input" || k === "__proto__")
+            continue;
+        full[k] = iss[k];
+    }
+    full.path ?? (full.path = []);
+    full.message = message;
+    if (ctx?.reportInput) {
+        full.input = iss.input;
+    }
+    return full;
+}
+function getSizableOrigin(input) {
+    if (input instanceof Set)
+        return "set";
+    if (input instanceof Map)
+        return "map";
+    // @ts-ignore
+    if (input instanceof File)
+        return "file";
+    return "unknown";
+}
+const highSurrogate = /[\uD800-\uDBFF]/;
+// Code points in `str`: a surrogate pair counts once, a lone surrogate as itself. Hand-rolled because the string iterator allocates and runs ~250x slower on this path; the regex probe exits ~50x quicker for a string with no astral characters.
+function codePointLength(str) {
+    const units = str.length;
+    if (!highSurrogate.test(str))
+        return units;
+    let count = units;
+    for (let i = 0; i < units - 1; i++) {
+        if ((str.charCodeAt(i) & 0xfc00) === 0xd800 && (str.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+            count--;
+            i++;
+        }
+    }
+    return count;
+}
+function getLengthableOrigin(input) {
+    if (Array.isArray(input))
+        return "array";
+    if (typeof input === "string")
+        return "string";
+    return "unknown";
+}
+function parsedType(data) {
+    const t = typeof data;
+    switch (t) {
+        case "number": {
+            return Number.isNaN(data) ? "nan" : "number";
+        }
+        case "object": {
+            if (data === null) {
+                return "null";
+            }
+            if (Array.isArray(data)) {
+                return "array";
+            }
+            const obj = data;
+            if (obj && Object.getPrototypeOf(obj) !== Object.prototype && "constructor" in obj && obj.constructor) {
+                return obj.constructor.name;
+            }
+        }
+    }
+    return t;
+}
+function util_issue(...args) {
+    const [iss, input, inst] = args;
+    if (typeof iss === "string") {
+        return {
+            message: iss,
+            code: "custom",
+            input,
+            inst,
+        };
+    }
+    return { ...iss };
+}
+function cleanEnum(obj) {
+    return Object.entries(obj)
+        .filter(([k, _]) => {
+        // return true if NaN, meaning it's not a number, thus a string key
+        return Number.isNaN(Number.parseInt(k, 10));
+    })
+        .map((el) => el[1]);
+}
+// Codec utility functions
+function base64ToUint8Array(base64) {
+    const binaryString = atob(base64);
+    const bytes = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes;
+}
+function uint8ArrayToBase64(bytes) {
+    let binaryString = "";
+    for (let i = 0; i < bytes.length; i++) {
+        binaryString += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binaryString);
+}
+function base64urlToUint8Array(base64url) {
+    const base64 = base64url.replace(/-/g, "+").replace(/_/g, "/");
+    const padding = "=".repeat((4 - (base64.length % 4)) % 4);
+    return base64ToUint8Array(base64 + padding);
+}
+function uint8ArrayToBase64url(bytes) {
+    return uint8ArrayToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+function hexToUint8Array(hex) {
+    const cleanHex = hex.replace(/^0x/, "");
+    if (cleanHex.length % 2 !== 0) {
+        throw new Error("Invalid hex string length");
+    }
+    const bytes = new Uint8Array(cleanHex.length / 2);
+    for (let i = 0; i < cleanHex.length; i += 2) {
+        bytes[i / 2] = Number.parseInt(cleanHex.slice(i, i + 2), 16);
+    }
+    return bytes;
+}
+function uint8ArrayToHex(bytes) {
+    return Array.from(bytes)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+}
+// instanceof
+class Class {
+    constructor(..._args) { }
+}
+//////////    PROTOTYPE INSTALLERS     //////////
+//
+// Members live on the prototype and materialize per instance on first read, which keeps own-property count under the step where V8 stops using inline slots. Changing anything here means re-measuring runtime, memory and bundle size together — see "The three axes" in AGENTS.md.
+/**
+ * Installs a trait's members on its prototype. Each value builds that member for the instance on first read; the built value shadows the accessor as an own property, so a detached `const { parse } = schema` keeps working.
+ *
+ * Call this from a `proto` initializer, which runs once per prototype — never per instance.
+ */
+function members(proto, table) {
+    for (const key in table) {
+        const desc = Object.getOwnPropertyDescriptor(table, key);
+        // a getter installs as written, so it stays live: `description` reads through to the registry on every access. not enumerable: an object literal's is, and a prototype member never was
+        if (desc.get)
+            Object.defineProperty(proto, key, { ...desc, enumerable: false });
+        // a method materializes bound on first read, which is what keeps a detached member working: `const opt = schema.optional; opt()`
+        else
+            defineBound(proto, key, desc.value);
+    }
+}
+/** Shadows a prototype member with an own value, so a getter that builds from the instance runs once. */
+function own(inst, key, value, enumerable = true) {
+    Object.defineProperty(inst, key, { configurable: true, writable: true, enumerable, value });
+    return value;
+}
+/** Like {@link own}, for a member that was never an own data property and has to stay out of `Object.keys`. */
+function hide(inst, key, value) {
+    return own(inst, key, value, false);
+}
+/** Adds members a table derives from the instance: each builds on first read and shadows as own data, and assignment shadows the same way, as when these were own properties. */
+function derived(computes, table) {
+    for (const key in computes) {
+        const compute = computes[key];
+        // an object literal's accessor is configurable and enumerable, and `members` copies the descriptor as written
+        Object.defineProperty(table, key, {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return own(this, key, compute(this));
+            },
+            set(value) {
+                own(this, key, value);
+            },
+        });
+    }
+    return table;
+}
+function defineBound(proto, key, fn) {
+    Object.defineProperty(proto, key, {
+        configurable: true,
+        get() {
+            // vitest's spyOn calls a prototype getter bare to find the function it wraps, so a nullish receiver answers the raw method
+            return this == null ? fn : own(this, key, fn.bind(this));
+        },
+        set(value) {
+            own(this, key, value);
+        },
+    });
+}
+/** Returns the prototype to install on, or `undefined` if this group is already installed on it. */
+function claim(inst, sentinel) {
+    const proto = Object.getPrototypeOf(inst);
+    // Runs on every construction, so `in` rather than the costlier `hasOwnProperty.call`. Sentinels are keys the group itself defines.
+    return sentinel in proto ? undefined : proto;
+}
+// The internals whose init chain is installing. A second call for the same one is a derived constructor overriding its base, so it must not construct another schema in between or the override is dropped.
+let installing;
+// Set while a getter is running, so a value that resolved through a recursion break is not memoized. One shared descriptor shadows the key for the duration, which costs no per-key allocation.
+let broke = false;
+const breaker = {
+    configurable: true,
+    get() {
+        broke = true;
+        return undefined;
+    },
+};
+/**
+ * Installs a lazily-derived internal on the `_zod` prototype of `inst`'s
+ * constructor, computed from the internals object itself and cached there on
+ * first read. One accessor per constructor rather than one per instance.
+ */
+function defineLazyInternal(inst, key, compute) {
+    const proto = Object.getPrototypeOf(inst._zod);
+    if (key in proto && installing !== inst._zod) {
+        // A repeat construction: everything is installed already. Cleared here so the reference is not held past the first construction of every type.
+        installing = undefined;
+        return;
+    }
+    installing = inst._zod;
+    Object.defineProperty(proto, key, {
+        configurable: true,
+        get() {
+            // Shadowed before computing so a re-entrant read from a recursive schema resolves to undefined instead of running the getter again.
+            Object.defineProperty(this, key, breaker);
+            const outer = broke;
+            broke = false;
+            try {
+                const value = compute(this);
+                // A result that resolved through a recursion break is recomputed once the graph is complete; everything else memoizes, undefined included.
+                if (broke)
+                    delete this[key];
+                else
+                    Object.defineProperty(this, key, { configurable: true, writable: true, value });
+                broke = broke || outer;
+                return value;
+            }
+            catch (err) {
+                // A compute that threw memoizes nothing, so a later read runs it again and fails the same way. The shadow goes with it, since leaving it installed would answer undefined for every later read.
+                delete this[key];
+                broke = broke || outer;
+                throw err;
+            }
+        },
+        set(value) {
+            Object.defineProperty(this, key, { configurable: true, writable: true, value });
+        },
+    });
+}
+/**
+ * Installs `key` on `inst`'s prototype, computed by `make` on first read and cached there as an own
+ * data property. One accessor per constructor rather than one per instance, because an own accessor
+ * puts every instance after the first into v8 dictionary mode. The key doubles as the sentinel.
+ */
+function installLazyProp(inst, key, make, enumerable) {
+    const proto = claim(inst, key);
+    if (!proto)
+        return;
+    Object.defineProperty(proto, key, {
+        configurable: true,
+        get() {
+            // Shadowed before computing, so a re-entrant read from a self-referential shape resolves to undefined instead of running the getter again. A data property rather than an accessor: an own accessor is the dictionary-mode transition this exists to avoid.
+            const desc = { configurable: true, writable: true, enumerable, value: undefined };
+            Object.defineProperty(this, key, desc);
+            // a compute that throws leaves the shadow behind, so later reads answer undefined instead of re-throwing; `defineLazy` did the same, and `defineLazyInternal`'s delete-on-catch would cost bytes in every bundle for a case only a throwing user getter reaches
+            desc.value = make(this);
+            Object.defineProperty(this, key, desc);
+            return desc.value;
+        },
+        set(value) {
+            Object.defineProperty(this, key, { configurable: true, writable: true, enumerable, value });
+        },
+    });
+}
+/** Marks the thunk `_catch` synthesises for a constant catch value. `Function.length` cannot tell that thunk from a user callback — rest and defaulted parameters both report arity 0 — and a user callback reads `ctx.error`, whose issues only finalize correctly against the caller's per-parse error map. Provenance can say what arity cannot. A plain string key rather than `Symbol.for`, whose call at module scope no bundler can prove pure — the same shape that anchored `urlCanParse` into every build. */
+const CONSTANT_CATCH = "~constantCatch";
+/** Wraps a constant catch value in a thunk tagged with {@link CONSTANT_CATCH}. */
+function constantCatch(value) {
+    const fn = () => value;
+    fn[CONSTANT_CATCH] = true;
+    return fn;
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/core.js
+var _a;
+
+/** A special constant with type `never` */
+const NEVER = /*@__PURE__*/ Object.freeze({
+    status: "aborted",
+});
+/* Shared descriptor for installing `_zod`; defineProperty reads it
+ * synchronously, so reusing one object avoids a per-instance allocation. */
+const _zodDesc = { value: undefined, enumerable: false };
+// null where suppressing the capture would be unrecoverable: `parse()` puts the frames back with `captureStackTrace`, so without it the throw would lose its stack. also latched to null once `stackTraceLimit` proves unassignable, which a realm can do at any point by hardening Error
+let _E = "captureStackTrace" in Error ? Error : null;
+// v8 captures a stack trace inside the Error constructor, which dominates a failed parse; costs only the frames, and parse() restores those. the constructor must RUN: Object.create is cheaper and passes instanceof, but Error.isError and util.types.isNativeError check an internal slot
+function newError(Definition) {
+    const E = _E;
+    if (E) {
+        const saved = E.stackTraceLimit;
+        if (typeof saved === "number") {
+            try {
+                E.stackTraceLimit = 0;
+            }
+            catch {
+                _E = null;
+                return new Definition();
+            }
+            try {
+                return new Definition();
+            }
+            finally {
+                E.stackTraceLimit = saved;
+            }
+        }
+    }
+    return new Definition();
+}
+function $constructor(name, initializer, 
+/** This trait's members, installed once on every prototype that composes it. They cannot be declared in the initializer above: that runs per instance, and the prototype is shared. */
+proto, params) {
+    // Prototype for this constructor's `_zod` internals. Lazily-derived fields (`values`, `pattern`, `optin`, …) install here once rather than as an accessor on every instance.
+    const zodProto = {};
+    // Assigning the fields in the constructor body is what gives instances in-object slots; building the object literally and reparenting it costs a second allocation and a generic property copy.
+    function Internals(def) {
+        this.def = def;
+        this.constr = _;
+        this.traits = new Set();
+    }
+    Internals.prototype = zodProto;
+    const protoMembers = proto;
+    // One trait's members land on every prototype whose chain composes it, so the answer is per prototype rather than per trait.
+    const initialized = protoMembers && new WeakSet();
+    function init(inst, def) {
+        if (!inst._zod) {
+            _zodDesc.value = new Internals(def);
+            try {
+                Object.defineProperty(inst, "_zod", _zodDesc);
+            }
+            finally {
+                // Cleared even on throw, so the shared descriptor never leaks one instance's internals into the next.
+                _zodDesc.value = undefined;
+            }
+        }
+        else if (inst._zod.traits.has(name)) {
+            return;
+        }
+        inst._zod.traits.add(name);
+        initializer(inst, def);
+        if (initialized) {
+            // `super(def)` from a user subclass gives `this` a prototype the subclass owns, and installing there would overwrite whatever the subclass declared. `constr` built the instance, so its prototype is the one below the subclass's that should carry the members. A receiver whose chain never reaches that prototype installs on its own, which for a plain object handed straight to `init` means `Object.prototype` — unchanged from before.
+            const own = Object.getPrototypeOf(inst);
+            const ctorProto = inst._zod.constr.prototype;
+            let up = own;
+            while (up && up !== ctorProto)
+                up = Object.getPrototypeOf(up);
+            const target = up ?? own;
+            if (!initialized.has(target)) {
+                initialized.add(target);
+                members(target, protoMembers);
+            }
+        }
+        // support prototype modifications; for-in avoids the array allocation of Object.keys on the (usually empty) prototype
+        const proto = _.prototype;
+        for (const k in proto) {
+            if (!Object.prototype.hasOwnProperty.call(proto, k))
+                continue;
+            if (!(k in inst)) {
+                inst[k] = proto[k].bind(inst);
+            }
+        }
+    }
+    // doesn't work if Parent has a constructor with arguments
+    const Parent = params?.Parent ?? Object;
+    class Definition extends Parent {
+    }
+    Object.defineProperty(Definition, "name", { value: name });
+    function _(def) {
+        const inst = params?.Parent ? newError(Definition) : this;
+        init(inst, def);
+        const deferred = inst._zod.deferred;
+        if (deferred) {
+            for (const fn of deferred) {
+                fn();
+            }
+            // Released: initializers run once, and the list would otherwise be retained for the schema's lifetime.
+            inst._zod.deferred = undefined;
+        }
+        // Global post-processor hook. Internal: installed by `import "zod/compile"` to enable AOT compilation for every constructed schema. Runs last, once the instance is fully built, because it hands the instance to compile(). The post-processor is expected to be reentrancy-guarded by its own implementation.
+        const pp = globalThis.__zod_globalConfig?.postProcessor;
+        if (pp)
+            pp(inst);
+        return inst;
+    }
+    Object.defineProperty(_, "init", { value: init });
+    Object.defineProperty(_, Symbol.hasInstance, {
+        value: (inst) => {
+            if (params?.Parent && inst instanceof params.Parent)
+                return true;
+            return inst?._zod?.traits?.has(name);
+        },
+    });
+    Object.defineProperty(_, "name", { value: name });
+    return _;
+}
+//////////////////////////////   UTILITIES   ///////////////////////////////////////
+const $brand = /*@__PURE__*/ (/* unused pure expression or super */ null && (Symbol("zod_brand")));
+class $ZodAsyncError extends Error {
+    constructor() {
+        super(`Encountered Promise during synchronous parse. Use .parseAsync() instead.`);
+    }
+}
+class $ZodEncodeError extends Error {
+    constructor(name) {
+        super(`Encountered unidirectional transform during encode: ${name}`);
+        this.name = "ZodEncodeError";
+    }
+}
+(_a = globalThis).__zod_globalConfig ?? (_a.__zod_globalConfig = {});
+const globalConfig = globalThis.__zod_globalConfig;
+function config(newConfig) {
+    if (newConfig)
+        Object.assign(globalConfig, newConfig);
+    return globalConfig;
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/memoizer.js
+
+class $ZodCyclicError extends Error {
+    constructor() {
+        super(`Cannot parse a reference cycle that closes through a transform`);
+        this.name = "ZodCyclicError";
+    }
+}
+/** Keyed off the context object every schema in one parse call already shares. */
+const STATE = "~memo";
+const NO_ISSUES = [];
+// a value a cycle can close through
+function isRef(value) {
+    return value !== null && typeof value === "object";
+}
+// Receivers prefix paths in place, so the cache and every hand-out need their own copies.
+function cloneIssues(issues) {
+    return issues.map((iss) => (iss.path ? { ...iss, path: iss.path.slice() } : { ...iss }));
+}
+const recursive = /*@__PURE__*/ new WeakMap();
+/** What the walk established, in order of certainty: ordered so the strongest answer among children wins. */
+const NONE = 0;
+const ASSUMED = 1;
+const PROVEN = 2;
+/** Whether this schema's subtree contains a cycle, so one parse can re-enter it. */
+function isRecursive(inst, stack, resolve) {
+    const cached = recursive.get(inst);
+    if (cached !== undefined)
+        return cached ? PROVEN : NONE;
+    // Relative to the walk in progress, so not cached.
+    if (stack.has(inst))
+        return PROVEN;
+    stack.add(inst);
+    let result = NONE;
+    const check = (child) => {
+        if (result !== PROVEN && child?._zod) {
+            const answer = isRecursive(child, stack, resolve);
+            if (answer > result)
+                result = answer;
+        }
+    };
+    // `Reflect.ownKeys` rather than `Object.keys`, so a cycle through a declared symbol key is still seen
+    const shape = (sh, spread) => {
+        let answer = NONE;
+        for (const key of Reflect.ownKeys(sh)) {
+            const desc = Object.getOwnPropertyDescriptor(sh, key);
+            // an object resolves its shape by spread, so a key it does not enumerate is never parsed; `z.properties` reads every own key and so keeps them all
+            if (spread && !desc.enumerable)
+                continue;
+            // resolving runs user code, and a factory mints a fresh subtree per read, so an edge the walk can't follow counts as a cycle
+            const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve) : NONE;
+            if (child > answer)
+                answer = child;
+        }
+        return answer;
+    };
+    const merge = (answer) => {
+        if (answer > result)
+            result = answer;
+    };
+    const def = inst._zod.def;
+    const kind = def.type;
+    switch (kind) {
+        case "object": {
+            const raw = rawShape(def);
+            // a def with no raw shape answers `shape` from an accessor of its own, and running that can mint a whole fresh subtree
+            merge(raw ? shape(raw, true) : ASSUMED);
+            check(def.catchall);
+            break;
+        }
+        case "array":
+            check(def.element);
+            break;
+        case "tuple":
+            for (const el of def.items)
+                check(el);
+            check(def.rest);
+            break;
+        case "record":
+        case "map":
+            check(def.keyType);
+            check(def.valueType);
+            break;
+        case "set":
+            check(def.valueType);
+            break;
+        case "union":
+            for (const el of def.options)
+                check(el);
+            break;
+        case "intersection":
+            check(def.left);
+            check(def.right);
+            break;
+        case "optional":
+        case "nullable":
+        case "default":
+        case "prefault":
+        case "catch":
+        case "readonly":
+        case "nonoptional":
+        case "promise":
+        case "success":
+            check(def.innerType);
+            break;
+        case "pipe":
+            check(def.in);
+            check(def.out);
+            break;
+        case "function":
+            check(def.input);
+            check(def.output);
+            break;
+        // `$ZodLazy` caches its inner on the def, so a resolved edge is followed exactly
+        case "lazy": {
+            const inner = def._cachedInner ?? (resolve ? inst._zod.innerType : undefined);
+            // walked with resolution off: one hop sees past the deferral, and a lazy that yields only another unresolved lazy is generative, so it stops there
+            merge(inner ? isRecursive(inner, stack, false) : ASSUMED);
+            break;
+        }
+        // a leaf by choice: `parts` are regex fragments, not data positions
+        case "template_literal":
+        // leaves
+        case "string":
+        case "number":
+        case "int":
+        case "boolean":
+        case "bigint":
+        case "symbol":
+        case "undefined":
+        case "null":
+        case "void":
+        case "never":
+        case "any":
+        case "unknown":
+        case "date":
+        case "nan":
+        case "enum":
+        case "literal":
+        case "file":
+        case "transform":
+        case "custom":
+            break;
+        default: {
+            // a new built-in kind becomes a compile error here
+            kind;
+            // a user-defined kind can still hold children, and only its author knows where, so fall back to scanning the def — skipping accessors, since reading one can run user code
+            for (const key in def) {
+                const desc = Object.getOwnPropertyDescriptor(def, key);
+                if (!desc || desc.get)
+                    continue;
+                const value = desc.value;
+                if (!value || typeof value !== "object")
+                    continue;
+                if (value._zod)
+                    check(value);
+                else if (Array.isArray(value))
+                    for (const el of value)
+                        check(el);
+            }
+        }
+    }
+    stack.delete(inst);
+    return settle(inst, result);
+}
+/** An assumed answer must not outlive the resolution that settles it, so only a certain one is cached. */
+function settle(inst, answer) {
+    if (answer !== ASSUMED)
+        recursive.set(inst, answer === PROVEN);
+    return answer;
+}
+/**
+ * Whether one parse can re-enter this schema, i.e. its subtree contains a cycle.
+ * Exported for `z.compile`, which refuses to compile such a schema: cycle
+ * breaking is driven from here off state keyed on the parse context, and a
+ * generated fast path has no context to key on.
+ */
+function isRecursiveSchema(inst) {
+    // z.compile never parses, so nothing would ever resolve a lazy for it; it runs once and already treats a throw here as recursive
+    return isRecursive(inst, new Set(), true) !== NONE;
+}
+function bucketFor(state, inst) {
+    let bucket = state.buckets.get(inst);
+    if (!bucket) {
+        bucket = new WeakMap();
+        state.buckets.set(inst, bucket);
+    }
+    return bucket;
+}
+// Set immediately before delegating to core and cleared immediately after, so `alloc` registers only for a visit this module is driving.
+let handoff;
+// Allocated but unfinished entries. `alloc` and the matching pop both happen in the synchronous part of a parse, so they nest even when children are async, and one stack serves every schema.
+const memoizer_open = [];
+const memo = {
+    alloc(_inst, payload, empty) {
+        const bucket = handoff;
+        if (!bucket)
+            return empty;
+        handoff = undefined;
+        const entry = { value: empty, issues: null };
+        bucket.set(payload.value, entry);
+        memoizer_open.push(entry);
+        return empty;
+    },
+    guard(inst) {
+        var _a;
+        (_a = inst._zod).deferred ?? (_a.deferred = []);
+        inst._zod.deferred.push(() => {
+            const base = inst._zod.parse;
+            const wrapped = (payload, ctx) => {
+                // The value is a placeholder a back-edge is still waiting on, so the cycle closes through this transform. Its output can't exist in time to bind.
+                if (ctx.direction !== "backward" && isBackEdge(ctx, payload.value))
+                    throw new $ZodCyclicError();
+                return base(payload, ctx);
+            };
+            inst._zod.parse = wrapped;
+            if (inst._zod.run === base)
+                inst._zod.run = wrapped;
+        });
+    },
+    attach(inst) {
+        var _a;
+        let isRecursiveInst;
+        let rechecked = false;
+        // a recursive schema is re-entered many times per parse and its bucket never changes
+        let lastCtx;
+        let lastBucket;
+        // Wraps `parse` in a deferred so it sees the container's final parse. Core's own deferred copies `parse` into `run` when there are no checks, and it ran first, so `run` is patched to match; with checks, `run` reads `parse` dynamically.
+        (_a = inst._zod).deferred ?? (_a.deferred = []);
+        inst._zod.deferred.push(() => {
+            const base = inst._zod.parse;
+            const wrapped = (payload, ctx) => {
+                if (isRecursiveInst === undefined) {
+                    const walked = isRecursive(inst, new Set(), false);
+                    if (walked === NONE) {
+                        // Nothing here can ever fire, so take it back out.
+                        inst._zod.parse = base;
+                        if (inst._zod.run === wrapped)
+                            inst._zod.run = base;
+                        return base(payload, ctx);
+                    }
+                    // this parse resolves the deferred edges on its own path, so ask once more before latching
+                    if (walked === PROVEN || rechecked)
+                        isRecursiveInst = true;
+                    else
+                        rechecked = true;
+                }
+                const input = payload.value;
+                if (!isRef(input))
+                    return base(payload, ctx);
+                let state = ctx[STATE];
+                if (!state) {
+                    state = { buckets: new WeakMap(), backEdges: undefined };
+                    ctx[STATE] = state;
+                }
+                let bucket;
+                if (lastCtx === ctx) {
+                    bucket = lastBucket;
+                }
+                else {
+                    bucket = bucketFor(state, inst);
+                    lastCtx = ctx;
+                    lastBucket = bucket;
+                }
+                const hit = bucket.get(input);
+                if (hit) {
+                    payload.value = hit.value;
+                    if (hit.issues) {
+                        if (hit.issues.length)
+                            payload.issues.push(...cloneIssues(hit.issues));
+                    }
+                    else {
+                        // Still being parsed: its own checks cover it, so skip them here.
+                        payload.memo = true;
+                        state.backEdges ?? (state.backEdges = new WeakSet());
+                        state.backEdges.add(hit.value);
+                    }
+                    return payload;
+                }
+                handoff = bucket;
+                const depth = memoizer_open.length;
+                const result = base(payload, ctx);
+                handoff = undefined;
+                // A container that rejected its input outright allocated nothing.
+                const entry = memoizer_open.length > depth ? memoizer_open.pop() : undefined;
+                // Both paths written out so the sync one allocates no closure. It runs once per node, and capturing here cost more than everything else combined.
+                if (result instanceof Promise) {
+                    return result.then((r) => {
+                        if (entry)
+                            entry.issues = r.issues.length ? cloneIssues(r.issues) : NO_ISSUES;
+                        return r;
+                    });
+                }
+                if (entry)
+                    entry.issues = result.issues.length ? cloneIssues(result.issues) : NO_ISSUES;
+                return result;
+            };
+            inst._zod.parse = wrapped;
+            if (inst._zod.run === base)
+                inst._zod.run = wrapped;
+        });
+    },
+};
+/** The memoizer that gives containers cycle support. `zod` installs it by default; `zod/mini` opts in with `config({ memoizer: memoizer() })`. */
+function memoizer() {
+    return memo;
+}
+/** Whether this value is a node a back-edge resolved to before it finished. */
+function isBackEdge(ctx, value) {
+    const backEdges = ctx[STATE]?.backEdges;
+    return backEdges !== undefined && isRef(value) && backEdges.has(value);
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/regexes.js
+
+/**
+ * @deprecated CUID v1 is deprecated by its authors due to information leakage
+ * (timestamps embedded in the id). Use {@link cuid2} instead.
+ * See https://github.com/paralleldrive/cuid.
+ */
+const cuid = /^[cC][0-9a-z]{6,}$/;
+const cuid2 = /^[0-9a-z]+$/;
+const ulid = /^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$/;
+const xid = /^[0-9a-vA-V]{20}$/;
+const ksuid = /^[A-Za-z0-9]{27}$/;
+const nanoid = /^[a-zA-Z0-9_-]{21}$/;
+function nanoidOfLength(length) {
+    return new RegExp(`^[a-zA-Z0-9_-]{${length}}$`);
+}
+/** ISO 8601-1 duration regex. Does not support the 8601-2 extensions like negative durations or fractional/negative components. */
+const duration = /^P(?:(\d+W)|(?!.*W)(?=\d|T\d)(\d+Y)?(\d+M)?(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+([.,]\d+)?S)?)?)$/;
+/** Implements ISO 8601-2 extensions like explicit +- prefixes, mixing weeks with other units, and fractional/negative components. */
+const extendedDuration = /^[-+]?P(?!$)(?:(?:[-+]?\d+Y)|(?:[-+]?\d+[.,]\d+Y$))?(?:(?:[-+]?\d+M)|(?:[-+]?\d+[.,]\d+M$))?(?:(?:[-+]?\d+W)|(?:[-+]?\d+[.,]\d+W$))?(?:(?:[-+]?\d+D)|(?:[-+]?\d+[.,]\d+D$))?(?:T(?=[\d+-])(?:(?:[-+]?\d+H)|(?:[-+]?\d+[.,]\d+H$))?(?:(?:[-+]?\d+M)|(?:[-+]?\d+[.,]\d+M$))?(?:[-+]?\d+(?:[.,]\d+)?S)?)??$/;
+/** A regex for any UUID-like identifier: 8-4-4-4-12 hex pattern */
+const guid = /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+/** Returns a regex for validating an RFC 9562/4122 UUID.
+ *
+ * @param version Optionally specify a version 1-8. If no version is specified, all versions are supported. */
+const uuid = (version) => {
+    if (!version)
+        return /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
+    return new RegExp(`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-${version}[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$`);
+};
+const uuid4 = /*@__PURE__*/ (/* unused pure expression or super */ null && (uuid(4)));
+const uuid6 = /*@__PURE__*/ (/* unused pure expression or super */ null && (uuid(6)));
+const uuid7 = /*@__PURE__*/ (/* unused pure expression or super */ null && (uuid(7)));
+/** Practical email validation */
+const email = /^(?:[A-Za-z0-9_'+\-]+\.)*[A-Za-z0-9_'+\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z]{2,}$/;
+/** Equivalent to the HTML5 input[type=email] validation implemented by browsers. Source: https://developer.mozilla.org/en-US/docs/Web/HTML/Element/input/email */
+const html5Email = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+/** The classic emailregex.com regex for RFC 5322-compliant emails */
+const rfc5322Email = /^(([^<>()\[\]\\.,;:\s@"]+(\.[^<>()\[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
+/** A loose regex that allows Unicode characters, enforces length limits, and that's about it. */
+const unicodeEmail = /^[^\s@"]{1,64}@[^\s@]{1,255}$/u;
+const idnEmail = (/* unused pure expression or super */ null && (unicodeEmail));
+const browserEmail = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+// from https://thekevinscott.com/emojis-in-javascript/#writing-a-regular-expression
+// Single character class, not an alternation: the two properties overlap (U+1F9B0-U+1F9B3), so `(A|B)+` backtracks exponentially on a failed match. The leading lookahead then demands one anchor — a pictograph, a regional indicator, or the enclosing keycap — because `\p{Emoji_Component}` on its own covers ASCII digits, `#`, `*`, ZWJ, variation selectors and skin tone modifiers, none of which is an emoji without a base.
+const _emoji = `^(?=[\\s\\S]*[\\p{Extended_Pictographic}\\p{Regional_Indicator}\\u20E3])[\\p{Extended_Pictographic}\\p{Emoji_Component}]+$`;
+function emoji() {
+    return new RegExp(_emoji, "u");
+}
+const ipv4 = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$/;
+const ipv6 = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:))$/;
+const mac = (delimiter) => {
+    const escapedDelim = util.escapeRegex(delimiter ?? ":");
+    return new RegExp(`^(?:[0-9A-F]{2}${escapedDelim}){5}[0-9A-F]{2}$|^(?:[0-9a-f]{2}${escapedDelim}){5}[0-9a-f]{2}$`);
+};
+const cidrv4 = /^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\/([0-9]|[1-2][0-9]|3[0-2])$/;
+const cidrv6 = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:))\/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$/;
+// https://stackoverflow.com/questions/7860392/determine-if-string-is-in-base64-using-javascript
+const base64 = /^$|^(?:[0-9a-zA-Z+/]{4})*(?:(?:[0-9a-zA-Z+/]{2}==)|(?:[0-9a-zA-Z+/]{3}=))?$/;
+const base64url = /^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2,3})?$/;
+// based on https://stackoverflow.com/questions/106179/regular-expression-to-match-dns-hostname-or-ip-address
+// export const hostname: RegExp = /^([a-zA-Z0-9-]+\.)*[a-zA-Z0-9-]+$/;
+const hostname = /^(?=.{1,253}\.?$)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[-0-9a-zA-Z]{0,61}[0-9a-zA-Z])?)*\.?$/;
+const domain = /^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/;
+const httpProtocol = /^https?$/;
+// https://blog.stevenlevithan.com/archives/validate-phone-number#r4-3 (regex sans spaces) E.164: leading digit must be 1-9; total digits (excluding '+') between 7-15
+const e164 = /^\+[1-9]\d{6,14}$/;
+// Credit card shape: 12–19 digits, optionally separated by single spaces or single hyphens. ISO/IEC 7812 caps the PAN at 19 digits; 12 is the shortest issued length (Maestro).
+const creditCard = /^\d(?:[ -]?\d){11,18}$/;
+// ISO 4217 alpha codes from the SIX list, regenerated by scripts/update-iso-4217.ts
+const currencyCode = /^(?:AED|AFN|ALL|AMD|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BHD|BIF|BMD|BND|BOB|BOV|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF|CHE|CHF|CHW|CLF|CLP|CNY|COP|COU|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MXV|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR|PLN|PYG|QAR|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SOS|SRD|SSP|STN|SVC|SYP|SZL|THB|TJS|TMT|TND|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|USN|UYI|UYU|UYW|UZS|VED|VES|VND|VUV|WST|XAD|XAF|XAG|XAU|XBA|XBB|XBC|XBD|XCD|XCG|XDR|XOF|XPD|XPF|XPT|XSU|XTS|XUA|XXX|YER|ZAR|ZMW|ZWG)$/;
+// iban electronic format: 2-letter country, check digits 02-98 (the only values `98 - remainder` can produce), 11-30 bban characters
+const iban = /^[A-Z]{2}(?!00|01|99)\d{2}[A-Z0-9]{11,30}$/;
+const dateSource = `(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))`;
+/** Anchors a pattern source. The interpolation lives here rather than at the call site because
+ * esbuild will not drop a `@__PURE__` call whose own argument interpolates a variable, but it
+ * will drop `anchor(dateSource)`. Keeping it inline pinned `date` into every bundle. */
+function regexes_anchor(source) {
+    return new RegExp(`^${source}$`);
+}
+const date = /*@__PURE__*/ regexes_anchor(dateSource);
+function timeSource(args) {
+    const hhmm = `(?:[01]\\d|2[0-3]):[0-5]\\d`;
+    const regex = typeof args.precision === "number"
+        ? args.precision === -1
+            ? `${hhmm}`
+            : args.precision === 0
+                ? `${hhmm}:[0-5]\\d`
+                : `${hhmm}:[0-5]\\d\\.\\d{${args.precision}}`
+        : args.seconds
+            ? `${hhmm}:[0-5]\\d(?:\\.\\d+)?`
+            : `${hhmm}(?::[0-5]\\d(?:\\.\\d+)?)?`;
+    return regex;
+}
+function time(args) {
+    return new RegExp(`^${timeSource(args)}$`);
+}
+// Adapted from https://stackoverflow.com/a/3143231
+function datetime(args) {
+    const opts = ["Z"];
+    // if (args.offset) opts.push(`([+-]\\d{2}:\\d{2})`);
+    if (args.offset)
+        opts.push(`([+-](?:[01]\\d|2[0-3]):[0-5]\\d)`);
+    // RFC 3339 mandates seconds wherever the time carries a `Z` or an offset, so only the unqualified form `local` adds may omit them
+    const qualified = `${timeSource({ precision: args.precision, seconds: true })}(?:${opts.join("|")})`;
+    const timeRegex = args.local ? `${qualified}|${timeSource({ precision: args.precision })}` : qualified;
+    return new RegExp(`^${dateSource}T(?:${timeRegex})$`);
+}
+// the unbounded form of `string()` as a literal, so every plain string shares one instance instead of building its own
+const anyString = /^[\s\S]{0,}$/;
+const string = (params) => {
+    const regex = params ? `[\\s\\S]{${params?.minimum ?? 0},${params?.maximum ?? ""}}` : `[\\s\\S]*`;
+    return new RegExp(`^${regex}$`);
+};
+const bigint = /^-?\d+n?$/;
+const integer = /^-?\d+$/;
+const number = /^-?\d+(?:\.\d+)?$/;
+const regexes_boolean = /^(?:true|false)$/i;
+const _null = /^null$/i;
+
+const _undefined = /^undefined$/i;
+
+// regex for string with no uppercase letters
+const lowercase = /^[^A-Z]*$/;
+// regex for string with no lowercase letters
+const uppercase = /^[^a-z]*$/;
+// regex for hexadecimal strings (any length)
+const hex = /^[0-9a-fA-F]*$/;
+// Hash regexes for different algorithms and encodings
+// Helper function to create base64 regex with exact length and padding
+function fixedBase64(bodyLength, padding) {
+    return new RegExp(`^[A-Za-z0-9+/]{${bodyLength}}${padding}$`);
+}
+// Helper function to create base64url regex with exact length (no padding)
+function fixedBase64url(length) {
+    return new RegExp(`^[A-Za-z0-9_-]{${length}}$`);
+}
+// MD5 (16 bytes): base64 = 24 chars total (22 + "==")
+const md5_hex = /^[0-9a-fA-F]{32}$/;
+const md5_base64 = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64(22, "==")));
+const md5_base64url = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64url(22)));
+// SHA1 (20 bytes): base64 = 28 chars total (27 + "=")
+const sha1_hex = /^[0-9a-fA-F]{40}$/;
+const sha1_base64 = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64(27, "=")));
+const sha1_base64url = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64url(27)));
+// SHA256 (32 bytes): base64 = 44 chars total (43 + "=")
+const sha256_hex = /^[0-9a-fA-F]{64}$/;
+const sha256_base64 = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64(43, "=")));
+const sha256_base64url = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64url(43)));
+// SHA384 (48 bytes): base64 = 64 chars total (no padding)
+const sha384_hex = /^[0-9a-fA-F]{96}$/;
+const sha384_base64 = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64(64, "")));
+const sha384_base64url = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64url(64)));
+// SHA512 (64 bytes): base64 = 88 chars total (86 + "==")
+const sha512_hex = /^[0-9a-fA-F]{128}$/;
+const sha512_base64 = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64(86, "==")));
+const sha512_base64url = /*@__PURE__*/ (/* unused pure expression or super */ null && (fixedBase64url(86)));
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/checks.js
+// import { $ZodType } from "./schemas.js";
+
+
+
+const $ZodCheck = /*@__PURE__*/ $constructor("$ZodCheck", (inst, def) => {
+    var _a;
+    inst._zod ?? (inst._zod = {});
+    inst._zod.def = def;
+    (_a = inst._zod).onattach ?? (_a.onattach = []);
+});
+/** Default `when` for size-based checks: run only on non-nullish values with a `size`. */
+const _whenHasSize = (payload) => {
+    const val = payload.value;
+    return !util.nullish(val) && val.size !== undefined;
+};
+/** Default `when` for length-based checks: run only on non-nullish values with a `length`. */
+const _whenHasLength = (payload) => {
+    const val = payload.value;
+    return !nullish(val) && val.length !== undefined;
+};
+const numericOriginMap = {
+    number: "number",
+    bigint: "bigint",
+    object: "date",
+};
+const $ZodCheckLessThan = /*@__PURE__*/ $constructor("$ZodCheckLessThan", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    const origin = numericOriginMap[typeof def.value];
+    inst._zod.check = (payload) => {
+        if (def.inclusive ? payload.value <= def.value : payload.value < def.value) {
+            return;
+        }
+        payload.issues.push({
+            origin: numericOriginMap[typeof payload.value] ?? origin,
+            code: "too_big",
+            maximum: typeof def.value === "object" ? def.value.getTime() : def.value,
+            input: payload.value,
+            inclusive: def.inclusive,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckGreaterThan = /*@__PURE__*/ $constructor("$ZodCheckGreaterThan", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    const origin = numericOriginMap[typeof def.value];
+    inst._zod.check = (payload) => {
+        if (def.inclusive ? payload.value >= def.value : payload.value > def.value) {
+            return;
+        }
+        payload.issues.push({
+            origin: numericOriginMap[typeof payload.value] ?? origin,
+            code: "too_small",
+            minimum: typeof def.value === "object" ? def.value.getTime() : def.value,
+            input: payload.value,
+            inclusive: def.inclusive,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckMultipleOf = 
+/*@__PURE__*/ $constructor("$ZodCheckMultipleOf", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (typeof payload.value !== typeof def.value)
+            throw new Error("Cannot mix number and bigint in multiple_of check.");
+        const isMultiple = typeof payload.value === "bigint"
+            ? // `value % 0n` throws, and nothing is a multiple of zero — the number branch already fails this way via NaN
+                def.value !== BigInt(0) && payload.value % def.value === BigInt(0)
+            : floatSafeRemainder(payload.value, def.value) === 0;
+        if (isMultiple)
+            return;
+        payload.issues.push({
+            origin: typeof payload.value,
+            code: "not_multiple_of",
+            divisor: def.value,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckNumberFormat = /*@__PURE__*/ $constructor("$ZodCheckNumberFormat", (inst, def) => {
+    $ZodCheck.init(inst, def); // no format checks
+    def.format = def.format || "float64";
+    const isInt = def.format?.includes("int");
+    const origin = isInt ? "int" : "number";
+    const [minimum, maximum] = NUMBER_FORMAT_RANGES[def.format];
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        if (isInt) {
+            if (!Number.isInteger(input)) {
+                // invalid_format issue
+                // payload.issues.push({
+                //   expected: def.format,
+                //   format: def.format,
+                //   code: "invalid_format",
+                //   input,
+                //   inst,
+                // });
+                // invalid_type issue
+                payload.issues.push({
+                    expected: origin,
+                    format: def.format,
+                    code: "invalid_type",
+                    continue: false,
+                    input,
+                    inst,
+                });
+                return;
+                // not_multiple_of issue
+                // payload.issues.push({
+                //   code: "not_multiple_of",
+                //   origin: "number",
+                //   input,
+                //   inst,
+                //   divisor: 1,
+                // });
+            }
+            if (!Number.isSafeInteger(input)) {
+                if (input > 0) {
+                    // too_big
+                    payload.issues.push({
+                        input,
+                        code: "too_big",
+                        maximum: Number.MAX_SAFE_INTEGER,
+                        note: "Integers must be within the safe integer range.",
+                        inst,
+                        origin,
+                        inclusive: true,
+                        continue: !def.abort,
+                    });
+                }
+                else {
+                    // too_small
+                    payload.issues.push({
+                        input,
+                        code: "too_small",
+                        minimum: Number.MIN_SAFE_INTEGER,
+                        note: "Integers must be within the safe integer range.",
+                        inst,
+                        origin,
+                        inclusive: true,
+                        continue: !def.abort,
+                    });
+                }
+                return;
+            }
+        }
+        if (input < minimum) {
+            payload.issues.push({
+                origin: "number",
+                input,
+                code: "too_small",
+                minimum,
+                inclusive: true,
+                inst,
+                continue: !def.abort,
+            });
+        }
+        if (input > maximum) {
+            payload.issues.push({
+                origin: "number",
+                input,
+                code: "too_big",
+                maximum,
+                inclusive: true,
+                inst,
+                continue: !def.abort,
+            });
+        }
+    };
+});
+const $ZodCheckBigIntFormat = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCheckBigIntFormat", (inst, def) => {
+    $ZodCheck.init(inst, def); // no format checks
+    const [minimum, maximum] = util.BIGINT_FORMAT_RANGES[def.format];
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        if (input < minimum) {
+            payload.issues.push({
+                origin: "bigint",
+                input,
+                code: "too_small",
+                minimum: minimum,
+                inclusive: true,
+                inst,
+                continue: !def.abort,
+            });
+        }
+        if (input > maximum) {
+            payload.issues.push({
+                origin: "bigint",
+                input,
+                code: "too_big",
+                maximum,
+                inclusive: true,
+                inst,
+                continue: !def.abort,
+            });
+        }
+    };
+})));
+const $ZodCheckMaxSize = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCheckMaxSize", (inst, def) => {
+    var _a;
+    $ZodCheck.init(inst, def);
+    (_a = inst._zod.def).when ?? (_a.when = _whenHasSize);
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const size = input.size;
+        if (size <= def.maximum)
+            return;
+        payload.issues.push({
+            origin: util.getSizableOrigin(input),
+            code: "too_big",
+            maximum: def.maximum,
+            inclusive: true,
+            input,
+            inst,
+            continue: !def.abort,
+        });
+    };
+})));
+const $ZodCheckMinSize = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCheckMinSize", (inst, def) => {
+    var _a;
+    $ZodCheck.init(inst, def);
+    (_a = inst._zod.def).when ?? (_a.when = _whenHasSize);
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const size = input.size;
+        if (size >= def.minimum)
+            return;
+        payload.issues.push({
+            origin: util.getSizableOrigin(input),
+            code: "too_small",
+            minimum: def.minimum,
+            inclusive: true,
+            input,
+            inst,
+            continue: !def.abort,
+        });
+    };
+})));
+const $ZodCheckSizeEquals = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCheckSizeEquals", (inst, def) => {
+    var _a;
+    $ZodCheck.init(inst, def);
+    (_a = inst._zod.def).when ?? (_a.when = _whenHasSize);
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const size = input.size;
+        if (size === def.size)
+            return;
+        const tooBig = size > def.size;
+        payload.issues.push({
+            origin: util.getSizableOrigin(input),
+            ...(tooBig ? { code: "too_big", maximum: def.size } : { code: "too_small", minimum: def.size }),
+            inclusive: true,
+            exact: true,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+})));
+const $ZodCheckMaxLength = /*@__PURE__*/ $constructor("$ZodCheckMaxLength", (inst, def) => {
+    var _a;
+    $ZodCheck.init(inst, def);
+    (_a = inst._zod.def).when ?? (_a.when = _whenHasLength);
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const units = input.length;
+        // Strings are measured in Unicode code points, not UTF-16 units. A code point is at most two units, so a string that already fits in units fits in code points; only an overflow has to be counted.
+        const length = typeof input === "string" && units > def.maximum ? codePointLength(input) : units;
+        if (length <= def.maximum)
+            return;
+        const origin = getLengthableOrigin(input);
+        payload.issues.push({
+            origin,
+            code: "too_big",
+            maximum: def.maximum,
+            inclusive: true,
+            input,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckMinLength = /*@__PURE__*/ $constructor("$ZodCheckMinLength", (inst, def) => {
+    var _a;
+    $ZodCheck.init(inst, def);
+    (_a = inst._zod.def).when ?? (_a.when = _whenHasLength);
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const units = input.length;
+        // A code point is one or two UTF-16 units, so fewer units than the floor can never reach it and twice the floor always clears it. Only in between is the exact count in doubt.
+        const length = typeof input === "string" && units >= def.minimum && units < def.minimum * 2
+            ? codePointLength(input)
+            : units;
+        if (length >= def.minimum)
+            return;
+        const origin = getLengthableOrigin(input);
+        payload.issues.push({
+            origin,
+            code: "too_small",
+            minimum: def.minimum,
+            inclusive: true,
+            input,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckLengthEquals = /*@__PURE__*/ $constructor("$ZodCheckLengthEquals", (inst, def) => {
+    var _a;
+    $ZodCheck.init(inst, def);
+    (_a = inst._zod.def).when ?? (_a.when = _whenHasLength);
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const units = input.length;
+        // A code point is one or two UTF-16 units, so outside `[length, length * 2]` units the target is missed either way — and missed in the same direction in both measures.
+        const length = typeof input === "string" && units >= def.length && units <= def.length * 2
+            ? codePointLength(input)
+            : units;
+        if (length === def.length)
+            return;
+        const origin = getLengthableOrigin(input);
+        const tooBig = length > def.length;
+        payload.issues.push({
+            origin,
+            ...(tooBig ? { code: "too_big", maximum: def.length } : { code: "too_small", minimum: def.length }),
+            inclusive: true,
+            exact: true,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckStringFormat = /*@__PURE__*/ $constructor("$ZodCheckStringFormat", (inst, def) => {
+    var _a, _b;
+    $ZodCheck.init(inst, def);
+    if (def.pattern)
+        (_a = inst._zod).check ?? (_a.check = (payload) => {
+            def.pattern.lastIndex = 0;
+            if (def.pattern.test(payload.value))
+                return;
+            payload.issues.push({
+                origin: "string",
+                code: "invalid_format",
+                format: def.format,
+                input: payload.value,
+                ...(def.pattern ? { pattern: def.pattern.toString() } : {}),
+                inst,
+                continue: !def.abort,
+            });
+        });
+    else
+        (_b = inst._zod).check ?? (_b.check = () => { });
+});
+const $ZodCheckRegex = /*@__PURE__*/ $constructor("$ZodCheckRegex", (inst, def) => {
+    $ZodCheckStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        def.pattern.lastIndex = 0;
+        if (def.pattern.test(payload.value))
+            return;
+        payload.issues.push({
+            origin: "string",
+            code: "invalid_format",
+            format: "regex",
+            input: payload.value,
+            pattern: def.pattern.toString(),
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckLowerCase = /*@__PURE__*/ $constructor("$ZodCheckLowerCase", (inst, def) => {
+    def.pattern ?? (def.pattern = lowercase);
+    $ZodCheckStringFormat.init(inst, def);
+});
+const $ZodCheckUpperCase = /*@__PURE__*/ $constructor("$ZodCheckUpperCase", (inst, def) => {
+    def.pattern ?? (def.pattern = uppercase);
+    $ZodCheckStringFormat.init(inst, def);
+});
+const $ZodCheckIncludes = /*@__PURE__*/ $constructor("$ZodCheckIncludes", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    const escapedRegex = escapeRegex(def.includes);
+    // `String.prototype.includes(sub, position)` matches `sub` at `position`
+    // OR LATER, so the pattern must allow at least `position` leading chars
+    // (`{N,}`), not exactly `position` chars (`{N}`).
+    const pattern = new RegExp(typeof def.position === "number" ? `^.{${def.position},}${escapedRegex}` : escapedRegex);
+    def.pattern = pattern;
+    inst._zod.check = (payload) => {
+        if (payload.value.includes(def.includes, def.position))
+            return;
+        payload.issues.push({
+            origin: "string",
+            code: "invalid_format",
+            format: "includes",
+            includes: def.includes,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckStartsWith = /*@__PURE__*/ $constructor("$ZodCheckStartsWith", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    const pattern = new RegExp(`^${escapeRegex(def.prefix)}.*`);
+    def.pattern ?? (def.pattern = pattern);
+    inst._zod.check = (payload) => {
+        if (payload.value.startsWith(def.prefix))
+            return;
+        payload.issues.push({
+            origin: "string",
+            code: "invalid_format",
+            format: "starts_with",
+            prefix: def.prefix,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodCheckEndsWith = /*@__PURE__*/ $constructor("$ZodCheckEndsWith", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    const pattern = new RegExp(`.*${escapeRegex(def.suffix)}$`);
+    def.pattern ?? (def.pattern = pattern);
+    inst._zod.check = (payload) => {
+        if (payload.value.endsWith(def.suffix))
+            return;
+        payload.issues.push({
+            origin: "string",
+            code: "invalid_format",
+            format: "ends_with",
+            suffix: def.suffix,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+///////////////////////////////////
+/////    $ZodCheckProperty    /////
+///////////////////////////////////
+function handleCheckPropertyResult(result, payload, property) {
+    if (result.issues.length) {
+        payload.issues.push(...prefixIssues(property, result.issues));
+    }
+}
+const $ZodCheckProperty = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCheckProperty", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    inst._zod.check = (payload) => {
+        const result = def.schema._zod.run({
+            value: payload.value[def.property],
+            issues: [],
+        }, {});
+        if (result instanceof Promise) {
+            return result.then((result) => handleCheckPropertyResult(result, payload, def.property));
+        }
+        handleCheckPropertyResult(result, payload, def.property);
+        return;
+    };
+})));
+const $ZodCheckProperties = /*@__PURE__*/ $constructor("$ZodCheckProperties", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    hide(inst, Symbol.iterator, function* () {
+        yield inst;
+    });
+    // key and schema snapshotted together: reading one live and the other cached lets a later mutation of the caller's shape object pair a stale key with a missing schema
+    let entries;
+    inst._zod.check = (payload) => {
+        // the base schema already typed the value, so only a nullish one is rejected here: the properties read on a primitive too, matching z.property() on a string's length
+        if (payload.value == null) {
+            payload.issues.push({ expected: "object", code: "invalid_type", input: payload.value, inst });
+            return undefined;
+        }
+        entries ?? (entries = Reflect.ownKeys(def.shape).map((key) => [key, def.shape[key]]));
+        const input = payload.value;
+        let proms;
+        for (const [key, schema] of entries) {
+            const result = schema._zod.run({ value: input[key], issues: [] }, {});
+            if (result instanceof Promise) {
+                proms ?? (proms = []);
+                proms.push(result.then((result) => handleCheckPropertyResult(result, payload, key)));
+            }
+            else {
+                handleCheckPropertyResult(result, payload, key);
+            }
+        }
+        if (proms)
+            return Promise.all(proms).then(() => undefined);
+        return undefined;
+    };
+});
+const $ZodCheckMimeType = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCheckMimeType", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    const mimeSet = new Set(def.mime);
+    inst._zod.check = (payload) => {
+        if (mimeSet.has(payload.value.type))
+            return;
+        payload.issues.push({
+            code: "invalid_value",
+            values: def.mime,
+            input: payload.value.type,
+            inst,
+            continue: !def.abort,
+        });
+    };
+})));
+const $ZodCheckOverwrite = /*@__PURE__*/ $constructor("$ZodCheckOverwrite", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    inst._zod.check = (payload) => {
+        payload.value = def.tx(payload.value);
+    };
+});
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/doc.js
+class Doc {
+    constructor(args = [], closed = {}) {
+        this.content = [];
+        this.indent = 0;
+        this.args = args;
+        this.closed = closed;
+    }
+    // the compiler catches a child's throw and keeps writing into this doc, so the indent has to unwind with it
+    indented(fn) {
+        this.indent += 1;
+        try {
+            fn(this);
+        }
+        finally {
+            this.indent -= 1;
+        }
+    }
+    write(arg) {
+        if (typeof arg === "function") {
+            arg(this, { execution: "sync" });
+            arg(this, { execution: "async" });
+            return;
+        }
+        const content = arg;
+        const lines = content.split("\n").filter((x) => x);
+        const minIndent = Math.min(...lines.map((x) => x.length - x.trimStart().length));
+        const dedented = lines.map((x) => x.slice(minIndent)).map((x) => " ".repeat(this.indent * 2) + x);
+        for (const line of dedented) {
+            this.content.push(line);
+        }
+    }
+    compile() {
+        const F = Function;
+        const content = this?.content ?? [``];
+        const factory = new F(...Object.keys(this.closed), `return function (${this.args.join(", ")}) {\n${content.join("\n")}\n};`);
+        return factory(...Object.values(this.closed));
+    }
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/versions.js
+const version = {
+    major: 4,
+    minor: 6,
+    patch: 7,
+};
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/schemas.js
+
+
+
+
+
+
+
+const $ZodType = /*@__PURE__*/ $constructor("$ZodType", (inst, def) => {
+    var _a;
+    inst ?? (inst = {});
+    inst._zod.def = def; // set _def property
+    inst._zod.bag = inst._zod.bag || {}; // initialize _bag object
+    inst._zod.version = version;
+    const defChecks = inst._zod.def.checks;
+    // if inst is itself a checks.$ZodCheck, run it as a check
+    const checks = inst._zod.traits.has("$ZodCheck")
+        ? [inst, ...(defChecks ?? [])]
+        : defChecks?.length
+            ? [...defChecks]
+            : [];
+    for (const ch of checks) {
+        for (const fn of ch._zod.onattach) {
+            fn(inst);
+        }
+    }
+    if (checks.length === 0) {
+        // deferred initializer inst._zod.parse is not yet defined
+        (_a = inst._zod).deferred ?? (_a.deferred = []);
+        inst._zod.deferred?.push(() => {
+            inst._zod.run = inst._zod.parse;
+        });
+    }
+    else {
+        const runChecks = (payload, checks, ctx) => {
+            if (payload.memo)
+                return payload;
+            let isAborted = aborted(payload);
+            let asyncResult;
+            for (const ch of checks) {
+                if (ch._zod.def.when) {
+                    if (explicitlyAborted(payload))
+                        continue;
+                    const shouldRun = ch._zod.def.when(payload);
+                    if (!shouldRun)
+                        continue;
+                }
+                else if (isAborted) {
+                    continue;
+                }
+                const currLen = payload.issues.length;
+                const _ = ch._zod.check(payload);
+                if (_ instanceof Promise && ctx?.async === false) {
+                    throw new $ZodAsyncError();
+                }
+                if (asyncResult || _ instanceof Promise) {
+                    asyncResult = (asyncResult ?? Promise.resolve()).then(async () => {
+                        await _;
+                        const nextLen = payload.issues.length;
+                        if (nextLen === currLen)
+                            return;
+                        attachSchema(payload.issues, currLen, inst);
+                        if (!isAborted)
+                            isAborted = aborted(payload, currLen);
+                    });
+                }
+                else {
+                    const nextLen = payload.issues.length;
+                    if (nextLen === currLen)
+                        continue;
+                    attachSchema(payload.issues, currLen, inst);
+                    if (!isAborted)
+                        isAborted = aborted(payload, currLen);
+                }
+            }
+            if (asyncResult) {
+                return asyncResult.then(() => {
+                    return payload;
+                });
+            }
+            return payload;
+        };
+        const handleCanaryResult = (canary, payload, ctx) => {
+            // abort if the canary is aborted
+            if (aborted(canary)) {
+                canary.aborted = true;
+                return canary;
+            }
+            // run checks first, then
+            const checkResult = runChecks(payload, checks, ctx);
+            if (checkResult instanceof Promise) {
+                if (ctx.async === false)
+                    throw new $ZodAsyncError();
+                return checkResult.then((checkResult) => inst._zod.parse(checkResult, ctx));
+            }
+            return inst._zod.parse(checkResult, ctx);
+        };
+        inst._zod.run = (payload, ctx) => {
+            if (ctx.skipChecks) {
+                return inst._zod.parse(payload, ctx);
+            }
+            if (ctx.direction === "backward") {
+                // run canary initial pass (no checks)
+                const canary = inst._zod.parse({ value: payload.value, issues: [] }, { ...ctx, skipChecks: true });
+                if (canary instanceof Promise) {
+                    return canary.then((canary) => {
+                        return handleCanaryResult(canary, payload, ctx);
+                    });
+                }
+                return handleCanaryResult(canary, payload, ctx);
+            }
+            // forward
+            const result = inst._zod.parse(payload, ctx);
+            if (result instanceof Promise) {
+                if (ctx.async === false)
+                    throw new $ZodAsyncError();
+                return result.then((result) => runChecks(result, checks, ctx));
+            }
+            return runChecks(result, checks, ctx);
+        };
+    }
+}, {
+    // Wrappers extend this by installing a richer factory over it; reading it eagerly would defeat the laziness.
+    get "~standard"() {
+        return hide(this, "~standard", standardProps(this));
+    },
+    set "~standard"(value) {
+        own(this, "~standard", value);
+    },
+});
+/** The Standard Schema surface for `inst`. Shared so wrappers can extend it without forcing it. */
+// a Standard Schema result only reports issues, so a failure finalizes them straight off the raw payload: no ZodError, and no lazy result to read through
+const toStandardResult = (r, ctx) => r.issues.length ? { issues: r.issues.map((iss) => finalizeIssue(iss, ctx, config())) } : { value: r.value };
+async function validateAsync(inst, value) {
+    const ctx = { async: true };
+    return toStandardResult((await inst._zod.run({ value, issues: [] }, ctx)), ctx);
+}
+function standardProps(inst) {
+    return {
+        validate: (value) => {
+            const ctx = { async: false };
+            try {
+                const r = inst._zod.run({ value, issues: [] }, ctx);
+                if (!(r instanceof Promise))
+                    return toStandardResult(r, ctx);
+            }
+            catch (_) { }
+            // async function so a synchronously throwing check rejects instead of escaping validate
+            return validateAsync(inst, value);
+        },
+        vendor: "zod",
+        version: 1,
+    };
+}
+
+const $ZodString = /*@__PURE__*/ $constructor("$ZodString", (inst, def) => {
+    $ZodType.init(inst, def);
+    // a format's own pattern, else unbounded; a template literal derives the check-aware form itself
+    inst._zod.pattern = def.pattern ?? anyString;
+    inst._zod.parse = (payload, _) => {
+        if (def.coerce)
+            try {
+                payload.value = String(payload.value);
+            }
+            catch (_) { }
+        if (typeof payload.value === "string")
+            return payload;
+        payload.issues.push({
+            expected: "string",
+            code: "invalid_type",
+            input: payload.value,
+            inst,
+        });
+        return payload;
+    };
+});
+const $ZodStringFormat = /*@__PURE__*/ $constructor("$ZodStringFormat", (inst, def) => {
+    // check initialization must come first
+    $ZodCheckStringFormat.init(inst, def);
+    $ZodString.init(inst, def);
+});
+const $ZodGUID = /*@__PURE__*/ $constructor("$ZodGUID", (inst, def) => {
+    def.pattern ?? (def.pattern = guid);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodUUID = /*@__PURE__*/ $constructor("$ZodUUID", (inst, def) => {
+    if (def.version) {
+        const versionMap = {
+            v1: 1,
+            v2: 2,
+            v3: 3,
+            v4: 4,
+            v5: 5,
+            v6: 6,
+            v7: 7,
+            v8: 8,
+        };
+        const v = versionMap[def.version];
+        if (v === undefined)
+            throw new Error(`Invalid UUID version: "${def.version}"`);
+        def.pattern ?? (def.pattern = uuid(v));
+    }
+    else
+        def.pattern ?? (def.pattern = uuid());
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodEmail = /*@__PURE__*/ $constructor("$ZodEmail", (inst, def) => {
+    def.pattern ?? (def.pattern = email);
+    $ZodStringFormat.init(inst, def);
+});
+/** The `://` guard rejected the input before the URL constructor saw it. */
+const URL_BAD_FORMAT = 1;
+/** The URL parser rejected the input. */
+const URL_UNPARSEABLE = 2;
+function canParseURL(input) {
+    try {
+        if (typeof URL !== "undefined" && typeof URL.canParse === "function")
+            return URL.canParse(input);
+        new URL(input);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function validateURL(trimmed, def) {
+    if (!("normalize" in def) && !("hostname" in def) && !("protocol" in def)) {
+        return canParseURL(trimmed) || URL_UNPARSEABLE;
+    }
+    return parseURLObject(trimmed, def);
+}
+/** Parses a URL while preserving the non-normalizing HTTP guard. */
+function parseURLObject(trimmed, def) {
+    // When normalize is off, require :// for http/https URLs. This prevents strings like "http:example.com" or "https:/path" from being silently accepted
+    if (!def.normalize && def.protocol?.source === httpProtocol.source && !/^https?:\/\//i.test(trimmed)) {
+        return URL_BAD_FORMAT;
+    }
+    try {
+        if (typeof URL !== "undefined") {
+            const URLStatic = URL;
+            if (typeof URLStatic.parse === "function")
+                return URLStatic.parse(trimmed) ?? URL_UNPARSEABLE;
+        }
+        // @ts-ignore
+        return new URL(trimmed);
+    }
+    catch {
+        return URL_UNPARSEABLE;
+    }
+}
+const asciiTabOrNewline = /[\t\n\r]/g;
+/** The URL parser deletes every ASCII tab, LF and CR from its input before it parses, so `new URL("https://exa\nmple.com")` reports on `example.com`. Applying the same deletion to the returned value closes the half of that divergence which can move the host; the parser's other rewrite, stripping C0 controls at the edges, cannot. */
+function stripTabAndNewline(value) {
+    return value.replace(asciiTabOrNewline, "");
+}
+function urlHostnameOk(url, hostname) {
+    hostname.lastIndex = 0;
+    return hostname.test(url.hostname);
+}
+function urlProtocolOk(url, protocol) {
+    protocol.lastIndex = 0;
+    return protocol.test(url.protocol.endsWith(":") ? url.protocol.slice(0, -1) : url.protocol);
+}
+const $ZodURL = /*@__PURE__*/ $constructor("$ZodURL", (inst, def) => {
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        try {
+            // Trim whitespace from input
+            const trimmed = payload.value.trim();
+            const url = validateURL(trimmed, def);
+            if (url === URL_BAD_FORMAT) {
+                payload.issues.push({
+                    code: "invalid_format",
+                    format: "url",
+                    note: "Invalid URL format",
+                    input: payload.value,
+                    inst,
+                    continue: !def.abort,
+                });
+                return;
+            }
+            if (url === URL_UNPARSEABLE) {
+                payload.issues.push({
+                    code: "invalid_format",
+                    format: "url",
+                    input: payload.value,
+                    inst,
+                    continue: !def.abort,
+                });
+                return;
+            }
+            if (url === true) {
+                payload.value = stripTabAndNewline(trimmed);
+                return;
+            }
+            if (def.hostname && !urlHostnameOk(url, def.hostname)) {
+                payload.issues.push({
+                    code: "invalid_format",
+                    format: "url",
+                    note: "Invalid hostname",
+                    pattern: def.hostname.source,
+                    input: payload.value,
+                    inst,
+                    continue: !def.abort,
+                });
+            }
+            if (def.protocol && !urlProtocolOk(url, def.protocol)) {
+                payload.issues.push({
+                    code: "invalid_format",
+                    format: "url",
+                    note: "Invalid protocol",
+                    pattern: def.protocol.source,
+                    input: payload.value,
+                    inst,
+                    continue: !def.abort,
+                });
+            }
+            // Set the output value based on normalize flag
+            payload.value = def.normalize ? url.href : stripTabAndNewline(trimmed);
+            return;
+        }
+        catch (_) {
+            payload.issues.push({
+                code: "invalid_format",
+                format: "url",
+                input: payload.value,
+                inst,
+                continue: !def.abort,
+            });
+        }
+    };
+});
+const $ZodEmoji = /*@__PURE__*/ $constructor("$ZodEmoji", (inst, def) => {
+    def.pattern ?? (def.pattern = emoji());
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodNanoID = /*@__PURE__*/ $constructor("$ZodNanoID", (inst, def) => {
+    if (def.length !== undefined && (!Number.isInteger(def.length) || def.length < 1))
+        throw new Error(`Invalid nanoid length: ${def.length}`);
+    def.pattern ?? (def.pattern = def.length === undefined ? nanoid : nanoidOfLength(def.length));
+    $ZodStringFormat.init(inst, def);
+});
+/**
+ * @deprecated CUID v1 is deprecated by its authors due to information leakage
+ * (timestamps embedded in the id). Use {@link $ZodCUID2} instead.
+ * See https://github.com/paralleldrive/cuid.
+ */
+const $ZodCUID = /*@__PURE__*/ $constructor("$ZodCUID", (inst, def) => {
+    def.pattern ?? (def.pattern = cuid);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodCUID2 = /*@__PURE__*/ $constructor("$ZodCUID2", (inst, def) => {
+    def.pattern ?? (def.pattern = cuid2);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodULID = /*@__PURE__*/ $constructor("$ZodULID", (inst, def) => {
+    def.pattern ?? (def.pattern = ulid);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodXID = /*@__PURE__*/ $constructor("$ZodXID", (inst, def) => {
+    def.pattern ?? (def.pattern = xid);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodKSUID = /*@__PURE__*/ $constructor("$ZodKSUID", (inst, def) => {
+    def.pattern ?? (def.pattern = ksuid);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodISODateTime = /*@__PURE__*/ $constructor("$ZodISODateTime", (inst, def) => {
+    def.pattern ?? (def.pattern = datetime(def));
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodISODate = /*@__PURE__*/ $constructor("$ZodISODate", (inst, def) => {
+    def.pattern ?? (def.pattern = date);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodISOTime = /*@__PURE__*/ $constructor("$ZodISOTime", (inst, def) => {
+    def.pattern ?? (def.pattern = time(def));
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodISODuration = /*@__PURE__*/ $constructor("$ZodISODuration", (inst, def) => {
+    def.pattern ?? (def.pattern = duration);
+    $ZodStringFormat.init(inst, def);
+});
+const $ZodIPv4 = /*@__PURE__*/ $constructor("$ZodIPv4", (inst, def) => {
+    def.pattern ?? (def.pattern = ipv4);
+    $ZodStringFormat.init(inst, def);
+});
+/** An IPv6 address is written with hex digits, colons and dots, and nothing else. The guard is what makes the check below an IPv6 check: `new URL("http://[...]")` parses an authority, not an address, so `@` and `\` re-delimit it and `"::@1\\"` validates against the host `0.0.0.1`. The URL parser also deletes ASCII tab, LF and CR rather than failing, which is how `"::1\n"` validated as `::1`. */
+const ipv6Alphabet = /^[0-9a-fA-F:.]+$/;
+function isValidIPv6(value) {
+    if (!ipv6Alphabet.test(value))
+        return false;
+    return canParseURL(`http://[${value}]`);
+}
+const $ZodIPv6 = /*@__PURE__*/ $constructor("$ZodIPv6", (inst, def) => {
+    def.pattern ?? (def.pattern = ipv6);
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (!isValidIPv6(payload.value)) {
+            payload.issues.push({
+                code: "invalid_format",
+                format: "ipv6",
+                input: payload.value,
+                inst,
+                continue: !def.abort,
+            });
+        }
+    };
+});
+const $ZodMAC = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodMAC", (inst, def) => {
+    def.pattern ?? (def.pattern = regexes.mac(def.delimiter));
+    $ZodStringFormat.init(inst, def);
+})));
+const $ZodCIDRv4 = /*@__PURE__*/ $constructor("$ZodCIDRv4", (inst, def) => {
+    def.pattern ?? (def.pattern = cidrv4);
+    $ZodStringFormat.init(inst, def);
+});
+function isValidCIDRv6(value) {
+    const parts = value.split("/");
+    if (parts.length !== 2)
+        return false;
+    const [address, prefix] = parts;
+    if (!prefix)
+        return false;
+    const prefixNum = Number(prefix);
+    if (`${prefixNum}` !== prefix)
+        return false;
+    if (prefixNum < 0 || prefixNum > 128)
+        return false;
+    return isValidIPv6(address);
+}
+const $ZodCIDRv6 = /*@__PURE__*/ $constructor("$ZodCIDRv6", (inst, def) => {
+    def.pattern ?? (def.pattern = cidrv6); // not used for validation
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (!isValidCIDRv6(payload.value)) {
+            payload.issues.push({
+                code: "invalid_format",
+                format: "cidrv6",
+                input: payload.value,
+                inst,
+                continue: !def.abort,
+            });
+        }
+    };
+});
+//////////////////////////////   ZodBase64   //////////////////////////////
+function isValidBase64(data) {
+    if (data === "")
+        return true;
+    // atob ignores whitespace, so reject it up front.
+    if (/\s/.test(data))
+        return false;
+    if (data.length % 4 !== 0)
         return false;
     try {
-        const [header] = jwt.split(".");
+        // @ts-ignore
+        atob(data);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+// lax on purpose: the quantified regexes.base64 overflows the regex stack on multi-MB input and its leading ^$| alternation leaks through template-literal composition; isValidBase64 enforces length and padding
+const base64Charset = /^[0-9a-zA-Z+/]*={0,2}$/;
+const $ZodBase64 = /*@__PURE__*/ $constructor("$ZodBase64", (inst, def) => {
+    def.pattern ?? (def.pattern = base64Charset);
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (isValidBase64(payload.value))
+            return;
+        payload.issues.push({
+            code: "invalid_format",
+            format: "base64",
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+//////////////////////////////   ZodBase64URL   //////////////////////////////
+// lax on purpose: the quantified regexes.base64url overflows the regex stack on multi-MB input; isValidBase64 enforces length on the padded string
+const base64urlCharset = /^[A-Za-z0-9_-]*$/;
+function isValidBase64URL(data) {
+    if (!base64urlCharset.test(data))
+        return false;
+    const base64 = data.replace(/[-_]/g, (c) => (c === "-" ? "+" : "/"));
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=");
+    return isValidBase64(padded);
+}
+const $ZodBase64URL = /*@__PURE__*/ $constructor("$ZodBase64URL", (inst, def) => {
+    def.pattern ?? (def.pattern = base64urlCharset);
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (isValidBase64URL(payload.value))
+            return;
+        payload.issues.push({
+            code: "invalid_format",
+            format: "base64url",
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+});
+const $ZodE164 = /*@__PURE__*/ $constructor("$ZodE164", (inst, def) => {
+    def.pattern ?? (def.pattern = e164);
+    $ZodStringFormat.init(inst, def);
+});
+//////////////////////////////   ZodCreditCard   //////////////////////////////
+const CC_SANITIZE = /[- ]/g;
+/** Luhn checksum on a digit-only string. Adapted from valibot (MIT). */
+function isLuhnAlgo(digits) {
+    let length = digits.length;
+    let bit = 1;
+    let sum = 0;
+    while (length) {
+        const value = digits.charCodeAt(--length) - 48;
+        bit ^= 1;
+        sum += bit ? [0, 2, 4, 6, 8, 1, 3, 5, 7, 9][value] : value;
+    }
+    return sum % 10 === 0;
+}
+function isValidCreditCard(input) {
+    if (!regexes.creditCard.test(input))
+        return false;
+    return isLuhnAlgo(input.replace(CC_SANITIZE, ""));
+}
+const $ZodCreditCard = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCreditCard", (inst, def) => {
+    // Shape only — the Luhn check below is not expressible as a pattern, so consumers of `pattern` (JSON Schema, template literals) get the length and separator rules alone.
+    def.pattern ?? (def.pattern = regexes.creditCard);
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (isValidCreditCard(payload.value))
+            return;
+        payload.issues.push({
+            code: "invalid_format",
+            format: "credit_card",
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+})));
+//////////////////////////////   ZodIBAN   //////////////////////////////
+// iso 7064 mod 97-10 checksum without BigInt
+function isIso7064Mod97(iban) {
+    let remainder = 0;
+    const len = iban.length;
+    for (let i = 4; i < len; i++) {
+        const code = iban.charCodeAt(i);
+        remainder = (code >= 65 ? remainder * 100 + (code - 55) : remainder * 10 + (code - 48)) % 97;
+    }
+    for (let i = 0; i < 4; i++) {
+        const code = iban.charCodeAt(i);
+        remainder = (code >= 65 ? remainder * 100 + (code - 55) : remainder * 10 + (code - 48)) % 97;
+    }
+    return remainder === 1;
+}
+function isValidIBAN(input) {
+    if (!regexes.iban.test(input))
+        return false;
+    return isIso7064Mod97(input);
+}
+const $ZodIBAN = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodIBAN", (inst, def) => {
+    // shape only — checksum is not expressible as a pattern
+    def.pattern ?? (def.pattern = regexes.iban);
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (isValidIBAN(payload.value))
+            return;
+        payload.issues.push({
+            code: "invalid_format",
+            format: "iban",
+            input: payload.value,
+            inst,
+            continue: !def.abort,
+        });
+    };
+})));
+//////////////////////////////   ZodJWT   //////////////////////////////
+function isValidJWT(token, algorithm = null) {
+    try {
+        const tokensParts = token.split(".");
+        if (tokensParts.length !== 3)
+            return false;
+        const [header] = tokensParts;
         if (!header)
             return false;
-        // Convert base64url to base64
-        const base64 = header
-            .replace(/-/g, "+")
-            .replace(/_/g, "/")
-            .padEnd(header.length + ((4 - (header.length % 4)) % 4), "=");
-        const decoded = JSON.parse(atob(base64));
-        if (typeof decoded !== "object" || decoded === null)
+        // @ts-ignore
+        const parsedHeader = JSON.parse(atob(header));
+        if ("typ" in parsedHeader && parsedHeader?.typ !== "JWT")
             return false;
-        if ("typ" in decoded && decoded?.typ !== "JWT")
+        if (!parsedHeader.alg)
             return false;
-        if (!decoded.alg)
-            return false;
-        if (alg && decoded.alg !== alg)
+        if (algorithm && (!("alg" in parsedHeader) || parsedHeader.alg !== algorithm))
             return false;
         return true;
     }
@@ -58882,2054 +61596,910 @@ function isValidJWT(jwt, alg) {
         return false;
     }
 }
-function isValidCidr(ip, version) {
-    if ((version === "v4" || !version) && ipv4CidrRegex.test(ip)) {
-        return true;
-    }
-    if ((version === "v6" || !version) && ipv6CidrRegex.test(ip)) {
-        return true;
-    }
-    return false;
-}
-class ZodString extends ZodType {
-    _parse(input) {
-        if (this._def.coerce) {
-            input.data = String(input.data);
-        }
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.string) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.string,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const status = new ParseStatus();
-        let ctx = undefined;
-        for (const check of this._def.checks) {
-            if (check.kind === "min") {
-                if (input.data.length < check.value) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_small,
-                        minimum: check.value,
-                        type: "string",
-                        inclusive: true,
-                        exact: false,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "max") {
-                if (input.data.length > check.value) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_big,
-                        maximum: check.value,
-                        type: "string",
-                        inclusive: true,
-                        exact: false,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "length") {
-                const tooBig = input.data.length > check.value;
-                const tooSmall = input.data.length < check.value;
-                if (tooBig || tooSmall) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    if (tooBig) {
-                        addIssueToContext(ctx, {
-                            code: ZodIssueCode.too_big,
-                            maximum: check.value,
-                            type: "string",
-                            inclusive: true,
-                            exact: true,
-                            message: check.message,
-                        });
-                    }
-                    else if (tooSmall) {
-                        addIssueToContext(ctx, {
-                            code: ZodIssueCode.too_small,
-                            minimum: check.value,
-                            type: "string",
-                            inclusive: true,
-                            exact: true,
-                            message: check.message,
-                        });
-                    }
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "email") {
-                if (!emailRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "email",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "emoji") {
-                if (!emojiRegex) {
-                    emojiRegex = new RegExp(_emojiRegex, "u");
-                }
-                if (!emojiRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "emoji",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "uuid") {
-                if (!uuidRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "uuid",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "nanoid") {
-                if (!nanoidRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "nanoid",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "cuid") {
-                if (!cuidRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "cuid",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "cuid2") {
-                if (!cuid2Regex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "cuid2",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "ulid") {
-                if (!ulidRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "ulid",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "url") {
-                try {
-                    new URL(input.data);
-                }
-                catch {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "url",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "regex") {
-                check.regex.lastIndex = 0;
-                const testResult = check.regex.test(input.data);
-                if (!testResult) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "regex",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "trim") {
-                input.data = input.data.trim();
-            }
-            else if (check.kind === "includes") {
-                if (!input.data.includes(check.value, check.position)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_string,
-                        validation: { includes: check.value, position: check.position },
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "toLowerCase") {
-                input.data = input.data.toLowerCase();
-            }
-            else if (check.kind === "toUpperCase") {
-                input.data = input.data.toUpperCase();
-            }
-            else if (check.kind === "startsWith") {
-                if (!input.data.startsWith(check.value)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_string,
-                        validation: { startsWith: check.value },
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "endsWith") {
-                if (!input.data.endsWith(check.value)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_string,
-                        validation: { endsWith: check.value },
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "datetime") {
-                const regex = datetimeRegex(check);
-                if (!regex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_string,
-                        validation: "datetime",
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "date") {
-                const regex = dateRegex;
-                if (!regex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_string,
-                        validation: "date",
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "time") {
-                const regex = timeRegex(check);
-                if (!regex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_string,
-                        validation: "time",
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "duration") {
-                if (!durationRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "duration",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "ip") {
-                if (!isValidIP(input.data, check.version)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "ip",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "jwt") {
-                if (!isValidJWT(input.data, check.alg)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "jwt",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "cidr") {
-                if (!isValidCidr(input.data, check.version)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "cidr",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "base64") {
-                if (!base64Regex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "base64",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "base64url") {
-                if (!base64urlRegex.test(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        validation: "base64url",
-                        code: ZodIssueCode.invalid_string,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else {
-                util.assertNever(check);
-            }
-        }
-        return { status: status.value, value: input.data };
-    }
-    _regex(regex, validation, message) {
-        return this.refinement((data) => regex.test(data), {
-            validation,
-            code: ZodIssueCode.invalid_string,
-            ...errorUtil.errToObj(message),
+const $ZodJWT = /*@__PURE__*/ $constructor("$ZodJWT", (inst, def) => {
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (isValidJWT(payload.value, def.alg))
+            return;
+        payload.issues.push({
+            code: "invalid_format",
+            format: "jwt",
+            input: payload.value,
+            inst,
+            continue: !def.abort,
         });
-    }
-    _addCheck(check) {
-        return new ZodString({
-            ...this._def,
-            checks: [...this._def.checks, check],
+    };
+});
+const $ZodCustomStringFormat = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCustomStringFormat", (inst, def) => {
+    $ZodStringFormat.init(inst, def);
+    inst._zod.check = (payload) => {
+        if (def.fn(payload.value))
+            return;
+        payload.issues.push({
+            code: "invalid_format",
+            format: def.format,
+            input: payload.value,
+            inst,
+            continue: !def.abort,
         });
-    }
-    email(message) {
-        return this._addCheck({ kind: "email", ...errorUtil.errToObj(message) });
-    }
-    url(message) {
-        return this._addCheck({ kind: "url", ...errorUtil.errToObj(message) });
-    }
-    emoji(message) {
-        return this._addCheck({ kind: "emoji", ...errorUtil.errToObj(message) });
-    }
-    uuid(message) {
-        return this._addCheck({ kind: "uuid", ...errorUtil.errToObj(message) });
-    }
-    nanoid(message) {
-        return this._addCheck({ kind: "nanoid", ...errorUtil.errToObj(message) });
-    }
-    cuid(message) {
-        return this._addCheck({ kind: "cuid", ...errorUtil.errToObj(message) });
-    }
-    cuid2(message) {
-        return this._addCheck({ kind: "cuid2", ...errorUtil.errToObj(message) });
-    }
-    ulid(message) {
-        return this._addCheck({ kind: "ulid", ...errorUtil.errToObj(message) });
-    }
-    base64(message) {
-        return this._addCheck({ kind: "base64", ...errorUtil.errToObj(message) });
-    }
-    base64url(message) {
-        // base64url encoding is a modification of base64 that can safely be used in URLs and filenames
-        return this._addCheck({
-            kind: "base64url",
-            ...errorUtil.errToObj(message),
-        });
-    }
-    jwt(options) {
-        return this._addCheck({ kind: "jwt", ...errorUtil.errToObj(options) });
-    }
-    ip(options) {
-        return this._addCheck({ kind: "ip", ...errorUtil.errToObj(options) });
-    }
-    cidr(options) {
-        return this._addCheck({ kind: "cidr", ...errorUtil.errToObj(options) });
-    }
-    datetime(options) {
-        if (typeof options === "string") {
-            return this._addCheck({
-                kind: "datetime",
-                precision: null,
-                offset: false,
-                local: false,
-                message: options,
-            });
-        }
-        return this._addCheck({
-            kind: "datetime",
-            precision: typeof options?.precision === "undefined" ? null : options?.precision,
-            offset: options?.offset ?? false,
-            local: options?.local ?? false,
-            ...errorUtil.errToObj(options?.message),
-        });
-    }
-    date(message) {
-        return this._addCheck({ kind: "date", message });
-    }
-    time(options) {
-        if (typeof options === "string") {
-            return this._addCheck({
-                kind: "time",
-                precision: null,
-                message: options,
-            });
-        }
-        return this._addCheck({
-            kind: "time",
-            precision: typeof options?.precision === "undefined" ? null : options?.precision,
-            ...errorUtil.errToObj(options?.message),
-        });
-    }
-    duration(message) {
-        return this._addCheck({ kind: "duration", ...errorUtil.errToObj(message) });
-    }
-    regex(regex, message) {
-        return this._addCheck({
-            kind: "regex",
-            regex: regex,
-            ...errorUtil.errToObj(message),
-        });
-    }
-    includes(value, options) {
-        return this._addCheck({
-            kind: "includes",
-            value: value,
-            position: options?.position,
-            ...errorUtil.errToObj(options?.message),
-        });
-    }
-    startsWith(value, message) {
-        return this._addCheck({
-            kind: "startsWith",
-            value: value,
-            ...errorUtil.errToObj(message),
-        });
-    }
-    endsWith(value, message) {
-        return this._addCheck({
-            kind: "endsWith",
-            value: value,
-            ...errorUtil.errToObj(message),
-        });
-    }
-    min(minLength, message) {
-        return this._addCheck({
-            kind: "min",
-            value: minLength,
-            ...errorUtil.errToObj(message),
-        });
-    }
-    max(maxLength, message) {
-        return this._addCheck({
-            kind: "max",
-            value: maxLength,
-            ...errorUtil.errToObj(message),
-        });
-    }
-    length(len, message) {
-        return this._addCheck({
-            kind: "length",
-            value: len,
-            ...errorUtil.errToObj(message),
-        });
-    }
-    /**
-     * Equivalent to `.min(1)`
-     */
-    nonempty(message) {
-        return this.min(1, errorUtil.errToObj(message));
-    }
-    trim() {
-        return new ZodString({
-            ...this._def,
-            checks: [...this._def.checks, { kind: "trim" }],
-        });
-    }
-    toLowerCase() {
-        return new ZodString({
-            ...this._def,
-            checks: [...this._def.checks, { kind: "toLowerCase" }],
-        });
-    }
-    toUpperCase() {
-        return new ZodString({
-            ...this._def,
-            checks: [...this._def.checks, { kind: "toUpperCase" }],
-        });
-    }
-    get isDatetime() {
-        return !!this._def.checks.find((ch) => ch.kind === "datetime");
-    }
-    get isDate() {
-        return !!this._def.checks.find((ch) => ch.kind === "date");
-    }
-    get isTime() {
-        return !!this._def.checks.find((ch) => ch.kind === "time");
-    }
-    get isDuration() {
-        return !!this._def.checks.find((ch) => ch.kind === "duration");
-    }
-    get isEmail() {
-        return !!this._def.checks.find((ch) => ch.kind === "email");
-    }
-    get isURL() {
-        return !!this._def.checks.find((ch) => ch.kind === "url");
-    }
-    get isEmoji() {
-        return !!this._def.checks.find((ch) => ch.kind === "emoji");
-    }
-    get isUUID() {
-        return !!this._def.checks.find((ch) => ch.kind === "uuid");
-    }
-    get isNANOID() {
-        return !!this._def.checks.find((ch) => ch.kind === "nanoid");
-    }
-    get isCUID() {
-        return !!this._def.checks.find((ch) => ch.kind === "cuid");
-    }
-    get isCUID2() {
-        return !!this._def.checks.find((ch) => ch.kind === "cuid2");
-    }
-    get isULID() {
-        return !!this._def.checks.find((ch) => ch.kind === "ulid");
-    }
-    get isIP() {
-        return !!this._def.checks.find((ch) => ch.kind === "ip");
-    }
-    get isCIDR() {
-        return !!this._def.checks.find((ch) => ch.kind === "cidr");
-    }
-    get isBase64() {
-        return !!this._def.checks.find((ch) => ch.kind === "base64");
-    }
-    get isBase64url() {
-        // base64url encoding is a modification of base64 that can safely be used in URLs and filenames
-        return !!this._def.checks.find((ch) => ch.kind === "base64url");
-    }
-    get minLength() {
-        let min = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "min") {
-                if (min === null || ch.value > min)
-                    min = ch.value;
-            }
-        }
-        return min;
-    }
-    get maxLength() {
-        let max = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "max") {
-                if (max === null || ch.value < max)
-                    max = ch.value;
-            }
-        }
-        return max;
-    }
-}
-ZodString.create = (params) => {
-    return new ZodString({
-        checks: [],
-        typeName: ZodFirstPartyTypeKind.ZodString,
-        coerce: params?.coerce ?? false,
-        ...processCreateParams(params),
-    });
-};
-// https://stackoverflow.com/questions/3966484/why-does-modulus-operator-return-fractional-number-in-javascript/31711034#31711034
-function floatSafeRemainder(val, step) {
-    const valDecCount = (val.toString().split(".")[1] || "").length;
-    const stepDecCount = (step.toString().split(".")[1] || "").length;
-    const decCount = valDecCount > stepDecCount ? valDecCount : stepDecCount;
-    const valInt = Number.parseInt(val.toFixed(decCount).replace(".", ""));
-    const stepInt = Number.parseInt(step.toFixed(decCount).replace(".", ""));
-    return (valInt % stepInt) / 10 ** decCount;
-}
-class ZodNumber extends ZodType {
-    constructor() {
-        super(...arguments);
-        this.min = this.gte;
-        this.max = this.lte;
-        this.step = this.multipleOf;
-    }
-    _parse(input) {
-        if (this._def.coerce) {
-            input.data = Number(input.data);
-        }
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.number) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.number,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        let ctx = undefined;
-        const status = new ParseStatus();
-        for (const check of this._def.checks) {
-            if (check.kind === "int") {
-                if (!util.isInteger(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.invalid_type,
-                        expected: "integer",
-                        received: "float",
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "min") {
-                const tooSmall = check.inclusive ? input.data < check.value : input.data <= check.value;
-                if (tooSmall) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_small,
-                        minimum: check.value,
-                        type: "number",
-                        inclusive: check.inclusive,
-                        exact: false,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "max") {
-                const tooBig = check.inclusive ? input.data > check.value : input.data >= check.value;
-                if (tooBig) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_big,
-                        maximum: check.value,
-                        type: "number",
-                        inclusive: check.inclusive,
-                        exact: false,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "multipleOf") {
-                if (floatSafeRemainder(input.data, check.value) !== 0) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.not_multiple_of,
-                        multipleOf: check.value,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "finite") {
-                if (!Number.isFinite(input.data)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.not_finite,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else {
-                util.assertNever(check);
-            }
-        }
-        return { status: status.value, value: input.data };
-    }
-    gte(value, message) {
-        return this.setLimit("min", value, true, errorUtil.toString(message));
-    }
-    gt(value, message) {
-        return this.setLimit("min", value, false, errorUtil.toString(message));
-    }
-    lte(value, message) {
-        return this.setLimit("max", value, true, errorUtil.toString(message));
-    }
-    lt(value, message) {
-        return this.setLimit("max", value, false, errorUtil.toString(message));
-    }
-    setLimit(kind, value, inclusive, message) {
-        return new ZodNumber({
-            ...this._def,
-            checks: [
-                ...this._def.checks,
-                {
-                    kind,
-                    value,
-                    inclusive,
-                    message: errorUtil.toString(message),
-                },
-            ],
-        });
-    }
-    _addCheck(check) {
-        return new ZodNumber({
-            ...this._def,
-            checks: [...this._def.checks, check],
-        });
-    }
-    int(message) {
-        return this._addCheck({
-            kind: "int",
-            message: errorUtil.toString(message),
-        });
-    }
-    positive(message) {
-        return this._addCheck({
-            kind: "min",
-            value: 0,
-            inclusive: false,
-            message: errorUtil.toString(message),
-        });
-    }
-    negative(message) {
-        return this._addCheck({
-            kind: "max",
-            value: 0,
-            inclusive: false,
-            message: errorUtil.toString(message),
-        });
-    }
-    nonpositive(message) {
-        return this._addCheck({
-            kind: "max",
-            value: 0,
-            inclusive: true,
-            message: errorUtil.toString(message),
-        });
-    }
-    nonnegative(message) {
-        return this._addCheck({
-            kind: "min",
-            value: 0,
-            inclusive: true,
-            message: errorUtil.toString(message),
-        });
-    }
-    multipleOf(value, message) {
-        return this._addCheck({
-            kind: "multipleOf",
-            value: value,
-            message: errorUtil.toString(message),
-        });
-    }
-    finite(message) {
-        return this._addCheck({
-            kind: "finite",
-            message: errorUtil.toString(message),
-        });
-    }
-    safe(message) {
-        return this._addCheck({
-            kind: "min",
-            inclusive: true,
-            value: Number.MIN_SAFE_INTEGER,
-            message: errorUtil.toString(message),
-        })._addCheck({
-            kind: "max",
-            inclusive: true,
-            value: Number.MAX_SAFE_INTEGER,
-            message: errorUtil.toString(message),
-        });
-    }
-    get minValue() {
-        let min = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "min") {
-                if (min === null || ch.value > min)
-                    min = ch.value;
-            }
-        }
-        return min;
-    }
-    get maxValue() {
-        let max = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "max") {
-                if (max === null || ch.value < max)
-                    max = ch.value;
-            }
-        }
-        return max;
-    }
-    get isInt() {
-        return !!this._def.checks.find((ch) => ch.kind === "int" || (ch.kind === "multipleOf" && util.isInteger(ch.value)));
-    }
-    get isFinite() {
-        let max = null;
-        let min = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "finite" || ch.kind === "int" || ch.kind === "multipleOf") {
-                return true;
-            }
-            else if (ch.kind === "min") {
-                if (min === null || ch.value > min)
-                    min = ch.value;
-            }
-            else if (ch.kind === "max") {
-                if (max === null || ch.value < max)
-                    max = ch.value;
-            }
-        }
-        return Number.isFinite(min) && Number.isFinite(max);
-    }
-}
-ZodNumber.create = (params) => {
-    return new ZodNumber({
-        checks: [],
-        typeName: ZodFirstPartyTypeKind.ZodNumber,
-        coerce: params?.coerce || false,
-        ...processCreateParams(params),
-    });
-};
-class ZodBigInt extends ZodType {
-    constructor() {
-        super(...arguments);
-        this.min = this.gte;
-        this.max = this.lte;
-    }
-    _parse(input) {
-        if (this._def.coerce) {
+    };
+})));
+const $ZodNumber = /*@__PURE__*/ $constructor("$ZodNumber", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.pattern = number;
+    inst._zod.parse = (payload, _ctx) => {
+        if (def.coerce)
             try {
-                input.data = BigInt(input.data);
+                payload.value = Number(payload.value);
             }
-            catch {
-                return this._getInvalidInput(input);
+            catch (_) { }
+        const input = payload.value;
+        if (typeof input === "number" && !Number.isNaN(input) && Number.isFinite(input)) {
+            return payload;
+        }
+        const received = typeof input === "number"
+            ? Number.isNaN(input)
+                ? "NaN"
+                : !Number.isFinite(input)
+                    ? String(input)
+                    : undefined
+            : undefined;
+        payload.issues.push({
+            expected: "number",
+            code: "invalid_type",
+            input,
+            inst,
+            ...(received ? { received } : {}),
+        });
+        return payload;
+    };
+});
+const $ZodNumberFormat = /*@__PURE__*/ $constructor("$ZodNumberFormat", (inst, def) => {
+    $ZodCheckNumberFormat.init(inst, def);
+    $ZodNumber.init(inst, def); // no format checks
+});
+const $ZodBoolean = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodBoolean", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.pattern = regexes.boolean;
+    inst._zod.parse = (payload, _ctx) => {
+        if (def.coerce)
+            try {
+                payload.value = Boolean(payload.value);
+            }
+            catch (_) { }
+        const input = payload.value;
+        if (typeof input === "boolean")
+            return payload;
+        payload.issues.push({
+            expected: "boolean",
+            code: "invalid_type",
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodBigInt = /*@__PURE__*/ $constructor("$ZodBigInt", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.pattern = bigint;
+    inst._zod.parse = (payload, _ctx) => {
+        if (def.coerce)
+            try {
+                payload.value = BigInt(payload.value);
+            }
+            catch (_) { }
+        if (typeof payload.value === "bigint")
+            return payload;
+        payload.issues.push({
+            expected: "bigint",
+            code: "invalid_type",
+            input: payload.value,
+            inst,
+        });
+        return payload;
+    };
+});
+const $ZodBigIntFormat = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodBigIntFormat", (inst, def) => {
+    checks.$ZodCheckBigIntFormat.init(inst, def);
+    $ZodBigInt.init(inst, def); // no format checks
+})));
+const $ZodSymbol = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodSymbol", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (typeof input === "symbol")
+            return payload;
+        payload.issues.push({
+            expected: "symbol",
+            code: "invalid_type",
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodUndefined = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodUndefined", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.pattern = regexes.undefined;
+    inst._zod.values = new Set([undefined]);
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (typeof input === "undefined")
+            return payload;
+        payload.issues.push({
+            expected: "undefined",
+            code: "invalid_type",
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodNull = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodNull", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.pattern = regexes.null;
+    inst._zod.values = new Set([null]);
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (input === null)
+            return payload;
+        payload.issues.push({
+            expected: "null",
+            code: "invalid_type",
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodAny = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodAny", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload) => payload;
+})));
+const $ZodUnknown = /*@__PURE__*/ $constructor("$ZodUnknown", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload) => payload;
+});
+const $ZodNever = /*@__PURE__*/ $constructor("$ZodNever", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _ctx) => {
+        payload.issues.push({
+            expected: "never",
+            code: "invalid_type",
+            input: payload.value,
+            inst,
+        });
+        return payload;
+    };
+});
+const $ZodVoid = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodVoid", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (typeof input === "undefined")
+            return payload;
+        payload.issues.push({
+            expected: "void",
+            code: "invalid_type",
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodDate = /*@__PURE__*/ $constructor("$ZodDate", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _ctx) => {
+        if (def.coerce) {
+            try {
+                payload.value = new Date(payload.value);
+            }
+            catch (_err) { }
+        }
+        const input = payload.value;
+        const isDate = input instanceof Date;
+        const isValidDate = isDate && !Number.isNaN(input.getTime());
+        if (isValidDate)
+            return payload;
+        payload.issues.push({
+            expected: "date",
+            code: "invalid_type",
+            input,
+            ...(isDate ? { received: "Invalid Date" } : {}),
+            inst,
+        });
+        return payload;
+    };
+});
+// an oversized container fails its leading size checks before any element is parsed
+function capSize(inst, size) {
+    const caps = sizeCaps(inst._zod.def.checks);
+    if (!caps.length)
+        return;
+    const cap = Math.min(...caps.map((c) => c[0]));
+    const parse = inst._zod.parse;
+    inst._zod.parse = (payload, ctx) => {
+        const n = size(payload.value);
+        if (n > cap && !ctx?.skipChecks && ctx?.direction !== "backward") {
+            for (const [max, ch] of sizeCaps(inst._zod.def.checks)) {
+                if (n > max && ch._zod.def.when(payload)) {
+                    const start = payload.issues.length;
+                    ch._zod.check(payload);
+                    // the value is still the raw input, so no later check may read it
+                    payload.issues[start].continue = false;
+                    attachSchema(payload.issues, start, inst);
+                    return payload;
+                }
             }
         }
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.bigint) {
-            return this._getInvalidInput(input);
+        return parse(payload, ctx);
+    };
+}
+const arraySize = (input) => (Array.isArray(input) ? input.length : -1);
+const mapSize = (input) => (input instanceof Map ? input.size : -1);
+const setSize = (input) => (input instanceof Set ? input.size : -1);
+function handleArrayResult(result, final, index) {
+    if (result.issues.length) {
+        final.issues.push(...prefixIssues(index, result.issues));
+    }
+    final.value[index] = result.value;
+}
+const $ZodArray = /*@__PURE__*/ $constructor("$ZodArray", (inst, def) => {
+    $ZodType.init(inst, def);
+    const memo = globalConfig.memoizer;
+    memo?.attach(inst);
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!Array.isArray(input)) {
+            payload.issues.push({
+                expected: "array",
+                code: "invalid_type",
+                input,
+                inst,
+            });
+            return payload;
         }
-        let ctx = undefined;
-        const status = new ParseStatus();
-        for (const check of this._def.checks) {
-            if (check.kind === "min") {
-                const tooSmall = check.inclusive ? input.data < check.value : input.data <= check.value;
-                if (tooSmall) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_small,
-                        type: "bigint",
-                        minimum: check.value,
-                        inclusive: check.inclusive,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "max") {
-                const tooBig = check.inclusive ? input.data > check.value : input.data >= check.value;
-                if (tooBig) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_big,
-                        type: "bigint",
-                        maximum: check.value,
-                        inclusive: check.inclusive,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "multipleOf") {
-                if (input.data % check.value !== BigInt(0)) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.not_multiple_of,
-                        multipleOf: check.value,
-                        message: check.message,
-                    });
-                    status.dirty();
-                }
+        payload.value = memo ? memo.alloc(inst, payload, Array(input.length), ctx) : Array(input.length);
+        const proms = [];
+        const abortEarly = ctx?.abortEarly;
+        for (let i = 0; i < input.length; i++) {
+            const item = input[i];
+            const result = def.element._zod.run({
+                value: item,
+                issues: [],
+            }, ctx);
+            if (result instanceof Promise) {
+                proms.push(result.then((result) => handleArrayResult(result, payload, i)));
             }
             else {
-                util.assertNever(check);
+                handleArrayResult(result, payload, i);
+                // the element's payload is authoritative here, since handleArrayResult forwards every issue; an object's is not, because it drops a failed absent optional
+                if (abortEarly && result.issues.length !== 0 && aborted(result))
+                    break;
             }
         }
-        return { status: status.value, value: input.data };
-    }
-    _getInvalidInput(input) {
-        const ctx = this._getOrReturnCtx(input);
-        addIssueToContext(ctx, {
-            code: ZodIssueCode.invalid_type,
-            expected: ZodParsedType.bigint,
-            received: ctx.parsedType,
-        });
-        return parseUtil_INVALID;
-    }
-    gte(value, message) {
-        return this.setLimit("min", value, true, errorUtil.toString(message));
-    }
-    gt(value, message) {
-        return this.setLimit("min", value, false, errorUtil.toString(message));
-    }
-    lte(value, message) {
-        return this.setLimit("max", value, true, errorUtil.toString(message));
-    }
-    lt(value, message) {
-        return this.setLimit("max", value, false, errorUtil.toString(message));
-    }
-    setLimit(kind, value, inclusive, message) {
-        return new ZodBigInt({
-            ...this._def,
-            checks: [
-                ...this._def.checks,
-                {
-                    kind,
-                    value,
-                    inclusive,
-                    message: errorUtil.toString(message),
-                },
-            ],
-        });
-    }
-    _addCheck(check) {
-        return new ZodBigInt({
-            ...this._def,
-            checks: [...this._def.checks, check],
-        });
-    }
-    positive(message) {
-        return this._addCheck({
-            kind: "min",
-            value: BigInt(0),
-            inclusive: false,
-            message: errorUtil.toString(message),
-        });
-    }
-    negative(message) {
-        return this._addCheck({
-            kind: "max",
-            value: BigInt(0),
-            inclusive: false,
-            message: errorUtil.toString(message),
-        });
-    }
-    nonpositive(message) {
-        return this._addCheck({
-            kind: "max",
-            value: BigInt(0),
-            inclusive: true,
-            message: errorUtil.toString(message),
-        });
-    }
-    nonnegative(message) {
-        return this._addCheck({
-            kind: "min",
-            value: BigInt(0),
-            inclusive: true,
-            message: errorUtil.toString(message),
-        });
-    }
-    multipleOf(value, message) {
-        return this._addCheck({
-            kind: "multipleOf",
-            value,
-            message: errorUtil.toString(message),
-        });
-    }
-    get minValue() {
-        let min = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "min") {
-                if (min === null || ch.value > min)
-                    min = ch.value;
-            }
+        if (proms.length) {
+            return Promise.all(proms).then(() => payload);
         }
-        return min;
+        return payload; //handleArrayResultsAsync(parseResults, final);
+    };
+    capSize(inst, arraySize);
+});
+function handlePropertyResult(result, final, key, input, optin, optout) {
+    const isPresent = key in input;
+    const isOptionalOut = optout === "optional";
+    // The middle rung means "absence permitted, nothing supplied in its place", so an absent key contributes nothing — whatever the schema made of `undefined` is invented, not substituted. Only `optional` reaches this with a value: `defaulted` substitutes, and a schema that isn't optional-out has to keep the key.
+    if (!isPresent && isOptionalOut && optin === "optional") {
+        return;
     }
-    get maxValue() {
-        let max = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "max") {
-                if (max === null || ch.value < max)
-                    max = ch.value;
-            }
+    if (result.issues.length) {
+        // For optional-in/out schemas, ignore errors on absent keys.
+        if (optin !== undefined && isOptionalOut && !isPresent) {
+            return;
         }
-        return max;
+        final.issues.push(...prefixIssues(key, result.issues));
+    }
+    if (!isPresent && optin === undefined) {
+        if (!result.issues.length) {
+            final.issues.push({
+                code: "invalid_type",
+                expected: "nonoptional",
+                input: undefined,
+                path: [key],
+            });
+        }
+        return;
+    }
+    if (result.value === undefined) {
+        if (isPresent || (optin === "defaulted" && !isOptionalOut)) {
+            final.value[key] = undefined;
+        }
+    }
+    else {
+        final.value[key] = result.value;
     }
 }
-ZodBigInt.create = (params) => {
-    return new ZodBigInt({
-        checks: [],
-        typeName: ZodFirstPartyTypeKind.ZodBigInt,
-        coerce: params?.coerce ?? false,
-        ...processCreateParams(params),
-    });
-};
-class ZodBoolean extends ZodType {
-    _parse(input) {
-        if (this._def.coerce) {
-            input.data = Boolean(input.data);
+// one shared instance; a fresh [] per schema cost 56 bytes retained
+const NO_SYMBOL_KEYS = [];
+function normalizeDef(def) {
+    const keys = Object.keys(def.shape);
+    const ownSymbols = Object.getOwnPropertySymbols(def.shape);
+    const symbolKeys = ownSymbols.length ? ownSymbols : NO_SYMBOL_KEYS;
+    // aliases `keys` when there are no symbols, so a string-only shape keeps one array
+    const allKeys = symbolKeys.length ? [...keys, ...symbolKeys] : keys;
+    for (const k of allKeys) {
+        if (!def.shape?.[k]?._zod?.traits?.has("$ZodType")) {
+            throw new Error(`Invalid element at key "${String(k)}": expected a Zod schema`);
         }
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.boolean) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.boolean,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
     }
+    const okeys = optionalKeys(def.shape);
+    return {
+        ...def,
+        allKeys,
+        symbolKeys,
+        // string-only: handleCatchall matches it against `for...in`, which never yields a symbol
+        keySet: new Set(keys),
+        numKeys: keys.length,
+        optionalKeys: new Set(okeys),
+    };
 }
-ZodBoolean.create = (params) => {
-    return new ZodBoolean({
-        typeName: ZodFirstPartyTypeKind.ZodBoolean,
-        coerce: params?.coerce || false,
-        ...processCreateParams(params),
+function handleCatchall(proms, input, payload, ctx, def, inst, abortEarly) {
+    const unrecognized = [];
+    const keySet = def.keySet;
+    const _catchall = def.catchall._zod;
+    const t = _catchall.def.type;
+    const optin = _catchall.optin;
+    const optout = _catchall.optout;
+    // starts at 0, not the current length: the shape phase already ran and may have aborted
+    let seen = 0;
+    for (const key in input) {
+        if (abortEarly && payload.issues.length !== seen) {
+            if (aborted(payload, seen))
+                break;
+            seen = payload.issues.length;
+        }
+        // Must precede the __proto__ branch: a declared key is not unrecognized, even though the shape loop deliberately strips __proto__ from the parsed output.
+        if (keySet.has(key))
+            continue;
+        // Don't copy an undeclared __proto__ into the result; assignment to a plain {} would replace the result prototype. But in strict mode it is still an unknown key, so report it before skipping.
+        if (key === "__proto__") {
+            if (t === "never")
+                unrecognized.push(key);
+            continue;
+        }
+        if (t === "never") {
+            unrecognized.push(key);
+            continue;
+        }
+        const r = _catchall.run({ value: input[key], issues: [] }, ctx);
+        if (r instanceof Promise) {
+            proms.push(r.then((r) => handlePropertyResult(r, payload, key, input, optin, optout)));
+        }
+        else {
+            handlePropertyResult(r, payload, key, input, optin, optout);
+        }
+    }
+    if (unrecognized.length) {
+        payload.issues.push({
+            code: "unrecognized_keys",
+            keys: unrecognized,
+            input,
+            inst,
+            // Describes the shape of the input, not the validity of the parsed value, so it never aborts. The parse still fails; the schema's own checks just get to run first, and an enclosing intersection can reconcile the key against a sibling operand.
+            continue: true,
+        });
+    }
+    if (!proms.length)
+        return payload;
+    return Promise.all(proms).then(() => {
+        return payload;
     });
-};
-class ZodDate extends ZodType {
-    _parse(input) {
-        if (this._def.coerce) {
-            input.data = new Date(input.data);
-        }
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.date) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.date,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        if (Number.isNaN(input.data.getTime())) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_date,
-            });
-            return parseUtil_INVALID;
-        }
-        const status = new ParseStatus();
-        let ctx = undefined;
-        for (const check of this._def.checks) {
-            if (check.kind === "min") {
-                if (input.data.getTime() < check.value) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_small,
-                        message: check.message,
-                        inclusive: true,
-                        exact: false,
-                        minimum: check.value,
-                        type: "date",
-                    });
-                    status.dirty();
-                }
-            }
-            else if (check.kind === "max") {
-                if (input.data.getTime() > check.value) {
-                    ctx = this._getOrReturnCtx(input, ctx);
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.too_big,
-                        message: check.message,
-                        inclusive: true,
-                        exact: false,
-                        maximum: check.value,
-                        type: "date",
-                    });
-                    status.dirty();
-                }
-            }
-            else {
-                util.assertNever(check);
-            }
-        }
-        return {
-            status: status.value,
-            value: new Date(input.data.getTime()),
+}
+const $ZodObject = /*@__PURE__*/ $constructor("$ZodObject", (inst, def) => {
+    // requires cast because technically $ZodObject doesn't extend
+    $ZodType.init(inst, def);
+    const desc = Object.getOwnPropertyDescriptor(def, "shape");
+    // a cloned def carries its source's accessor, which knows the shape it answers from; adopting that keeps the clone's keys readable without running it
+    const sh = desc?.get ? desc.get.raw : (def.shape ?? {});
+    if (sh) {
+        // Freezes the shape on first read, so its getters resolve once and every later read sees the same schemas.
+        const get = () => {
+            const newSh = { ...sh };
+            Object.defineProperty(def, "shape", { value: newSh });
+            get.raw = newSh;
+            return newSh;
         };
+        get.raw = sh;
+        Object.defineProperty(def, "shape", { get });
     }
-    _addCheck(check) {
-        return new ZodDate({
-            ...this._def,
-            checks: [...this._def.checks, check],
-        });
-    }
-    min(minDate, message) {
-        return this._addCheck({
-            kind: "min",
-            value: minDate.getTime(),
-            message: errorUtil.toString(message),
-        });
-    }
-    max(maxDate, message) {
-        return this._addCheck({
-            kind: "max",
-            value: maxDate.getTime(),
-            message: errorUtil.toString(message),
-        });
-    }
-    get minDate() {
-        let min = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "min") {
-                if (min === null || ch.value > min)
-                    min = ch.value;
-            }
-        }
-        return min != null ? new Date(min) : null;
-    }
-    get maxDate() {
-        let max = null;
-        for (const ch of this._def.checks) {
-            if (ch.kind === "max") {
-                if (max === null || ch.value < max)
-                    max = ch.value;
-            }
-        }
-        return max != null ? new Date(max) : null;
-    }
-}
-ZodDate.create = (params) => {
-    return new ZodDate({
-        checks: [],
-        coerce: params?.coerce || false,
-        typeName: ZodFirstPartyTypeKind.ZodDate,
-        ...processCreateParams(params),
-    });
-};
-class ZodSymbol extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.symbol) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.symbol,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
-    }
-}
-ZodSymbol.create = (params) => {
-    return new ZodSymbol({
-        typeName: ZodFirstPartyTypeKind.ZodSymbol,
-        ...processCreateParams(params),
-    });
-};
-class ZodUndefined extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.undefined) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.undefined,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
-    }
-}
-ZodUndefined.create = (params) => {
-    return new ZodUndefined({
-        typeName: ZodFirstPartyTypeKind.ZodUndefined,
-        ...processCreateParams(params),
-    });
-};
-class ZodNull extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.null) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.null,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
-    }
-}
-ZodNull.create = (params) => {
-    return new ZodNull({
-        typeName: ZodFirstPartyTypeKind.ZodNull,
-        ...processCreateParams(params),
-    });
-};
-class ZodAny extends ZodType {
-    constructor() {
-        super(...arguments);
-        // to prevent instances of other classes from extending ZodAny. this causes issues with catchall in ZodObject.
-        this._any = true;
-    }
-    _parse(input) {
-        return OK(input.data);
-    }
-}
-ZodAny.create = (params) => {
-    return new ZodAny({
-        typeName: ZodFirstPartyTypeKind.ZodAny,
-        ...processCreateParams(params),
-    });
-};
-class ZodUnknown extends ZodType {
-    constructor() {
-        super(...arguments);
-        // required
-        this._unknown = true;
-    }
-    _parse(input) {
-        return OK(input.data);
-    }
-}
-ZodUnknown.create = (params) => {
-    return new ZodUnknown({
-        typeName: ZodFirstPartyTypeKind.ZodUnknown,
-        ...processCreateParams(params),
-    });
-};
-class ZodNever extends ZodType {
-    _parse(input) {
-        const ctx = this._getOrReturnCtx(input);
-        addIssueToContext(ctx, {
-            code: ZodIssueCode.invalid_type,
-            expected: ZodParsedType.never,
-            received: ctx.parsedType,
-        });
-        return parseUtil_INVALID;
-    }
-}
-ZodNever.create = (params) => {
-    return new ZodNever({
-        typeName: ZodFirstPartyTypeKind.ZodNever,
-        ...processCreateParams(params),
-    });
-};
-class ZodVoid extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.undefined) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.void,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
-    }
-}
-ZodVoid.create = (params) => {
-    return new ZodVoid({
-        typeName: ZodFirstPartyTypeKind.ZodVoid,
-        ...processCreateParams(params),
-    });
-};
-class ZodArray extends ZodType {
-    _parse(input) {
-        const { ctx, status } = this._processInputParams(input);
-        const def = this._def;
-        if (ctx.parsedType !== ZodParsedType.array) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.array,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        if (def.exactLength !== null) {
-            const tooBig = ctx.data.length > def.exactLength.value;
-            const tooSmall = ctx.data.length < def.exactLength.value;
-            if (tooBig || tooSmall) {
-                addIssueToContext(ctx, {
-                    code: tooBig ? ZodIssueCode.too_big : ZodIssueCode.too_small,
-                    minimum: (tooSmall ? def.exactLength.value : undefined),
-                    maximum: (tooBig ? def.exactLength.value : undefined),
-                    type: "array",
-                    inclusive: true,
-                    exact: true,
-                    message: def.exactLength.message,
-                });
-                status.dirty();
-            }
-        }
-        if (def.minLength !== null) {
-            if (ctx.data.length < def.minLength.value) {
-                addIssueToContext(ctx, {
-                    code: ZodIssueCode.too_small,
-                    minimum: def.minLength.value,
-                    type: "array",
-                    inclusive: true,
-                    exact: false,
-                    message: def.minLength.message,
-                });
-                status.dirty();
-            }
-        }
-        if (def.maxLength !== null) {
-            if (ctx.data.length > def.maxLength.value) {
-                addIssueToContext(ctx, {
-                    code: ZodIssueCode.too_big,
-                    maximum: def.maxLength.value,
-                    type: "array",
-                    inclusive: true,
-                    exact: false,
-                    message: def.maxLength.message,
-                });
-                status.dirty();
-            }
-        }
-        if (ctx.common.async) {
-            return Promise.all([...ctx.data].map((item, i) => {
-                return def.type._parseAsync(new ParseInputLazyPath(ctx, item, ctx.path, i));
-            })).then((result) => {
-                return ParseStatus.mergeArray(status, result);
-            });
-        }
-        const result = [...ctx.data].map((item, i) => {
-            return def.type._parseSync(new ParseInputLazyPath(ctx, item, ctx.path, i));
-        });
-        return ParseStatus.mergeArray(status, result);
-    }
-    get element() {
-        return this._def.type;
-    }
-    min(minLength, message) {
-        return new ZodArray({
-            ...this._def,
-            minLength: { value: minLength, message: errorUtil.toString(message) },
-        });
-    }
-    max(maxLength, message) {
-        return new ZodArray({
-            ...this._def,
-            maxLength: { value: maxLength, message: errorUtil.toString(message) },
-        });
-    }
-    length(len, message) {
-        return new ZodArray({
-            ...this._def,
-            exactLength: { value: len, message: errorUtil.toString(message) },
-        });
-    }
-    nonempty(message) {
-        return this.min(1, message);
-    }
-}
-ZodArray.create = (schema, params) => {
-    return new ZodArray({
-        type: schema,
-        minLength: null,
-        maxLength: null,
-        exactLength: null,
-        typeName: ZodFirstPartyTypeKind.ZodArray,
-        ...processCreateParams(params),
-    });
-};
-function deepPartialify(schema) {
-    if (schema instanceof ZodObject) {
-        const newShape = {};
-        for (const key in schema.shape) {
-            const fieldSchema = schema.shape[key];
-            newShape[key] = ZodOptional.create(deepPartialify(fieldSchema));
-        }
-        return new ZodObject({
-            ...schema._def,
-            shape: () => newShape,
-        });
-    }
-    else if (schema instanceof ZodArray) {
-        return new ZodArray({
-            ...schema._def,
-            type: deepPartialify(schema.element),
-        });
-    }
-    else if (schema instanceof ZodOptional) {
-        return ZodOptional.create(deepPartialify(schema.unwrap()));
-    }
-    else if (schema instanceof ZodNullable) {
-        return ZodNullable.create(deepPartialify(schema.unwrap()));
-    }
-    else if (schema instanceof ZodTuple) {
-        return ZodTuple.create(schema.items.map((item) => deepPartialify(item)));
-    }
-    else {
-        return schema;
-    }
-}
-class ZodObject extends ZodType {
-    constructor() {
-        super(...arguments);
-        this._cached = null;
-        /**
-         * @deprecated In most cases, this is no longer needed - unknown properties are now silently stripped.
-         * If you want to pass through unknown properties, use `.passthrough()` instead.
-         */
-        this.nonstrict = this.passthrough;
-        // extend<
-        //   Augmentation extends ZodRawShape,
-        //   NewOutput extends util.flatten<{
-        //     [k in keyof Augmentation | keyof Output]: k extends keyof Augmentation
-        //       ? Augmentation[k]["_output"]
-        //       : k extends keyof Output
-        //       ? Output[k]
-        //       : never;
-        //   }>,
-        //   NewInput extends util.flatten<{
-        //     [k in keyof Augmentation | keyof Input]: k extends keyof Augmentation
-        //       ? Augmentation[k]["_input"]
-        //       : k extends keyof Input
-        //       ? Input[k]
-        //       : never;
-        //   }>
-        // >(
-        //   augmentation: Augmentation
-        // ): ZodObject<
-        //   extendShape<T, Augmentation>,
-        //   UnknownKeys,
-        //   Catchall,
-        //   NewOutput,
-        //   NewInput
-        // > {
-        //   return new ZodObject({
-        //     ...this._def,
-        //     shape: () => ({
-        //       ...this._def.shape(),
-        //       ...augmentation,
-        //     }),
-        //   }) as any;
-        // }
-        /**
-         * @deprecated Use `.extend` instead
-         *  */
-        this.augment = this.extend;
-    }
-    _getCached() {
-        if (this._cached !== null)
-            return this._cached;
-        const shape = this._def.shape();
-        const keys = util.objectKeys(shape);
-        this._cached = { shape, keys };
-        return this._cached;
-    }
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.object) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.object,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const { status, ctx } = this._processInputParams(input);
-        const { shape, keys: shapeKeys } = this._getCached();
-        const extraKeys = [];
-        if (!(this._def.catchall instanceof ZodNever && this._def.unknownKeys === "strip")) {
-            for (const key in ctx.data) {
-                if (!shapeKeys.includes(key)) {
-                    extraKeys.push(key);
+    const _normalized = cached(() => normalizeDef(def));
+    defineLazyInternal(inst, "propValues", (zod) => {
+        const shape = zod.def.shape;
+        const propValues = {};
+        for (const key in shape) {
+            const field = shape[key]._zod;
+            if (field.values) {
+                if (!Object.prototype.hasOwnProperty.call(propValues, key)) {
+                    util_assignProp(propValues, key, new Set());
                 }
+                for (const v of field.values)
+                    propValues[key].add(v);
+                // An omittable slot reads back as undefined at a discriminator lookup, so it has to claim undefined: two options that can both omit the key are not discriminable on it.
+                if (field.optin !== undefined)
+                    propValues[key].add(undefined);
             }
         }
-        const pairs = [];
-        for (const key of shapeKeys) {
-            const keyValidator = shape[key];
-            const value = ctx.data[key];
-            pairs.push({
-                key: { status: "valid", value: key },
-                value: keyValidator._parse(new ParseInputLazyPath(ctx, value, ctx.path, key)),
-                alwaysSet: key in ctx.data,
+        return propValues;
+    });
+    const isObject = util_isObject;
+    const catchall = def.catchall;
+    let value;
+    const memo = globalConfig.memoizer;
+    memo?.attach(inst);
+    inst._zod.parse = (payload, ctx) => {
+        value ?? (value = _normalized.value);
+        const input = payload.value;
+        if (!isObject(input)) {
+            payload.issues.push({
+                expected: "object",
+                code: "invalid_type",
+                input,
+                inst,
             });
+            return payload;
         }
-        if (this._def.catchall instanceof ZodNever) {
-            const unknownKeys = this._def.unknownKeys;
-            if (unknownKeys === "passthrough") {
-                for (const key of extraKeys) {
-                    pairs.push({
-                        key: { status: "valid", value: key },
-                        value: { status: "valid", value: ctx.data[key] },
-                    });
-                }
+        payload.value = memo ? memo.alloc(inst, payload, {}, ctx) : {};
+        const proms = [];
+        const shape = value.shape;
+        const abortEarly = ctx?.abortEarly;
+        let seen = payload.issues.length;
+        for (const key of value.allKeys) {
+            if (abortEarly && payload.issues.length !== seen) {
+                if (aborted(payload, seen))
+                    break;
+                seen = payload.issues.length;
             }
-            else if (unknownKeys === "strict") {
-                if (extraKeys.length > 0) {
-                    addIssueToContext(ctx, {
-                        code: ZodIssueCode.unrecognized_keys,
-                        keys: extraKeys,
-                    });
-                    status.dirty();
-                }
-            }
-            else if (unknownKeys === "strip") {
+            if (key === "__proto__")
+                continue;
+            const el = shape[key];
+            const optin = el._zod.optin;
+            const optout = el._zod.optout;
+            const r = el._zod.run({ value: input[key], issues: [] }, ctx);
+            if (r instanceof Promise) {
+                proms.push(r.then((r) => handlePropertyResult(r, payload, key, input, optin, optout)));
             }
             else {
-                throw new Error(`Internal ZodObject error: invalid unknownKeys value.`);
+                handlePropertyResult(r, payload, key, input, optin, optout);
             }
         }
-        else {
-            // run catchall validation
-            const catchall = this._def.catchall;
-            for (const key of extraKeys) {
-                const value = ctx.data[key];
-                pairs.push({
-                    key: { status: "valid", value: key },
-                    value: catchall._parse(new ParseInputLazyPath(ctx, value, ctx.path, key) //, ctx.child(key), value, getParsedType(value)
-                    ),
-                    alwaysSet: key in ctx.data,
-                });
-            }
+        if (!catchall) {
+            return proms.length ? Promise.all(proms).then(() => payload) : payload;
         }
-        if (ctx.common.async) {
-            return Promise.resolve()
-                .then(async () => {
-                const syncPairs = [];
-                for (const pair of pairs) {
-                    const key = await pair.key;
-                    const value = await pair.value;
-                    syncPairs.push({
-                        key,
-                        value,
-                        alwaysSet: pair.alwaysSet,
-                    });
+        return handleCatchall(proms, input, payload, ctx, _normalized.value, inst, abortEarly === true);
+    };
+});
+const $ZodObjectJIT = /*@__PURE__*/ $constructor("$ZodObjectJIT", (inst, def) => {
+    // requires cast because technically $ZodObject doesn't extend
+    $ZodObject.init(inst, def);
+    const superParse = inst._zod.parse;
+    const _normalized = cached(() => normalizeDef(def));
+    const memo = globalConfig.memoizer;
+    const generateFastpass = (shape) => {
+        const normalized = _normalized.value;
+        const syms = normalized.symbolKeys;
+        // a symbol has no source literal, so it is read as `syms[i]` off the closed-over scope
+        const doc = new Doc(["payload", "ctx"], { shape, inst, memo, syms });
+        const parseStr = (k) => `shape[${k}]._zod.run({ value: input[${k}], issues: [] }, ctx)`;
+        // prefixes in place, like util.prefixIssues. newResult must land before the early return: a catchall runs after this and would otherwise write onto the caller's input
+        const prefixStr = (id, k) => `
+          let ${id}_ab = false;
+          for (let i = 0; i < ${id}.issues.length; i++) {
+            const iss = ${id}.issues[i];
+            iss.path = iss.path ? [${k}, ...iss.path] : [${k}];
+            payload.issues.push(iss);
+            if (iss.continue !== true) ${id}_ab = true;
+          }
+          if (${id}_ab && ctx && ctx.abortEarly) {
+            payload.value = newResult;
+            return payload;
+          }`;
+        doc.write(`const input = payload.value;`);
+        const ids = Object.create(null);
+        let counter = 0;
+        for (const key of normalized.allKeys) {
+            ids[key] = `key_${counter++}`;
+        }
+        // A: preserve key order {
+        doc.write(memo ? `const newResult = memo.alloc(inst, payload, {}, ctx);` : `const newResult = {};`);
+        for (const key of normalized.allKeys) {
+            if (key === "__proto__")
+                continue;
+            const id = ids[key];
+            const k = typeof key === "symbol" ? `syms[${syms.indexOf(key)}]` : esc(key);
+            const isPresent = `${k} in input`;
+            const schema = shape[key];
+            const optin = schema?._zod?.optin;
+            const isOptionalIn = optin !== undefined;
+            const isOptionalOut = schema?._zod?.optout === "optional";
+            doc.write(`const ${id} = ${parseStr(k)};`);
+            if (isOptionalIn && isOptionalOut) {
+                // For optional-in/out schemas, ignore errors on absent keys — and, like the interpreted path, drop the value produced alongside them. The middle rung goes further: it permits absence without supplying anything in its place, so an absent key contributes nothing at all.
+                const assign = optin === "optional" ? `${id}_present` : `${id}.value !== undefined || ${id}_present`;
+                doc.write(`
+        const ${id}_present = ${isPresent};
+        if (!${id}.issues.length || ${id}_present) {
+          if (${id}.issues.length) {${prefixStr(id, k)}
+          }
+
+          if (${assign}) {
+            newResult[${k}] = ${id}.value;
+          }
+        }
+
+      `);
+            }
+            else if (!isOptionalIn) {
+                doc.write(`
+        const ${id}_present = ${isPresent};
+        if (${id}.issues.length) {${prefixStr(id, k)}
+        }
+        if (!${id}_present && !${id}.issues.length) {
+          payload.issues.push({
+            code: "invalid_type",
+            expected: "nonoptional",
+            input: undefined,
+            path: [${k}]
+          });
+          if (ctx && ctx.abortEarly) {
+            payload.value = newResult;
+            return payload;
+          }
+        }
+
+        if (${id}_present) {
+          newResult[${k}] = ${id}.value;
+        }
+
+      `);
+            }
+            else {
+                doc.write(`
+        if (${id}.issues.length) {${prefixStr(id, k)}
+        }
+      `);
+                if (optin === "defaulted") {
+                    doc.write(`newResult[${k}] = ${id}.value;`);
                 }
-                return syncPairs;
-            })
-                .then((syncPairs) => {
-                return ParseStatus.mergeObjectSync(status, syncPairs);
+                else {
+                    doc.write(`
+        if (${id}.value !== undefined || ${isPresent}) {
+          newResult[${k}] = ${id}.value;
+        }
+      `);
+                }
+            }
+        }
+        doc.write(`payload.value = newResult;`);
+        doc.write(`return payload;`);
+        // closing `shape` in is what pays: turbofan specializes the parser against that one shape object, so every `shape[k]._zod.run` folds to a known callee. as a parameter it stays a generic load and measures 13% slower even with the forwarding frame gone
+        return doc.compile();
+    };
+    let fastpass;
+    const isObject = util_isObject;
+    const jit = !globalConfig.jitless;
+    const allowsEval = util_allowsEval;
+    const fastEnabled = jit && allowsEval.value; // && !def.catchall;
+    const catchall = def.catchall;
+    let value;
+    inst._zod.parse = (payload, ctx) => {
+        value ?? (value = _normalized.value);
+        const input = payload.value;
+        if (!isObject(input)) {
+            payload.issues.push({
+                expected: "object",
+                code: "invalid_type",
+                input,
+                inst,
             });
+            return payload;
         }
-        else {
-            return ParseStatus.mergeObjectSync(status, pairs);
+        if (jit && fastEnabled && ctx?.async === false && ctx.jitless !== true) {
+            // always synchronous
+            if (!fastpass)
+                fastpass = generateFastpass(def.shape);
+            payload = fastpass(payload, ctx);
+            if (!catchall)
+                return payload;
+            return handleCatchall([], input, payload, ctx, value, inst, ctx?.abortEarly === true);
+        }
+        return superParse(payload, ctx);
+    };
+});
+function handleUnionResults(results, final, inst, ctx) {
+    for (const result of results) {
+        if (result.issues.length === 0) {
+            final.value = result.value;
+            return final;
         }
     }
-    get shape() {
-        return this._def.shape();
+    const nonaborted = results.filter((r) => !aborted(r));
+    if (nonaborted.length === 1) {
+        final.value = nonaborted[0].value;
+        return nonaborted[0];
     }
-    strict(message) {
-        errorUtil.errToObj;
-        return new ZodObject({
-            ...this._def,
-            unknownKeys: "strict",
-            ...(message !== undefined
-                ? {
-                    errorMap: (issue, ctx) => {
-                        const defaultError = this._def.errorMap?.(issue, ctx).message ?? ctx.defaultError;
-                        if (issue.code === "unrecognized_keys")
-                            return {
-                                message: errorUtil.errToObj(message).message ?? defaultError,
-                            };
-                        return {
-                            message: defaultError,
-                        };
-                    },
-                }
-                : {}),
-        });
-    }
-    strip() {
-        return new ZodObject({
-            ...this._def,
-            unknownKeys: "strip",
-        });
-    }
-    passthrough() {
-        return new ZodObject({
-            ...this._def,
-            unknownKeys: "passthrough",
-        });
-    }
-    // const AugmentFactory =
-    //   <Def extends ZodObjectDef>(def: Def) =>
-    //   <Augmentation extends ZodRawShape>(
-    //     augmentation: Augmentation
-    //   ): ZodObject<
-    //     extendShape<ReturnType<Def["shape"]>, Augmentation>,
-    //     Def["unknownKeys"],
-    //     Def["catchall"]
-    //   > => {
-    //     return new ZodObject({
-    //       ...def,
-    //       shape: () => ({
-    //         ...def.shape(),
-    //         ...augmentation,
-    //       }),
-    //     }) as any;
-    //   };
-    extend(augmentation) {
-        return new ZodObject({
-            ...this._def,
-            shape: () => ({
-                ...this._def.shape(),
-                ...augmentation,
-            }),
-        });
-    }
-    /**
-     * Prior to zod@1.0.12 there was a bug in the
-     * inferred type of merged objects. Please
-     * upgrade if you are experiencing issues.
-     */
-    merge(merging) {
-        const merged = new ZodObject({
-            unknownKeys: merging._def.unknownKeys,
-            catchall: merging._def.catchall,
-            shape: () => ({
-                ...this._def.shape(),
-                ...merging._def.shape(),
-            }),
-            typeName: ZodFirstPartyTypeKind.ZodObject,
-        });
-        return merged;
-    }
-    // merge<
-    //   Incoming extends AnyZodObject,
-    //   Augmentation extends Incoming["shape"],
-    //   NewOutput extends {
-    //     [k in keyof Augmentation | keyof Output]: k extends keyof Augmentation
-    //       ? Augmentation[k]["_output"]
-    //       : k extends keyof Output
-    //       ? Output[k]
-    //       : never;
-    //   },
-    //   NewInput extends {
-    //     [k in keyof Augmentation | keyof Input]: k extends keyof Augmentation
-    //       ? Augmentation[k]["_input"]
-    //       : k extends keyof Input
-    //       ? Input[k]
-    //       : never;
-    //   }
-    // >(
-    //   merging: Incoming
-    // ): ZodObject<
-    //   extendShape<T, ReturnType<Incoming["_def"]["shape"]>>,
-    //   Incoming["_def"]["unknownKeys"],
-    //   Incoming["_def"]["catchall"],
-    //   NewOutput,
-    //   NewInput
-    // > {
-    //   const merged: any = new ZodObject({
-    //     unknownKeys: merging._def.unknownKeys,
-    //     catchall: merging._def.catchall,
-    //     shape: () =>
-    //       objectUtil.mergeShapes(this._def.shape(), merging._def.shape()),
-    //     typeName: ZodFirstPartyTypeKind.ZodObject,
-    //   }) as any;
-    //   return merged;
-    // }
-    setKey(key, schema) {
-        return this.augment({ [key]: schema });
-    }
-    // merge<Incoming extends AnyZodObject>(
-    //   merging: Incoming
-    // ): //ZodObject<T & Incoming["_shape"], UnknownKeys, Catchall> = (merging) => {
-    // ZodObject<
-    //   extendShape<T, ReturnType<Incoming["_def"]["shape"]>>,
-    //   Incoming["_def"]["unknownKeys"],
-    //   Incoming["_def"]["catchall"]
-    // > {
-    //   // const mergedShape = objectUtil.mergeShapes(
-    //   //   this._def.shape(),
-    //   //   merging._def.shape()
-    //   // );
-    //   const merged: any = new ZodObject({
-    //     unknownKeys: merging._def.unknownKeys,
-    //     catchall: merging._def.catchall,
-    //     shape: () =>
-    //       objectUtil.mergeShapes(this._def.shape(), merging._def.shape()),
-    //     typeName: ZodFirstPartyTypeKind.ZodObject,
-    //   }) as any;
-    //   return merged;
-    // }
-    catchall(index) {
-        return new ZodObject({
-            ...this._def,
-            catchall: index,
-        });
-    }
-    pick(mask) {
-        const shape = {};
-        for (const key of util.objectKeys(mask)) {
-            if (mask[key] && this.shape[key]) {
-                shape[key] = this.shape[key];
-            }
-        }
-        return new ZodObject({
-            ...this._def,
-            shape: () => shape,
-        });
-    }
-    omit(mask) {
-        const shape = {};
-        for (const key of util.objectKeys(this.shape)) {
-            if (!mask[key]) {
-                shape[key] = this.shape[key];
-            }
-        }
-        return new ZodObject({
-            ...this._def,
-            shape: () => shape,
-        });
-    }
-    /**
-     * @deprecated
-     */
-    deepPartial() {
-        return deepPartialify(this);
-    }
-    partial(mask) {
-        const newShape = {};
-        for (const key of util.objectKeys(this.shape)) {
-            const fieldSchema = this.shape[key];
-            if (mask && !mask[key]) {
-                newShape[key] = fieldSchema;
-            }
-            else {
-                newShape[key] = fieldSchema.optional();
-            }
-        }
-        return new ZodObject({
-            ...this._def,
-            shape: () => newShape,
-        });
-    }
-    required(mask) {
-        const newShape = {};
-        for (const key of util.objectKeys(this.shape)) {
-            if (mask && !mask[key]) {
-                newShape[key] = this.shape[key];
-            }
-            else {
-                const fieldSchema = this.shape[key];
-                let newField = fieldSchema;
-                while (newField instanceof ZodOptional) {
-                    newField = newField._def.innerType;
-                }
-                newShape[key] = newField;
-            }
-        }
-        return new ZodObject({
-            ...this._def,
-            shape: () => newShape,
-        });
-    }
-    keyof() {
-        return createZodEnum(util.objectKeys(this.shape));
-    }
+    final.issues.push({
+        code: "invalid_union",
+        input: final.value,
+        inst,
+        errors: results.map((result) => result.issues.map((iss) => finalizeIssue(iss, ctx, config()))),
+    });
+    return final;
 }
-ZodObject.create = (shape, params) => {
-    return new ZodObject({
-        shape: () => shape,
-        unknownKeys: "strip",
-        catchall: ZodNever.create(),
-        typeName: ZodFirstPartyTypeKind.ZodObject,
-        ...processCreateParams(params),
-    });
-};
-ZodObject.strictCreate = (shape, params) => {
-    return new ZodObject({
-        shape: () => shape,
-        unknownKeys: "strict",
-        catchall: ZodNever.create(),
-        typeName: ZodFirstPartyTypeKind.ZodObject,
-        ...processCreateParams(params),
-    });
-};
-ZodObject.lazycreate = (shape, params) => {
-    return new ZodObject({
-        shape,
-        unknownKeys: "strip",
-        catchall: ZodNever.create(),
-        typeName: ZodFirstPartyTypeKind.ZodObject,
-        ...processCreateParams(params),
-    });
-};
-class ZodUnion extends ZodType {
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        const options = this._def.options;
-        function handleResults(results) {
-            // return first issue-free validation if it exists
-            for (const result of results) {
-                if (result.result.status === "valid") {
-                    return result.result;
-                }
-            }
-            for (const result of results) {
-                if (result.result.status === "dirty") {
-                    // add issues from dirty option
-                    ctx.common.issues.push(...result.ctx.common.issues);
-                    return result.result;
-                }
-            }
-            // return invalid
-            const unionErrors = results.map((result) => new ZodError(result.ctx.common.issues));
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_union,
-                unionErrors,
-            });
-            return parseUtil_INVALID;
+const $ZodUnion = /*@__PURE__*/ $constructor("$ZodUnion", (inst, def) => {
+    $ZodType.init(inst, def);
+    defineLazyInternal(inst, "optin", (zod) => zod.def.options.some((o) => o._zod.optin === "defaulted")
+        ? "defaulted"
+        : zod.def.options.some((o) => o._zod.optin !== undefined)
+            ? "optional"
+            : undefined);
+    defineLazyInternal(inst, "optout", (zod) => zod.def.options.some((o) => o._zod.optout === "optional") ? "optional" : undefined);
+    defineLazyInternal(inst, "values", (zod) => {
+        if (zod.def.options.every((o) => o._zod.values)) {
+            return new Set(zod.def.options.flatMap((option) => Array.from(option._zod.values)));
         }
-        if (ctx.common.async) {
-            return Promise.all(options.map(async (option) => {
-                const childCtx = {
-                    ...ctx,
-                    common: {
-                        ...ctx.common,
-                        issues: [],
-                    },
-                    parent: null,
-                };
-                return {
-                    result: await option._parseAsync({
-                        data: ctx.data,
-                        path: ctx.path,
-                        parent: childCtx,
-                    }),
-                    ctx: childCtx,
-                };
-            })).then(handleResults);
+        return undefined;
+    });
+    defineLazyInternal(inst, "pattern", (zod) => {
+        if (zod.def.options.every((o) => o._zod.pattern)) {
+            const patterns = zod.def.options.map((o) => o._zod.pattern);
+            return new RegExp(`^(${patterns.map((p) => cleanRegex(p.source)).join("|")})$`);
         }
-        else {
-            let dirty = undefined;
-            const issues = [];
-            for (const option of options) {
-                const childCtx = {
-                    ...ctx,
-                    common: {
-                        ...ctx.common,
-                        issues: [],
-                    },
-                    parent: null,
-                };
-                const result = option._parseSync({
-                    data: ctx.data,
-                    path: ctx.path,
-                    parent: childCtx,
-                });
-                if (result.status === "valid") {
+        return undefined;
+    });
+    const first = def.options.length === 1 ? def.options[0]._zod.run : null;
+    inst._zod.parse = (payload, ctx) => {
+        if (first) {
+            return first(payload, ctx);
+        }
+        let async = false;
+        const results = [];
+        for (const option of def.options) {
+            const result = option._zod.run({
+                value: payload.value,
+                issues: [],
+            }, ctx);
+            if (result instanceof Promise) {
+                results.push(result);
+                async = true;
+            }
+            else {
+                if (result.issues.length === 0)
                     return result;
-                }
-                else if (result.status === "dirty" && !dirty) {
-                    dirty = { result, ctx: childCtx };
-                }
-                if (childCtx.common.issues.length) {
-                    issues.push(childCtx.common.issues);
-                }
-            }
-            if (dirty) {
-                ctx.common.issues.push(...dirty.ctx.common.issues);
-                return dirty.result;
-            }
-            const unionErrors = issues.map((issues) => new ZodError(issues));
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_union,
-                unionErrors,
-            });
-            return parseUtil_INVALID;
-        }
-    }
-    get options() {
-        return this._def.options;
-    }
-}
-ZodUnion.create = (types, params) => {
-    return new ZodUnion({
-        options: types,
-        typeName: ZodFirstPartyTypeKind.ZodUnion,
-        ...processCreateParams(params),
-    });
-};
-/////////////////////////////////////////////////////
-/////////////////////////////////////////////////////
-//////////                                 //////////
-//////////      ZodDiscriminatedUnion      //////////
-//////////                                 //////////
-/////////////////////////////////////////////////////
-/////////////////////////////////////////////////////
-const getDiscriminator = (type) => {
-    if (type instanceof ZodLazy) {
-        return getDiscriminator(type.schema);
-    }
-    else if (type instanceof ZodEffects) {
-        return getDiscriminator(type.innerType());
-    }
-    else if (type instanceof ZodLiteral) {
-        return [type.value];
-    }
-    else if (type instanceof ZodEnum) {
-        return type.options;
-    }
-    else if (type instanceof ZodNativeEnum) {
-        // eslint-disable-next-line ban/ban
-        return util.objectValues(type.enum);
-    }
-    else if (type instanceof ZodDefault) {
-        return getDiscriminator(type._def.innerType);
-    }
-    else if (type instanceof ZodUndefined) {
-        return [undefined];
-    }
-    else if (type instanceof ZodNull) {
-        return [null];
-    }
-    else if (type instanceof ZodOptional) {
-        return [undefined, ...getDiscriminator(type.unwrap())];
-    }
-    else if (type instanceof ZodNullable) {
-        return [null, ...getDiscriminator(type.unwrap())];
-    }
-    else if (type instanceof ZodBranded) {
-        return getDiscriminator(type.unwrap());
-    }
-    else if (type instanceof ZodReadonly) {
-        return getDiscriminator(type.unwrap());
-    }
-    else if (type instanceof ZodCatch) {
-        return getDiscriminator(type._def.innerType);
-    }
-    else {
-        return [];
-    }
-};
-class ZodDiscriminatedUnion extends ZodType {
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.object) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.object,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const discriminator = this.discriminator;
-        const discriminatorValue = ctx.data[discriminator];
-        const option = this.optionsMap.get(discriminatorValue);
-        if (!option) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_union_discriminator,
-                options: Array.from(this.optionsMap.keys()),
-                path: [discriminator],
-            });
-            return parseUtil_INVALID;
-        }
-        if (ctx.common.async) {
-            return option._parseAsync({
-                data: ctx.data,
-                path: ctx.path,
-                parent: ctx,
-            });
-        }
-        else {
-            return option._parseSync({
-                data: ctx.data,
-                path: ctx.path,
-                parent: ctx,
-            });
-        }
-    }
-    get discriminator() {
-        return this._def.discriminator;
-    }
-    get options() {
-        return this._def.options;
-    }
-    get optionsMap() {
-        return this._def.optionsMap;
-    }
-    /**
-     * The constructor of the discriminated union schema. Its behaviour is very similar to that of the normal z.union() constructor.
-     * However, it only allows a union of objects, all of which need to share a discriminator property. This property must
-     * have a different value for each object in the union.
-     * @param discriminator the name of the discriminator property
-     * @param types an array of object schemas
-     * @param params
-     */
-    static create(discriminator, options, params) {
-        // Get all the valid discriminator values
-        const optionsMap = new Map();
-        // try {
-        for (const type of options) {
-            const discriminatorValues = getDiscriminator(type.shape[discriminator]);
-            if (!discriminatorValues.length) {
-                throw new Error(`A discriminator value for key \`${discriminator}\` could not be extracted from all schema options`);
-            }
-            for (const value of discriminatorValues) {
-                if (optionsMap.has(value)) {
-                    throw new Error(`Discriminator property ${String(discriminator)} has duplicate value ${String(value)}`);
-                }
-                optionsMap.set(value, type);
+                results.push(result);
             }
         }
-        return new ZodDiscriminatedUnion({
-            typeName: ZodFirstPartyTypeKind.ZodDiscriminatedUnion,
-            discriminator,
-            options,
-            optionsMap,
-            ...processCreateParams(params),
+        if (!async)
+            return handleUnionResults(results, payload, inst, ctx);
+        return Promise.all(results).then((results) => {
+            return handleUnionResults(results, payload, inst, ctx);
+        });
+    };
+});
+function handleExclusiveUnionResults(results, final, inst, ctx) {
+    const matches = [];
+    for (let i = 0; i < results.length; i++) {
+        if (results[i].issues.length === 0)
+            matches.push(i);
+    }
+    if (matches.length === 1) {
+        final.value = results[matches[0]].value;
+        return final;
+    }
+    if (matches.length === 0) {
+        // No matches - same as regular union
+        final.issues.push({
+            code: "invalid_union",
+            input: final.value,
+            inst,
+            errors: results.map((result) => result.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config()))),
         });
     }
+    else {
+        // Multiple matches - exclusive union failure
+        final.issues.push({
+            code: "invalid_union",
+            input: final.value,
+            inst,
+            errors: [],
+            inclusive: false,
+            matches,
+        });
+    }
+    return final;
 }
+const $ZodXor = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodXor", (inst, def) => {
+    $ZodUnion.init(inst, def);
+    def.inclusive = false;
+    const first = def.options.length === 1 ? def.options[0]._zod.run : null;
+    inst._zod.parse = (payload, ctx) => {
+        if (first) {
+            return first(payload, ctx);
+        }
+        let async = false;
+        const results = [];
+        for (const option of def.options) {
+            const result = option._zod.run({
+                value: payload.value,
+                issues: [],
+            }, ctx);
+            if (result instanceof Promise) {
+                results.push(result);
+                async = true;
+            }
+            else {
+                results.push(result);
+            }
+        }
+        if (!async)
+            return handleExclusiveUnionResults(results, payload, inst, ctx);
+        return Promise.all(results).then((results) => {
+            return handleExclusiveUnionResults(results, payload, inst, ctx);
+        });
+    };
+})));
+/** Returns the option whose discriminator claims `value`, or throws if ambiguous. */
+function getDiscriminatedOption(union, value) {
+    const internals = union._zod;
+    let map = internals.bag.optionsMap;
+    if (!map) {
+        map = discriminatorMap(internals.def);
+        internals.bag.optionsMap = map;
+    }
+    const option = map.get(value);
+    if (option === null)
+        throw new Error(`Ambiguous discriminator value "${String(value)}"`);
+    return option;
+}
+function discriminatorMap(def) {
+    const map = new Map();
+    for (const option of def.options) {
+        const values = option._zod.propValues?.[def.discriminator];
+        if (!values || values.size === 0)
+            throw new Error(`Invalid discriminated union option at index "${def.options.indexOf(option)}"`);
+        for (const value of values) {
+            if (map.has(value)) {
+                if (value !== undefined)
+                    throw new Error(`Duplicate discriminator value "${String(value)}"`);
+                // keep the collision marked so a later member cannot reclaim it
+                map.set(value, null);
+            }
+            else {
+                map.set(value, option);
+            }
+        }
+    }
+    return map;
+}
+const $ZodDiscriminatedUnion = 
+/*@__PURE__*/
+(/* unused pure expression or super */ null && (core.$constructor("$ZodDiscriminatedUnion", (inst, def) => {
+    def.inclusive = false;
+    $ZodUnion.init(inst, def);
+    const _super = inst._zod.parse;
+    util.defineLazyInternal(inst, "propValues", (zod) => {
+        const propValues = {};
+        let undefinedCount = 0;
+        for (const option of zod.def.options) {
+            const pv = option._zod.propValues;
+            if (!pv || Object.keys(pv).length === 0)
+                throw new Error(`Invalid discriminated union option at index "${zod.def.options.indexOf(option)}"`);
+            if (pv[zod.def.discriminator]?.has(undefined))
+                undefinedCount++;
+            for (const [k, v] of Object.entries(pv)) {
+                if (!Object.prototype.hasOwnProperty.call(propValues, k)) {
+                    util.assignProp(propValues, k, new Set());
+                }
+                for (const val of v) {
+                    propValues[k].add(val);
+                }
+            }
+        }
+        if (!zod.def.unionFallback && undefinedCount > 1)
+            propValues[zod.def.discriminator]?.delete(undefined);
+        return propValues;
+    });
+    // Checked now rather than in the lookup map below, so an option that lacks the discriminator fails at the `discriminatedUnion` call instead of on the first object parsed. Options whose shape cannot be enumerated without resolving it — pipes and lazies — are left to the map.
+    def.options.forEach((option, i) => {
+        const propShape = util.rawShape(option._zod.def);
+        if (propShape && !Object.prototype.hasOwnProperty.call(propShape, def.discriminator)) {
+            throw new Error(`Invalid discriminated union option at index "${i}"`);
+        }
+    });
+    const disc = util.cached(() => discriminatorMap(def));
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!util.isObject(input)) {
+            payload.issues.push({
+                code: "invalid_type",
+                expected: "object",
+                input,
+                inst,
+            });
+            return payload;
+        }
+        const value = input?.[def.discriminator];
+        const opt = disc.value.get(value);
+        // forward metadata cannot choose an encoder for an absent tag
+        if (opt && (value !== undefined || ctx.direction !== "backward")) {
+            return opt._zod.run(payload, ctx);
+        }
+        // Fall back to union matching when the fast discriminator path fails:
+        // - explicitly enabled via unionFallback, or
+        // - during backward direction (encode), since codec-based discriminators have different values in forward vs backward directions
+        if (def.unionFallback || ctx.direction === "backward") {
+            return _super(payload, ctx);
+        }
+        // no matching discriminator
+        payload.issues.push({
+            code: "invalid_union",
+            errors: [],
+            note: "No matching discriminator",
+            discriminator: def.discriminator,
+            options: Array.from(disc.value.keys()).filter((value) => disc.value.get(value) !== null),
+            input,
+            path: [def.discriminator],
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodIntersection = /*@__PURE__*/ $constructor("$ZodIntersection", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        const left = def.left._zod.run({ value: input, issues: [] }, ctx);
+        const right = def.right._zod.run({ value: input, issues: [] }, ctx);
+        const async = left instanceof Promise || right instanceof Promise;
+        if (async) {
+            return Promise.all([left, right]).then(([left, right]) => {
+                return handleIntersectionResults(payload, left, right);
+            });
+        }
+        return handleIntersectionResults(payload, left, right);
+    };
+});
 function mergeValues(a, b) {
-    const aType = getParsedType(a);
-    const bType = getParsedType(b);
+    // const aType = parse.t(a);
+    // const bType = parse.t(b);
     if (a === b) {
         return { valid: true, data: a };
     }
-    else if (aType === ZodParsedType.object && bType === ZodParsedType.object) {
-        const bKeys = util.objectKeys(b);
-        const sharedKeys = util.objectKeys(a).filter((key) => bKeys.indexOf(key) !== -1);
+    if (a instanceof Date && b instanceof Date && +a === +b) {
+        return { valid: true, data: a };
+    }
+    if (util_isPlainObject(a) && util_isPlainObject(b)) {
+        const bKeys = Object.keys(b);
+        const sharedKeys = Object.keys(a).filter((key) => bKeys.indexOf(key) !== -1);
         const newObj = { ...a, ...b };
+        if (Object.prototype.hasOwnProperty.call(newObj, "__proto__"))
+            delete newObj.__proto__;
         for (const key of sharedKeys) {
+            if (key === "__proto__")
+                continue;
             const sharedValue = mergeValues(a[key], b[key]);
             if (!sharedValue.valid) {
-                return { valid: false };
+                return {
+                    valid: false,
+                    mergeErrorPath: [key, ...sharedValue.mergeErrorPath],
+                };
             }
             newObj[key] = sharedValue.data;
         }
         return { valid: true, data: newObj };
     }
-    else if (aType === ZodParsedType.array && bType === ZodParsedType.array) {
+    if (Array.isArray(a) && Array.isArray(b)) {
         if (a.length !== b.length) {
-            return { valid: false };
+            return { valid: false, mergeErrorPath: [] };
         }
         const newArray = [];
         for (let index = 0; index < a.length; index++) {
@@ -60937,1179 +62507,6007 @@ function mergeValues(a, b) {
             const itemB = b[index];
             const sharedValue = mergeValues(itemA, itemB);
             if (!sharedValue.valid) {
-                return { valid: false };
+                return {
+                    valid: false,
+                    mergeErrorPath: [index, ...sharedValue.mergeErrorPath],
+                };
             }
             newArray.push(sharedValue.data);
         }
         return { valid: true, data: newArray };
     }
-    else if (aType === ZodParsedType.date && bType === ZodParsedType.date && +a === +b) {
-        return { valid: true, data: a };
+    return { valid: false, mergeErrorPath: [] };
+}
+function handleIntersectionResults(result, left, right) {
+    // Track which side(s) reject each key. A key rejection is reported only when BOTH sides reject it, so a key owned by one branch survives the other's key schema. strictObject reports these as unrecognized_keys; a record with an open key schema reports one invalid_key per key.
+    const unrecKeys = new Map();
+    let unrecIssue;
+    const keyIssues = new Map();
+    const collect = (iss, side) => {
+        let keys;
+        if (iss.code === "unrecognized_keys" && !iss.path?.length) {
+            unrecIssue ?? (unrecIssue = iss);
+            keys = iss.keys;
+        }
+        else if (iss.code === "invalid_key" && iss.origin === "record" && iss.path?.length === 1) {
+            const k = String(iss.path[0]);
+            if (!keyIssues.has(k))
+                keyIssues.set(k, iss);
+            keys = [k];
+        }
+        else {
+            return false;
+        }
+        for (const k of keys) {
+            if (!unrecKeys.has(k))
+                unrecKeys.set(k, {});
+            unrecKeys.get(k)[side] = true;
+        }
+        return true;
+    };
+    for (const iss of left.issues) {
+        if (!collect(iss, "l"))
+            result.issues.push(iss);
+    }
+    for (const iss of right.issues) {
+        if (!collect(iss, "r"))
+            result.issues.push(iss);
+    }
+    // Report only keys rejected by BOTH sides
+    const bothKeys = [...unrecKeys].filter(([, f]) => f.l && f.r).map(([k]) => k);
+    if (bothKeys.length) {
+        const aggregated = unrecIssue ? bothKeys.filter((k) => unrecIssue.keys.includes(k)) : [];
+        if (aggregated.length)
+            result.issues.push({ ...unrecIssue, keys: aggregated });
+        for (const k of bothKeys) {
+            if (!aggregated.includes(k) && keyIssues.has(k))
+                result.issues.push(keyIssues.get(k));
+        }
+    }
+    const merged = mergeValues(left.value, right.value);
+    if (!merged.valid) {
+        if (aborted(result))
+            return result;
+        throw new Error(`Unmergable intersection. Error path: ` + `${JSON.stringify(merged.mergeErrorPath)}`);
+    }
+    result.value = merged.data;
+    return result;
+}
+const $ZodTuple = /*@__PURE__*/ $constructor("$ZodTuple", (inst, def) => {
+    $ZodType.init(inst, def);
+    const items = def.items;
+    const memo = globalConfig.memoizer;
+    memo?.attach(inst);
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!Array.isArray(input)) {
+            payload.issues.push({
+                input,
+                inst,
+                expected: "tuple",
+                code: "invalid_type",
+            });
+            return payload;
+        }
+        payload.value = memo ? memo.alloc(inst, payload, [], ctx) : [];
+        const proms = [];
+        const optinStart = getTupleOptStart(items, "optin");
+        const optoutStart = getTupleOptStart(items, "optout");
+        if (!def.rest) {
+            if (input.length < optinStart) {
+                payload.issues.push({
+                    code: "too_small",
+                    minimum: optinStart,
+                    inclusive: true,
+                    input,
+                    inst,
+                    origin: "array",
+                });
+                return payload;
+            }
+            if (input.length > items.length) {
+                payload.issues.push({
+                    code: "too_big",
+                    maximum: items.length,
+                    inclusive: true,
+                    input,
+                    inst,
+                    origin: "array",
+                });
+            }
+        }
+        // Run every item in parallel, collecting results into an indexed array. The post-processing in `handleTupleResults` walks them in order so it can decide whether an absent optional-output error can truncate the tail or must be reported to preserve required output.
+        const itemResults = new Array(items.length);
+        // only tracked when there is a rest loop to skip
+        const abortEarly = def.rest ? ctx?.abortEarly : undefined;
+        let itemAborted = false;
+        for (let i = 0; i < items.length; i++) {
+            const r = items[i]._zod.run({ value: input[i], issues: [] }, ctx);
+            if (r instanceof Promise) {
+                proms.push(r.then((rr) => {
+                    itemResults[i] = rr;
+                }));
+            }
+            else {
+                itemResults[i] = r;
+                if (abortEarly && !itemAborted && r.issues.length)
+                    itemAborted = aborted(r);
+            }
+        }
+        // sound because rest is non-empty exactly when every fixed index is present, the one case handleTupleResults cannot discard an item's issues
+        if (def.rest && !itemAborted) {
+            let i = items.length - 1;
+            const rest = input.slice(items.length);
+            let seen = payload.issues.length;
+            for (const el of rest) {
+                if (abortEarly && payload.issues.length !== seen) {
+                    if (aborted(payload, seen))
+                        break;
+                    seen = payload.issues.length;
+                }
+                i++;
+                const result = def.rest._zod.run({ value: el, issues: [] }, ctx);
+                if (result instanceof Promise) {
+                    proms.push(result.then((r) => handleTupleResult(r, payload, i)));
+                }
+                else {
+                    handleTupleResult(result, payload, i);
+                }
+            }
+        }
+        if (proms.length) {
+            return Promise.all(proms).then(() => handleTupleResults(itemResults, payload, items, input, optoutStart));
+        }
+        return handleTupleResults(itemResults, payload, items, input, optoutStart);
+    };
+});
+function getTupleOptStart(items, key) {
+    for (let i = items.length - 1; i >= 0; i--) {
+        // optin is a three-rung ladder so any rung above `undefined` permits an absent slot; optout stays two-valued.
+        const omittable = key === "optin" ? items[i]._zod.optin !== undefined : items[i]._zod.optout === "optional";
+        if (!omittable)
+            return i + 1;
+    }
+    return 0;
+}
+function handleTupleResult(result, final, index) {
+    if (result.issues.length) {
+        final.issues.push(...prefixIssues(index, result.issues));
+    }
+    final.value[index] = result.value;
+}
+function handleTupleResults(itemResults, final, items, input, optoutStart) {
+    // Walk results in order. Mirror $ZodObject's swallow-on-absent-optional rule, but only after `optoutStart`: the first index where the output tuple tail can be absent.
+    for (let i = 0; i < items.length; i++) {
+        const r = itemResults[i];
+        const isPresent = i < input.length;
+        // The array analog of `handlePropertyResult`'s absent-key early return: the middle rung permits absence without supplying anything in its place, so the tail truncates here instead of materializing whatever the item made of `undefined`.
+        if (!isPresent && i >= optoutStart && items[i]._zod.optin === "optional") {
+            final.value.length = i;
+            break;
+        }
+        if (r.issues.length) {
+            if (!isPresent && i >= optoutStart) {
+                final.value.length = i;
+                break;
+            }
+            final.issues.push(...prefixIssues(i, r.issues));
+        }
+        final.value[i] = r.value;
+    }
+    // Drop trailing slots that produced `undefined` for absent input
+    // (the array analog of an absent optional key on an object). The
+    // `i >= input.length` floor is critical: an explicit `undefined`
+    // *inside* the input must be preserved even when the schema is
+    // optional-out (e.g. `z.string().or(z.undefined())` accepting an
+    // explicit undefined value).
+    for (let i = final.value.length - 1; i >= input.length; i--) {
+        if (items[i]._zod.optout === "optional" && final.value[i] === undefined) {
+            final.value.length = i;
+        }
+        else {
+            break;
+        }
+    }
+    return final;
+}
+const $ZodRecord = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodRecord", (inst, def) => {
+    $ZodType.init(inst, def);
+    const memo = core.globalConfig.memoizer;
+    memo?.attach(inst);
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!util.isPlainObject(input)) {
+            payload.issues.push({
+                expected: "record",
+                code: "invalid_type",
+                input,
+                inst,
+            });
+            return payload;
+        }
+        // no guard in either loop below: a record's invalid_key aborts but an enclosing intersection can reconcile it, so a stopped loop hides keys the sibling does not own and the intersection then rejects nothing
+        const proms = [];
+        const values = def.keyType._zod.values;
+        if (values && !def.partial) {
+            payload.value = memo ? memo.alloc(inst, payload, {}, ctx) : {};
+            const recordKeys = new Set();
+            for (const key of values) {
+                if (typeof key === "string" || typeof key === "number" || typeof key === "symbol") {
+                    recordKeys.add(typeof key === "number" ? key.toString() : key);
+                    // A declared __proto__ is stripped but is not an unrecognized key.
+                    if (key === "__proto__")
+                        continue;
+                    const keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
+                    if (keyResult instanceof Promise) {
+                        throw new Error("Async schemas not supported in object keys currently");
+                    }
+                    if (keyResult.issues.length) {
+                        payload.issues.push({
+                            code: "invalid_key",
+                            origin: "record",
+                            issues: keyResult.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())),
+                            input: key,
+                            path: [key],
+                            inst,
+                        });
+                        continue;
+                    }
+                    const outKey = keyResult.value;
+                    if (outKey === "__proto__")
+                        continue;
+                    const result = def.valueType._zod.run({ value: input[key], issues: [] }, ctx);
+                    if (result instanceof Promise) {
+                        proms.push(result.then((result) => {
+                            if (result.issues.length) {
+                                payload.issues.push(...util.prefixIssues(key, result.issues));
+                            }
+                            payload.value[outKey] = result.value;
+                        }));
+                    }
+                    else {
+                        if (result.issues.length) {
+                            payload.issues.push(...util.prefixIssues(key, result.issues));
+                        }
+                        payload.value[outKey] = result.value;
+                    }
+                }
+            }
+            let unrecognized;
+            for (const key in input) {
+                if (!recordKeys.has(key)) {
+                    if (def.mode === "loose") {
+                        // skip __proto__ so it can't replace the result prototype via the assignment setter on the plain {} we build into
+                        if (key === "__proto__")
+                            continue;
+                        payload.value[key] = input[key];
+                    }
+                    else {
+                        unrecognized = unrecognized ?? [];
+                        unrecognized.push(key);
+                    }
+                }
+            }
+            if (unrecognized && unrecognized.length > 0) {
+                payload.issues.push({
+                    code: "unrecognized_keys",
+                    input,
+                    inst,
+                    keys: unrecognized,
+                    continue: true,
+                });
+            }
+        }
+        else {
+            payload.value = memo ? memo.alloc(inst, payload, {}, ctx) : {};
+            // An enumerable key schema declares which keys the record owns, so a key outside the set is unrecognized. A non-enumerable one (regex, refine) is a constraint every key must satisfy, so a failing key is invalid. Only the former is reconcilable against the other side of an intersection.
+            let unrecognized;
+            // Reflect.ownKeys for Symbol-key support; filter non-enumerable to match z.object()
+            for (const key of Reflect.ownKeys(input)) {
+                if (key === "__proto__")
+                    continue;
+                if (!Object.prototype.propertyIsEnumerable.call(input, key))
+                    continue;
+                let keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
+                if (keyResult instanceof Promise) {
+                    throw new Error("Async schemas not supported in object keys currently");
+                }
+                // Numeric string fallback: if key is a numeric string and failed, retry with Number(key). This handles z.number(), z.literal([1, 2, 3]), and unions containing numeric literals
+                const checkNumericKey = typeof key === "string" && regexes.number.test(key) && keyResult.issues.length;
+                if (checkNumericKey) {
+                    const retryResult = def.keyType._zod.run({ value: Number(key), issues: [] }, ctx);
+                    if (retryResult instanceof Promise) {
+                        throw new Error("Async schemas not supported in object keys currently");
+                    }
+                    if (retryResult.issues.length === 0) {
+                        keyResult = retryResult;
+                    }
+                }
+                if (keyResult.issues.length) {
+                    if (def.mode === "loose") {
+                        // Pass through unchanged
+                        payload.value[key] = input[key];
+                    }
+                    else if (values) {
+                        unrecognized = unrecognized ?? [];
+                        unrecognized.push(key);
+                    }
+                    else {
+                        // Default "strict" behavior: error on invalid key
+                        payload.issues.push({
+                            code: "invalid_key",
+                            origin: "record",
+                            issues: keyResult.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())),
+                            input: key,
+                            path: [key],
+                            inst,
+                        });
+                    }
+                    continue;
+                }
+                // the guard above tests the raw input key, but the key schema can normalize an ordinary key into __proto__; re-check the key we actually write under
+                const outKey = keyResult.value;
+                if (outKey === "__proto__")
+                    continue;
+                const result = def.valueType._zod.run({ value: input[key], issues: [] }, ctx);
+                if (result instanceof Promise) {
+                    proms.push(result.then((result) => {
+                        if (result.issues.length) {
+                            payload.issues.push(...util.prefixIssues(key, result.issues));
+                        }
+                        payload.value[outKey] = result.value;
+                    }));
+                }
+                else {
+                    if (result.issues.length) {
+                        payload.issues.push(...util.prefixIssues(key, result.issues));
+                    }
+                    payload.value[outKey] = result.value;
+                }
+            }
+            if (unrecognized && unrecognized.length > 0) {
+                payload.issues.push({
+                    code: "unrecognized_keys",
+                    input,
+                    inst,
+                    keys: unrecognized,
+                    continue: true,
+                });
+            }
+        }
+        if (proms.length) {
+            return Promise.all(proms).then(() => payload);
+        }
+        return payload;
+    };
+})));
+const $ZodMap = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodMap", (inst, def) => {
+    $ZodType.init(inst, def);
+    const memo = core.globalConfig.memoizer;
+    memo?.attach(inst);
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!(input instanceof Map)) {
+            payload.issues.push({
+                expected: "map",
+                code: "invalid_type",
+                input,
+                inst,
+            });
+            return payload;
+        }
+        const proms = [];
+        payload.value = memo ? memo.alloc(inst, payload, new Map(), ctx) : new Map();
+        const abortEarly = ctx?.abortEarly;
+        let seen = payload.issues.length;
+        for (const [key, value] of input) {
+            if (abortEarly && payload.issues.length !== seen) {
+                if (util.aborted(payload, seen))
+                    break;
+                seen = payload.issues.length;
+            }
+            const keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
+            const valueResult = def.valueType._zod.run({ value: value, issues: [] }, ctx);
+            if (keyResult instanceof Promise || valueResult instanceof Promise) {
+                proms.push(Promise.all([keyResult, valueResult]).then(([keyResult, valueResult]) => {
+                    handleMapResult(keyResult, valueResult, payload, key, input, inst, ctx);
+                }));
+            }
+            else {
+                handleMapResult(keyResult, valueResult, payload, key, input, inst, ctx);
+            }
+        }
+        if (proms.length)
+            return Promise.all(proms).then(() => payload);
+        return payload;
+    };
+    capSize(inst, mapSize);
+})));
+function handleMapResult(keyResult, valueResult, final, key, input, inst, ctx) {
+    if (keyResult.issues.length) {
+        if (util.propertyKeyTypes.has(typeof key)) {
+            final.issues.push(...util.prefixIssues(key, keyResult.issues));
+        }
+        else {
+            final.issues.push({
+                code: "invalid_key",
+                origin: "map",
+                input,
+                inst,
+                issues: keyResult.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())),
+            });
+        }
+    }
+    if (valueResult.issues.length) {
+        if (util.propertyKeyTypes.has(typeof key)) {
+            final.issues.push(...util.prefixIssues(key, valueResult.issues));
+        }
+        else {
+            final.issues.push({
+                origin: "map",
+                code: "invalid_element",
+                input,
+                inst,
+                key: key,
+                issues: valueResult.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())),
+            });
+        }
+    }
+    final.value.set(keyResult.value, valueResult.value);
+}
+const $ZodSet = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodSet", (inst, def) => {
+    $ZodType.init(inst, def);
+    const memo = core.globalConfig.memoizer;
+    memo?.attach(inst);
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!(input instanceof Set)) {
+            payload.issues.push({
+                input,
+                inst,
+                expected: "set",
+                code: "invalid_type",
+            });
+            return payload;
+        }
+        const proms = [];
+        payload.value = memo ? memo.alloc(inst, payload, new Set(), ctx) : new Set();
+        const abortEarly = ctx?.abortEarly;
+        let seen = payload.issues.length;
+        for (const item of input) {
+            if (abortEarly && payload.issues.length !== seen) {
+                if (util.aborted(payload, seen))
+                    break;
+                seen = payload.issues.length;
+            }
+            const result = def.valueType._zod.run({ value: item, issues: [] }, ctx);
+            if (result instanceof Promise) {
+                proms.push(result.then((result) => handleSetResult(result, payload)));
+            }
+            else
+                handleSetResult(result, payload);
+        }
+        if (proms.length)
+            return Promise.all(proms).then(() => payload);
+        return payload;
+    };
+    capSize(inst, setSize);
+})));
+function handleSetResult(result, final) {
+    if (result.issues.length) {
+        final.issues.push(...result.issues);
+    }
+    final.value.add(result.value);
+}
+const $ZodEnum = /*@__PURE__*/ $constructor("$ZodEnum", (inst, def) => {
+    $ZodType.init(inst, def);
+    const values = getEnumValues(def.entries);
+    const valuesSet = new Set(values);
+    inst._zod.values = valuesSet;
+    defineLazyInternal(inst, "pattern", (zod) => {
+        const patternValues = getEnumValues(zod.def.entries).filter((k) => propertyKeyTypes.has(typeof k));
+        // unmatchable fallback, RE2-safe: an empty alternation would compile to /^()$/, which matches ""
+        return new RegExp(patternValues.length ? `^(${patternValues.map((o) => escapeRegex(o.toString())).join("|")})$` : "^[^\\s\\S]$");
+    });
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (valuesSet.has(input)) {
+            return payload;
+        }
+        payload.issues.push({
+            code: "invalid_value",
+            values,
+            input,
+            inst,
+        });
+        return payload;
+    };
+});
+const $ZodLiteral = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodLiteral", (inst, def) => {
+    $ZodType.init(inst, def);
+    const values = new Set(def.values);
+    inst._zod.values = values;
+    util.defineLazyInternal(inst, "pattern", (zod) => {
+        const vals = zod.def.values;
+        // unmatchable fallback, RE2-safe: an empty alternation would compile to /^()$/, which matches ""
+        return new RegExp(vals.length
+            ? `^(${vals
+                .map((o) => typeof o === "string" ? util.escapeRegex(o) : o ? util.escapeRegex(o.toString()) : String(o))
+                .join("|")})$`
+            : "^[^\\s\\S]$");
+    });
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (values.has(input)) {
+            return payload;
+        }
+        payload.issues.push({
+            code: "invalid_value",
+            values: def.values,
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodFile = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodFile", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        // @ts-ignore
+        if (input instanceof File)
+            return payload;
+        payload.issues.push({
+            expected: "file",
+            code: "invalid_type",
+            input,
+            inst,
+        });
+        return payload;
+    };
+})));
+const $ZodTransform = /*@__PURE__*/ $constructor("$ZodTransform", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.optin = "optional";
+    globalConfig.memoizer?.guard(inst);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            throw new $ZodEncodeError(inst.constructor.name);
+        }
+        const _out = def.transform(payload.value, payload);
+        if (ctx.async) {
+            const output = _out instanceof Promise ? _out : Promise.resolve(_out);
+            return output.then((output) => {
+                payload.value = output;
+                return payload;
+            });
+        }
+        if (_out instanceof Promise) {
+            throw new $ZodAsyncError();
+        }
+        payload.value = _out;
+        return payload;
+    };
+});
+function handleOptionalResult(payload, result) {
+    // A substituting schema that still failed has no usable answer; yield undefined. Its issues are simply dropped: it ran on a payload of its own, so there is no shared array to truncate and nothing of the caller's to lose with it.
+    payload.value = result.issues.length ? undefined : result.value;
+    return payload;
+}
+const $ZodOptional = /*@__PURE__*/ $constructor("$ZodOptional", (inst, def) => {
+    $ZodType.init(inst, def);
+    // .optional() propagates absence rather than substituting for it, so a defaulted inner keeps its rung.
+    defineLazyInternal(inst, "optin", (zod) => zod.def.innerType._zod.optin === "defaulted" ? "defaulted" : "optional");
+    inst._zod.optout = "optional";
+    defineLazyInternal(inst, "values", (zod) => {
+        const values = zod.def.innerType._zod.values;
+        return values ? new Set([...values, undefined]) : undefined;
+    });
+    defineLazyInternal(inst, "pattern", (zod) => {
+        const pattern = zod.def.innerType._zod.pattern;
+        return pattern ? new RegExp(`^(${cleanRegex(pattern.source)})?$`) : undefined;
+    });
+    inst._zod.parse = (payload, ctx) => {
+        if (payload.value === undefined) {
+            // Only the top rung substitutes a value for absence; everything else leaves it intact, which is what .optional() means.
+            if (def.innerType._zod.optin !== "defaulted")
+                return payload;
+            // Its own payload, for the same reason $ZodCatch gets one: a pipe forwards an unrecognized key through the caller's issues array, and this must not read that as the substituting schema failing and drop it.
+            const result = def.innerType._zod.run({ value: payload.value, issues: [] }, ctx);
+            if (result instanceof Promise)
+                return result.then((result) => handleOptionalResult(payload, result));
+            return handleOptionalResult(payload, result);
+        }
+        return def.innerType._zod.run(payload, ctx);
+    };
+});
+const $ZodExactOptional = /*@__PURE__*/ $constructor("$ZodExactOptional", (inst, def) => {
+    // Call parent init - inherits optin/optout = "optional"
+    $ZodOptional.init(inst, def);
+    // Override values/pattern to NOT add undefined
+    defineLazyInternal(inst, "values", (zod) => zod.def.innerType._zod.values);
+    defineLazyInternal(inst, "pattern", (zod) => zod.def.innerType._zod.pattern);
+    // Override parse to just delegate (no undefined handling)
+    inst._zod.parse = (payload, ctx) => {
+        return def.innerType._zod.run(payload, ctx);
+    };
+});
+const $ZodNullable = /*@__PURE__*/ $constructor("$ZodNullable", (inst, def) => {
+    $ZodType.init(inst, def);
+    defineLazyInternal(inst, "optin", (zod) => zod.def.innerType._zod.optin);
+    defineLazyInternal(inst, "optout", (zod) => zod.def.innerType._zod.optout);
+    defineLazyInternal(inst, "pattern", (zod) => {
+        const pattern = zod.def.innerType._zod.pattern;
+        return pattern ? new RegExp(`^(${cleanRegex(pattern.source)}|null)$`) : undefined;
+    });
+    defineLazyInternal(inst, "values", (zod) => {
+        return zod.def.innerType._zod.values ? new Set([...zod.def.innerType._zod.values, null]) : undefined;
+    });
+    inst._zod.parse = (payload, ctx) => {
+        // Forward direction (decode): allow null to pass through
+        if (payload.value === null)
+            return payload;
+        return def.innerType._zod.run(payload, ctx);
+    };
+});
+const $ZodDefault = /*@__PURE__*/ $constructor("$ZodDefault", (inst, def) => {
+    $ZodType.init(inst, def);
+    // inst._zod.qin = "true";
+    inst._zod.optin = "defaulted";
+    defineLazyInternal(inst, "values", (zod) => zod.def.innerType._zod.values);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            return def.innerType._zod.run(payload, ctx);
+        }
+        // Forward direction (decode): apply defaults for undefined input
+        if (payload.value === undefined) {
+            payload.value = def.defaultValue;
+            /**
+             * $ZodDefault returns the default value immediately in forward direction.
+             * It doesn't pass the default value into the validator ("prefault"). There's no reason to pass the default value through validation. The validity of the default is enforced by TypeScript statically. Otherwise, it's the responsibility of the user to ensure the default is valid. In the case of pipes with divergent in/out types, you can specify the default on the `in` schema of your ZodPipe to set a "prefault" for the pipe.   */
+            return payload;
+        }
+        // Forward direction: continue with default handling
+        const result = def.innerType._zod.run(payload, ctx);
+        if (result instanceof Promise) {
+            return result.then((result) => handleDefaultResult(result, def));
+        }
+        return handleDefaultResult(result, def);
+    };
+});
+function handleDefaultResult(payload, def) {
+    if (payload.value === undefined) {
+        payload.value = def.defaultValue;
+    }
+    return payload;
+}
+const $ZodPrefault = /*@__PURE__*/ $constructor("$ZodPrefault", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.optin = "defaulted";
+    defineLazyInternal(inst, "values", (zod) => zod.def.innerType._zod.values);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            return def.innerType._zod.run(payload, ctx);
+        }
+        // Forward direction (decode): apply prefault for undefined input
+        if (payload.value === undefined) {
+            payload.value = def.defaultValue;
+        }
+        return def.innerType._zod.run(payload, ctx);
+    };
+});
+const $ZodNonOptional = /*@__PURE__*/ $constructor("$ZodNonOptional", (inst, def) => {
+    $ZodType.init(inst, def);
+    defineLazyInternal(inst, "values", (zod) => {
+        const v = zod.def.innerType._zod.values;
+        return v ? new Set([...v].filter((x) => x !== undefined)) : undefined;
+    });
+    inst._zod.parse = (payload, ctx) => {
+        const result = def.innerType._zod.run(payload, ctx);
+        if (result instanceof Promise) {
+            return result.then((result) => handleNonOptionalResult(result, inst));
+        }
+        return handleNonOptionalResult(result, inst);
+    };
+});
+function handleNonOptionalResult(payload, inst) {
+    if (!payload.issues.length && payload.value === undefined) {
+        payload.issues.push({
+            code: "invalid_type",
+            expected: "nonoptional",
+            input: payload.value,
+            inst,
+        });
+    }
+    return payload;
+}
+const $ZodSuccess = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodSuccess", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            throw new core.$ZodEncodeError("ZodSuccess");
+        }
+        const result = def.innerType._zod.run(payload, ctx);
+        if (result instanceof Promise) {
+            return result.then((result) => {
+                payload.value = result.issues.length === 0;
+                return payload;
+            });
+        }
+        payload.value = result.issues.length === 0;
+        return payload;
+    };
+})));
+function handleCatchResult(payload, result, def, ctx) {
+    if (!result.issues.length) {
+        payload.value = result.value;
+        // The value carries up, so the flag describing it has to carry with it: a back-edge into a node still being parsed must not be frozen by an enclosing readonly, and its checks belong to the node itself. Guarded so the ordinary case adds no own property.
+        if (result.memo)
+            payload.memo = true;
+        return payload;
+    }
+    // Spread the inner's own payload, not ours: `value` has to stay the input the catch was handed, and the inner ran on a payload of its own so its issues are already private to this call.
+    payload.value = def.catchValue({
+        ...result,
+        value: payload.value,
+        error: {
+            issues: result.issues.map((iss) => finalizeIssue(iss, ctx, config())),
+        },
+        input: payload.value,
+    });
+    return payload;
+}
+const $ZodCatch = /*@__PURE__*/ $constructor("$ZodCatch", (inst, def) => {
+    $ZodType.init(inst, def);
+    defineLazyInternal(inst, "optin", (zod) => zod.def.innerType._zod.optin === "defaulted" ? "defaulted" : "optional");
+    defineLazyInternal(inst, "optout", (zod) => zod.def.innerType._zod.optout);
+    defineLazyInternal(inst, "values", (zod) => zod.def.innerType._zod.values);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            return def.innerType._zod.run(payload, ctx);
+        }
+        // Forward direction (decode): apply catch logic
+        const result = def.innerType._zod.run({ value: payload.value, issues: [] }, ctx);
+        if (result instanceof Promise) {
+            return result.then((result) => handleCatchResult(payload, result, def, ctx));
+        }
+        return handleCatchResult(payload, result, def, ctx);
+    };
+});
+const $ZodNaN = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodNaN", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _ctx) => {
+        if (typeof payload.value !== "number" || !Number.isNaN(payload.value)) {
+            payload.issues.push({
+                input: payload.value,
+                inst,
+                expected: "nan",
+                code: "invalid_type",
+            });
+            return payload;
+        }
+        return payload;
+    };
+})));
+const $ZodPipe = /*@__PURE__*/ $constructor("$ZodPipe", (inst, def) => {
+    $ZodType.init(inst, def);
+    defineLazyInternal(inst, "values", (zod) => zod.def.in._zod.values);
+    defineLazyInternal(inst, "optin", (zod) => zod.def.in._zod.optin);
+    defineLazyInternal(inst, "optout", (zod) => zod.def.out._zod.optout);
+    defineLazyInternal(inst, "propValues", (zod) => zod.def.in._zod.propValues);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            const right = def.out._zod.run(payload, ctx);
+            if (right instanceof Promise) {
+                return right.then((right) => handlePipeResult(right, def.in, ctx));
+            }
+            return handlePipeResult(right, def.in, ctx);
+        }
+        const left = def.in._zod.run(payload, ctx);
+        if (left instanceof Promise) {
+            return left.then((left) => handlePipeResult(left, def.out, ctx));
+        }
+        return handlePipeResult(left, def.out, ctx);
+    };
+});
+function handlePipeResult(left, next, ctx) {
+    // Any issue stops the pipe, so a failing refinement never feeds its transform. An unrecognized key is the exception: it describes the input's extra properties, not the value being piped, and an enclosing intersection may yet reconcile it.
+    if (left.issues.some((iss) => iss.code !== "unrecognized_keys")) {
+        // prevent further checks
+        left.aborted = true;
+        return left;
+    }
+    return next._zod.run({ value: left.value, issues: left.issues }, ctx);
+}
+const $ZodCodec = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodCodec", (inst, def) => {
+    $ZodType.init(inst, def);
+    util.defineLazyInternal(inst, "values", (zod) => zod.def.in._zod.values);
+    util.defineLazyInternal(inst, "optin", (zod) => zod.def.in._zod.optin);
+    util.defineLazyInternal(inst, "optout", (zod) => zod.def.out._zod.optout);
+    util.defineLazyInternal(inst, "propValues", (zod) => zod.def.in._zod.propValues);
+    inst._zod.parse = (payload, ctx) => {
+        const direction = ctx.direction || "forward";
+        if (direction === "forward") {
+            const left = def.in._zod.run(payload, ctx);
+            if (left instanceof Promise) {
+                return left.then((left) => handleCodecAResult(left, def, ctx));
+            }
+            return handleCodecAResult(left, def, ctx);
+        }
+        else {
+            const right = def.out._zod.run(payload, ctx);
+            if (right instanceof Promise) {
+                return right.then((right) => handleCodecAResult(right, def, ctx));
+            }
+            return handleCodecAResult(right, def, ctx);
+        }
+    };
+})));
+function handleCodecAResult(result, def, ctx) {
+    if (result.issues.length) {
+        // prevent further checks
+        result.aborted = true;
+        return result;
+    }
+    const direction = ctx.direction || "forward";
+    if (direction === "forward") {
+        const transformed = def.transform(result.value, result);
+        if (transformed instanceof Promise) {
+            return transformed.then((value) => handleCodecTxResult(result, value, def.out, ctx));
+        }
+        return handleCodecTxResult(result, transformed, def.out, ctx);
     }
     else {
-        return { valid: false };
+        const transformed = def.reverseTransform(result.value, result);
+        if (transformed instanceof Promise) {
+            return transformed.then((value) => handleCodecTxResult(result, value, def.in, ctx));
+        }
+        return handleCodecTxResult(result, transformed, def.in, ctx);
     }
 }
-class ZodIntersection extends ZodType {
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        const handleParsed = (parsedLeft, parsedRight) => {
-            if (isAborted(parsedLeft) || isAborted(parsedRight)) {
-                return parseUtil_INVALID;
+function handleCodecTxResult(left, value, nextSchema, ctx) {
+    // Check if transform added any issues
+    if (left.issues.length) {
+        left.aborted = true;
+        return left;
+    }
+    return nextSchema._zod.run({ value, issues: left.issues }, ctx);
+}
+const $ZodPreprocess = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodPreprocess", (inst, def) => {
+    $ZodPipe.init(inst, def);
+})));
+const $ZodReadonly = /*@__PURE__*/ $constructor("$ZodReadonly", (inst, def) => {
+    $ZodType.init(inst, def);
+    defineLazyInternal(inst, "propValues", (zod) => zod.def.innerType._zod.propValues);
+    defineLazyInternal(inst, "values", (zod) => zod.def.innerType._zod.values);
+    defineLazyInternal(inst, "optin", (zod) => zod.def.innerType?._zod?.optin);
+    defineLazyInternal(inst, "optout", (zod) => zod.def.innerType?._zod?.optout);
+    inst._zod.parse = (payload, ctx) => {
+        if (ctx.direction === "backward") {
+            return def.innerType._zod.run(payload, ctx);
+        }
+        const result = def.innerType._zod.run(payload, ctx);
+        if (result instanceof Promise) {
+            return result.then(handleReadonlyResult);
+        }
+        return handleReadonlyResult(result);
+    };
+});
+function handleReadonlyResult(payload) {
+    // A repeat visit hands back a node that is still being built; freezing it here would make the rest of its keys fail to assign.
+    if (!payload.memo)
+        payload.value = Object.freeze(payload.value);
+    return payload;
+}
+// a leaf's pattern source with its own checks folded in: the last pattern-carrying check wins, else length bounds narrow the catch-all, else an integer format narrows the number form. the fold lives here instead of on `_zod.pattern` so a bundle without template literals never pays for it
+function leafPattern(schema) {
+    const def = schema._zod.def;
+    let pattern = def.pattern;
+    let isInt = !!def.format?.includes("int");
+    let minimum;
+    let maximum;
+    for (const ch of def.checks ?? []) {
+        const d = ch._zod.def;
+        if (d.pattern)
+            pattern = d.pattern;
+        isInt || (isInt = !!d.format?.includes("int"));
+        const lo = d.minimum ?? d.length;
+        const hi = d.maximum ?? d.length;
+        if (lo !== undefined && (minimum === undefined || lo > minimum))
+            minimum = lo;
+        if (hi !== undefined && (maximum === undefined || hi < maximum))
+            maximum = hi;
+    }
+    if (pattern)
+        return pattern.source;
+    // an empty range matches nothing at runtime, and `{8,5}` is not a legal quantifier
+    if (minimum !== undefined && maximum !== undefined && minimum > maximum)
+        return "(?!)";
+    if (minimum !== undefined || maximum !== undefined)
+        return regexes.string({ minimum, maximum }).source;
+    const own = schema._zod.pattern;
+    return (isInt && own === regexes.number ? regexes.integer : own)?.source;
+}
+// a part's pattern source. a wrapper's pattern embeds its inner pattern's source verbatim, so the folded form is substituted in place without knowing the wrapper's own composition; a union's options are joined the way the union builds its own pattern
+function partPattern(schema) {
+    const def = schema._zod.def;
+    const own = schema._zod.pattern?.source;
+    // lazy resolves its inner on the internals, not the def
+    const inner = def.innerType ?? schema._zod.innerType;
+    if (inner) {
+        const before = inner._zod.pattern?.source;
+        const after = partPattern(inner);
+        if (own && before && after && after !== before) {
+            return own.replace(util.cleanRegex(before), () => util.cleanRegex(after));
+        }
+        return own;
+    }
+    if (def.options) {
+        const sources = def.options.map(partPattern);
+        if (sources.every(Boolean))
+            return `^(${sources.map((s) => util.cleanRegex(s)).join("|")})$`;
+    }
+    return leafPattern(schema);
+}
+const $ZodTemplateLiteral = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodTemplateLiteral", (inst, def) => {
+    $ZodType.init(inst, def);
+    const regexParts = [];
+    for (const part of def.parts) {
+        if (typeof part === "object" && part !== null) {
+            // is Zod schema
+            const source = partPattern(part);
+            if (!source) {
+                throw new Error(`Invalid template literal part, no pattern found: ${[...part._zod.traits].shift()}`);
             }
-            const merged = mergeValues(parsedLeft.value, parsedRight.value);
-            if (!merged.valid) {
-                addIssueToContext(ctx, {
-                    code: ZodIssueCode.invalid_intersection_types,
-                });
-                return parseUtil_INVALID;
+            regexParts.push(util.cleanRegex(source));
+        }
+        else if (part === null || util.primitiveTypes.has(typeof part)) {
+            regexParts.push(util.escapeRegex(`${part}`));
+        }
+        else {
+            throw new Error(`Invalid template literal part: ${part}`);
+        }
+    }
+    inst._zod.pattern = new RegExp(`^${regexParts.join("")}$`);
+    inst._zod.parse = (payload, _ctx) => {
+        if (typeof payload.value !== "string") {
+            payload.issues.push({
+                input: payload.value,
+                inst,
+                expected: "string",
+                code: "invalid_type",
+            });
+            return payload;
+        }
+        inst._zod.pattern.lastIndex = 0;
+        if (!inst._zod.pattern.test(payload.value)) {
+            payload.issues.push({
+                input: payload.value,
+                inst,
+                code: "invalid_format",
+                format: def.format ?? "template_literal",
+                pattern: inst._zod.pattern.source,
+            });
+            return payload;
+        }
+        return payload;
+    };
+})));
+const $ZodFunction = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodFunction", (inst, def) => {
+    $ZodType.init(inst, def);
+    // Defined, not assigned: the classic prototype exposes `_def` as a getter with no setter.
+    Object.defineProperty(inst, "_def", { value: def });
+    inst._zod.def = def;
+    inst.implement = (func) => {
+        if (typeof func !== "function") {
+            throw new Error("implement() must be called with a function");
+        }
+        // Defined inline so the closure stays anonymous: binding it to a `const` first names it, which costs 256 bytes per implemented function.
+        return Object.defineProperty(function (...args) {
+            const parsedArgs = inst._def.input ? parse(inst._def.input, args) : args;
+            const result = Reflect.apply(func, this, parsedArgs);
+            if (inst._def.output) {
+                return parse(inst._def.output, result);
             }
-            if (isDirty(parsedLeft) || isDirty(parsedRight)) {
-                status.dirty();
+            return result;
+        }, "_zod", { value: inst._zod, enumerable: false });
+    };
+    inst.implementAsync = (func) => {
+        if (typeof func !== "function") {
+            throw new Error("implementAsync() must be called with a function");
+        }
+        return Object.defineProperty(async function (...args) {
+            const parsedArgs = inst._def.input ? await parseAsync(inst._def.input, args) : args;
+            const result = await Reflect.apply(func, this, parsedArgs);
+            if (inst._def.output) {
+                return await parseAsync(inst._def.output, result);
             }
-            return { status: status.value, value: merged.data };
-        };
-        if (ctx.common.async) {
-            return Promise.all([
-                this._def.left._parseAsync({
-                    data: ctx.data,
-                    path: ctx.path,
-                    parent: ctx,
+            return result;
+        }, "_zod", { value: inst._zod, enumerable: false });
+    };
+    inst._zod.parse = (payload, _ctx) => {
+        if (typeof payload.value !== "function") {
+            payload.issues.push({
+                code: "invalid_type",
+                expected: "function",
+                input: payload.value,
+                inst,
+            });
+            return payload;
+        }
+        // Check if output is a promise type to determine if we should use async implementation
+        const hasPromiseOutput = inst._def.output && inst._def.output._zod.def.type === "promise";
+        if (hasPromiseOutput) {
+            payload.value = inst.implementAsync(payload.value);
+        }
+        else {
+            payload.value = inst.implement(payload.value);
+        }
+        return payload;
+    };
+    inst.input = (...args) => {
+        const F = inst.constructor;
+        if (Array.isArray(args[0])) {
+            return new F({
+                type: "function",
+                input: new $ZodTuple({
+                    type: "tuple",
+                    items: args[0],
+                    rest: args[1],
                 }),
-                this._def.right._parseAsync({
-                    data: ctx.data,
-                    path: ctx.path,
-                    parent: ctx,
-                }),
-            ]).then(([left, right]) => handleParsed(left, right));
+                output: inst._def.output,
+            });
         }
-        else {
-            return handleParsed(this._def.left._parseSync({
-                data: ctx.data,
-                path: ctx.path,
-                parent: ctx,
-            }), this._def.right._parseSync({
-                data: ctx.data,
-                path: ctx.path,
-                parent: ctx,
-            }));
-        }
-    }
-}
-ZodIntersection.create = (left, right, params) => {
-    return new ZodIntersection({
-        left: left,
-        right: right,
-        typeName: ZodFirstPartyTypeKind.ZodIntersection,
-        ...processCreateParams(params),
+        return new F({
+            type: "function",
+            input: args[0],
+            output: inst._def.output,
+        });
+    };
+    inst.output = (output) => {
+        const F = inst.constructor;
+        return new F({
+            type: "function",
+            input: inst._def.input,
+            output,
+        });
+    };
+    return inst;
+})));
+const $ZodPromise = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodPromise", (inst, def) => {
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, ctx) => {
+        return Promise.resolve(payload.value).then((inner) => def.innerType._zod.run({ value: inner, issues: [] }, ctx));
+    };
+})));
+const $ZodLazy = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("$ZodLazy", (inst, def) => {
+    $ZodType.init(inst, def);
+    // Cache the resolved inner type on the shared `def` so all clones of this lazy (e.g. via `.describe()`/`.meta()`) share the same inner instance, preserving identity for cycle detection on recursive schemas.
+    util.defineLazy(inst._zod, "innerType", () => {
+        const d = def;
+        if (!d._cachedInner)
+            d._cachedInner = def.getter();
+        return d._cachedInner;
     });
-};
-// type ZodTupleItems = [ZodTypeAny, ...ZodTypeAny[]];
-class ZodTuple extends ZodType {
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.array) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.array,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
+    util.defineLazyInternal(inst, "pattern", (zod) => zod.innerType?._zod?.pattern);
+    util.defineLazyInternal(inst, "propValues", (zod) => zod.innerType?._zod?.propValues);
+    util.defineLazyInternal(inst, "optin", (zod) => zod.innerType?._zod?.optin ?? undefined);
+    util.defineLazyInternal(inst, "optout", (zod) => zod.innerType?._zod?.optout ?? undefined);
+    inst._zod.parse = (payload, ctx) => {
+        const inner = inst._zod.innerType;
+        return inner._zod.run(payload, ctx);
+    };
+})));
+const $ZodCustom = /*@__PURE__*/ $constructor("$ZodCustom", (inst, def) => {
+    $ZodCheck.init(inst, def);
+    $ZodType.init(inst, def);
+    inst._zod.parse = (payload, _) => {
+        return payload;
+    };
+    inst._zod.check = (payload) => {
+        const input = payload.value;
+        const r = def.fn(input);
+        if (r instanceof Promise) {
+            return r.then((r) => handleRefineResult(r, payload, input, inst));
         }
-        if (ctx.data.length < this._def.items.length) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.too_small,
-                minimum: this._def.items.length,
-                inclusive: true,
-                exact: false,
-                type: "array",
-            });
-            return parseUtil_INVALID;
-        }
-        const rest = this._def.rest;
-        if (!rest && ctx.data.length > this._def.items.length) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.too_big,
-                maximum: this._def.items.length,
-                inclusive: true,
-                exact: false,
-                type: "array",
-            });
-            status.dirty();
-        }
-        const items = [...ctx.data]
-            .map((item, itemIndex) => {
-            const schema = this._def.items[itemIndex] || this._def.rest;
-            if (!schema)
-                return null;
-            return schema._parse(new ParseInputLazyPath(ctx, item, ctx.path, itemIndex));
-        })
-            .filter((x) => !!x); // filter nulls
-        if (ctx.common.async) {
-            return Promise.all(items).then((results) => {
-                return ParseStatus.mergeArray(status, results);
-            });
-        }
-        else {
-            return ParseStatus.mergeArray(status, items);
-        }
-    }
-    get items() {
-        return this._def.items;
-    }
-    rest(rest) {
-        return new ZodTuple({
-            ...this._def,
-            rest,
-        });
-    }
-}
-ZodTuple.create = (schemas, params) => {
-    if (!Array.isArray(schemas)) {
-        throw new Error("You must pass an array of schemas to z.tuple([ ... ])");
-    }
-    return new ZodTuple({
-        items: schemas,
-        typeName: ZodFirstPartyTypeKind.ZodTuple,
-        rest: null,
-        ...processCreateParams(params),
-    });
-};
-class ZodRecord extends ZodType {
-    get keySchema() {
-        return this._def.keyType;
-    }
-    get valueSchema() {
-        return this._def.valueType;
-    }
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.object) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.object,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const pairs = [];
-        const keyType = this._def.keyType;
-        const valueType = this._def.valueType;
-        for (const key in ctx.data) {
-            pairs.push({
-                key: keyType._parse(new ParseInputLazyPath(ctx, key, ctx.path, key)),
-                value: valueType._parse(new ParseInputLazyPath(ctx, ctx.data[key], ctx.path, key)),
-                alwaysSet: key in ctx.data,
-            });
-        }
-        if (ctx.common.async) {
-            return ParseStatus.mergeObjectAsync(status, pairs);
-        }
-        else {
-            return ParseStatus.mergeObjectSync(status, pairs);
-        }
-    }
-    get element() {
-        return this._def.valueType;
-    }
-    static create(first, second, third) {
-        if (second instanceof ZodType) {
-            return new ZodRecord({
-                keyType: first,
-                valueType: second,
-                typeName: ZodFirstPartyTypeKind.ZodRecord,
-                ...processCreateParams(third),
-            });
-        }
-        return new ZodRecord({
-            keyType: ZodString.create(),
-            valueType: first,
-            typeName: ZodFirstPartyTypeKind.ZodRecord,
-            ...processCreateParams(second),
-        });
-    }
-}
-class ZodMap extends ZodType {
-    get keySchema() {
-        return this._def.keyType;
-    }
-    get valueSchema() {
-        return this._def.valueType;
-    }
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.map) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.map,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const keyType = this._def.keyType;
-        const valueType = this._def.valueType;
-        const pairs = [...ctx.data.entries()].map(([key, value], index) => {
-            return {
-                key: keyType._parse(new ParseInputLazyPath(ctx, key, ctx.path, [index, "key"])),
-                value: valueType._parse(new ParseInputLazyPath(ctx, value, ctx.path, [index, "value"])),
-            };
-        });
-        if (ctx.common.async) {
-            const finalMap = new Map();
-            return Promise.resolve().then(async () => {
-                for (const pair of pairs) {
-                    const key = await pair.key;
-                    const value = await pair.value;
-                    if (key.status === "aborted" || value.status === "aborted") {
-                        return parseUtil_INVALID;
-                    }
-                    if (key.status === "dirty" || value.status === "dirty") {
-                        status.dirty();
-                    }
-                    finalMap.set(key.value, value.value);
-                }
-                return { status: status.value, value: finalMap };
-            });
-        }
-        else {
-            const finalMap = new Map();
-            for (const pair of pairs) {
-                const key = pair.key;
-                const value = pair.value;
-                if (key.status === "aborted" || value.status === "aborted") {
-                    return parseUtil_INVALID;
-                }
-                if (key.status === "dirty" || value.status === "dirty") {
-                    status.dirty();
-                }
-                finalMap.set(key.value, value.value);
-            }
-            return { status: status.value, value: finalMap };
-        }
-    }
-}
-ZodMap.create = (keyType, valueType, params) => {
-    return new ZodMap({
-        valueType,
-        keyType,
-        typeName: ZodFirstPartyTypeKind.ZodMap,
-        ...processCreateParams(params),
-    });
-};
-class ZodSet extends ZodType {
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.set) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.set,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const def = this._def;
-        if (def.minSize !== null) {
-            if (ctx.data.size < def.minSize.value) {
-                addIssueToContext(ctx, {
-                    code: ZodIssueCode.too_small,
-                    minimum: def.minSize.value,
-                    type: "set",
-                    inclusive: true,
-                    exact: false,
-                    message: def.minSize.message,
-                });
-                status.dirty();
-            }
-        }
-        if (def.maxSize !== null) {
-            if (ctx.data.size > def.maxSize.value) {
-                addIssueToContext(ctx, {
-                    code: ZodIssueCode.too_big,
-                    maximum: def.maxSize.value,
-                    type: "set",
-                    inclusive: true,
-                    exact: false,
-                    message: def.maxSize.message,
-                });
-                status.dirty();
-            }
-        }
-        const valueType = this._def.valueType;
-        function finalizeSet(elements) {
-            const parsedSet = new Set();
-            for (const element of elements) {
-                if (element.status === "aborted")
-                    return parseUtil_INVALID;
-                if (element.status === "dirty")
-                    status.dirty();
-                parsedSet.add(element.value);
-            }
-            return { status: status.value, value: parsedSet };
-        }
-        const elements = [...ctx.data.values()].map((item, i) => valueType._parse(new ParseInputLazyPath(ctx, item, ctx.path, i)));
-        if (ctx.common.async) {
-            return Promise.all(elements).then((elements) => finalizeSet(elements));
-        }
-        else {
-            return finalizeSet(elements);
-        }
-    }
-    min(minSize, message) {
-        return new ZodSet({
-            ...this._def,
-            minSize: { value: minSize, message: errorUtil.toString(message) },
-        });
-    }
-    max(maxSize, message) {
-        return new ZodSet({
-            ...this._def,
-            maxSize: { value: maxSize, message: errorUtil.toString(message) },
-        });
-    }
-    size(size, message) {
-        return this.min(size, message).max(size, message);
-    }
-    nonempty(message) {
-        return this.min(1, message);
-    }
-}
-ZodSet.create = (valueType, params) => {
-    return new ZodSet({
-        valueType,
-        minSize: null,
-        maxSize: null,
-        typeName: ZodFirstPartyTypeKind.ZodSet,
-        ...processCreateParams(params),
-    });
-};
-class ZodFunction extends ZodType {
-    constructor() {
-        super(...arguments);
-        this.validate = this.implement;
-    }
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.function) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.function,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        function makeArgsIssue(args, error) {
-            return makeIssue({
-                data: args,
-                path: ctx.path,
-                errorMaps: [ctx.common.contextualErrorMap, ctx.schemaErrorMap, getErrorMap(), en].filter((x) => !!x),
-                issueData: {
-                    code: ZodIssueCode.invalid_arguments,
-                    argumentsError: error,
-                },
-            });
-        }
-        function makeReturnsIssue(returns, error) {
-            return makeIssue({
-                data: returns,
-                path: ctx.path,
-                errorMaps: [ctx.common.contextualErrorMap, ctx.schemaErrorMap, getErrorMap(), en].filter((x) => !!x),
-                issueData: {
-                    code: ZodIssueCode.invalid_return_type,
-                    returnTypeError: error,
-                },
-            });
-        }
-        const params = { errorMap: ctx.common.contextualErrorMap };
-        const fn = ctx.data;
-        if (this._def.returns instanceof ZodPromise) {
-            // Would love a way to avoid disabling this rule, but we need
-            // an alias (using an arrow function was what caused 2651).
-            // eslint-disable-next-line @typescript-eslint/no-this-alias
-            const me = this;
-            return OK(async function (...args) {
-                const error = new ZodError([]);
-                const parsedArgs = await me._def.args.parseAsync(args, params).catch((e) => {
-                    error.addIssue(makeArgsIssue(args, e));
-                    throw error;
-                });
-                const result = await Reflect.apply(fn, this, parsedArgs);
-                const parsedReturns = await me._def.returns._def.type
-                    .parseAsync(result, params)
-                    .catch((e) => {
-                    error.addIssue(makeReturnsIssue(result, e));
-                    throw error;
-                });
-                return parsedReturns;
-            });
-        }
-        else {
-            // Would love a way to avoid disabling this rule, but we need
-            // an alias (using an arrow function was what caused 2651).
-            // eslint-disable-next-line @typescript-eslint/no-this-alias
-            const me = this;
-            return OK(function (...args) {
-                const parsedArgs = me._def.args.safeParse(args, params);
-                if (!parsedArgs.success) {
-                    throw new ZodError([makeArgsIssue(args, parsedArgs.error)]);
-                }
-                const result = Reflect.apply(fn, this, parsedArgs.data);
-                const parsedReturns = me._def.returns.safeParse(result, params);
-                if (!parsedReturns.success) {
-                    throw new ZodError([makeReturnsIssue(result, parsedReturns.error)]);
-                }
-                return parsedReturns.data;
-            });
-        }
-    }
-    parameters() {
-        return this._def.args;
-    }
-    returnType() {
-        return this._def.returns;
-    }
-    args(...items) {
-        return new ZodFunction({
-            ...this._def,
-            args: ZodTuple.create(items).rest(ZodUnknown.create()),
-        });
-    }
-    returns(returnType) {
-        return new ZodFunction({
-            ...this._def,
-            returns: returnType,
-        });
-    }
-    implement(func) {
-        const validatedFunc = this.parse(func);
-        return validatedFunc;
-    }
-    strictImplement(func) {
-        const validatedFunc = this.parse(func);
-        return validatedFunc;
-    }
-    static create(args, returns, params) {
-        return new ZodFunction({
-            args: (args ? args : ZodTuple.create([]).rest(ZodUnknown.create())),
-            returns: returns || ZodUnknown.create(),
-            typeName: ZodFirstPartyTypeKind.ZodFunction,
-            ...processCreateParams(params),
-        });
-    }
-}
-class ZodLazy extends ZodType {
-    get schema() {
-        return this._def.getter();
-    }
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        const lazySchema = this._def.getter();
-        return lazySchema._parse({ data: ctx.data, path: ctx.path, parent: ctx });
-    }
-}
-ZodLazy.create = (getter, params) => {
-    return new ZodLazy({
-        getter: getter,
-        typeName: ZodFirstPartyTypeKind.ZodLazy,
-        ...processCreateParams(params),
-    });
-};
-class ZodLiteral extends ZodType {
-    _parse(input) {
-        if (input.data !== this._def.value) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                received: ctx.data,
-                code: ZodIssueCode.invalid_literal,
-                expected: this._def.value,
-            });
-            return parseUtil_INVALID;
-        }
-        return { status: "valid", value: input.data };
-    }
-    get value() {
-        return this._def.value;
-    }
-}
-ZodLiteral.create = (value, params) => {
-    return new ZodLiteral({
-        value: value,
-        typeName: ZodFirstPartyTypeKind.ZodLiteral,
-        ...processCreateParams(params),
-    });
-};
-function createZodEnum(values, params) {
-    return new ZodEnum({
-        values,
-        typeName: ZodFirstPartyTypeKind.ZodEnum,
-        ...processCreateParams(params),
-    });
-}
-class ZodEnum extends ZodType {
-    _parse(input) {
-        if (typeof input.data !== "string") {
-            const ctx = this._getOrReturnCtx(input);
-            const expectedValues = this._def.values;
-            addIssueToContext(ctx, {
-                expected: util.joinValues(expectedValues),
-                received: ctx.parsedType,
-                code: ZodIssueCode.invalid_type,
-            });
-            return parseUtil_INVALID;
-        }
-        if (!this._cache) {
-            this._cache = new Set(this._def.values);
-        }
-        if (!this._cache.has(input.data)) {
-            const ctx = this._getOrReturnCtx(input);
-            const expectedValues = this._def.values;
-            addIssueToContext(ctx, {
-                received: ctx.data,
-                code: ZodIssueCode.invalid_enum_value,
-                options: expectedValues,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
-    }
-    get options() {
-        return this._def.values;
-    }
-    get enum() {
-        const enumValues = {};
-        for (const val of this._def.values) {
-            enumValues[val] = val;
-        }
-        return enumValues;
-    }
-    get Values() {
-        const enumValues = {};
-        for (const val of this._def.values) {
-            enumValues[val] = val;
-        }
-        return enumValues;
-    }
-    get Enum() {
-        const enumValues = {};
-        for (const val of this._def.values) {
-            enumValues[val] = val;
-        }
-        return enumValues;
-    }
-    extract(values, newDef = this._def) {
-        return ZodEnum.create(values, {
-            ...this._def,
-            ...newDef,
-        });
-    }
-    exclude(values, newDef = this._def) {
-        return ZodEnum.create(this.options.filter((opt) => !values.includes(opt)), {
-            ...this._def,
-            ...newDef,
-        });
-    }
-}
-ZodEnum.create = createZodEnum;
-class ZodNativeEnum extends ZodType {
-    _parse(input) {
-        const nativeEnumValues = util.getValidEnumValues(this._def.values);
-        const ctx = this._getOrReturnCtx(input);
-        if (ctx.parsedType !== ZodParsedType.string && ctx.parsedType !== ZodParsedType.number) {
-            const expectedValues = util.objectValues(nativeEnumValues);
-            addIssueToContext(ctx, {
-                expected: util.joinValues(expectedValues),
-                received: ctx.parsedType,
-                code: ZodIssueCode.invalid_type,
-            });
-            return parseUtil_INVALID;
-        }
-        if (!this._cache) {
-            this._cache = new Set(util.getValidEnumValues(this._def.values));
-        }
-        if (!this._cache.has(input.data)) {
-            const expectedValues = util.objectValues(nativeEnumValues);
-            addIssueToContext(ctx, {
-                received: ctx.data,
-                code: ZodIssueCode.invalid_enum_value,
-                options: expectedValues,
-            });
-            return parseUtil_INVALID;
-        }
-        return OK(input.data);
-    }
-    get enum() {
-        return this._def.values;
-    }
-}
-ZodNativeEnum.create = (values, params) => {
-    return new ZodNativeEnum({
-        values: values,
-        typeName: ZodFirstPartyTypeKind.ZodNativeEnum,
-        ...processCreateParams(params),
-    });
-};
-class ZodPromise extends ZodType {
-    unwrap() {
-        return this._def.type;
-    }
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        if (ctx.parsedType !== ZodParsedType.promise && ctx.common.async === false) {
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.promise,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        const promisified = ctx.parsedType === ZodParsedType.promise ? ctx.data : Promise.resolve(ctx.data);
-        return OK(promisified.then((data) => {
-            return this._def.type.parseAsync(data, {
-                path: ctx.path,
-                errorMap: ctx.common.contextualErrorMap,
-            });
-        }));
-    }
-}
-ZodPromise.create = (schema, params) => {
-    return new ZodPromise({
-        type: schema,
-        typeName: ZodFirstPartyTypeKind.ZodPromise,
-        ...processCreateParams(params),
-    });
-};
-class ZodEffects extends ZodType {
-    innerType() {
-        return this._def.schema;
-    }
-    sourceType() {
-        return this._def.schema._def.typeName === ZodFirstPartyTypeKind.ZodEffects
-            ? this._def.schema.sourceType()
-            : this._def.schema;
-    }
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        const effect = this._def.effect || null;
-        const checkCtx = {
-            addIssue: (arg) => {
-                addIssueToContext(ctx, arg);
-                if (arg.fatal) {
-                    status.abort();
-                }
-                else {
-                    status.dirty();
-                }
-            },
-            get path() {
-                return ctx.path;
-            },
+        handleRefineResult(r, payload, input, inst);
+        return;
+    };
+});
+function handleRefineResult(result, payload, input, inst) {
+    if (!result) {
+        const _iss = {
+            code: "custom",
+            input,
+            inst, // incorporates params.error into issue reporting
+            path: [...(inst._zod.def.path ?? [])], // incorporates params.error into issue reporting
+            continue: !inst._zod.def.abort,
+            // params: inst._zod.def.params,
         };
-        checkCtx.addIssue = checkCtx.addIssue.bind(checkCtx);
-        if (effect.type === "preprocess") {
-            const processed = effect.transform(ctx.data, checkCtx);
-            if (ctx.common.async) {
-                return Promise.resolve(processed).then(async (processed) => {
-                    if (status.value === "aborted")
-                        return parseUtil_INVALID;
-                    const result = await this._def.schema._parseAsync({
-                        data: processed,
-                        path: ctx.path,
-                        parent: ctx,
-                    });
-                    if (result.status === "aborted")
-                        return parseUtil_INVALID;
-                    if (result.status === "dirty")
-                        return DIRTY(result.value);
-                    if (status.value === "dirty")
-                        return DIRTY(result.value);
-                    return result;
-                });
-            }
-            else {
-                if (status.value === "aborted")
-                    return parseUtil_INVALID;
-                const result = this._def.schema._parseSync({
-                    data: processed,
-                    path: ctx.path,
-                    parent: ctx,
-                });
-                if (result.status === "aborted")
-                    return parseUtil_INVALID;
-                if (result.status === "dirty")
-                    return DIRTY(result.value);
-                if (status.value === "dirty")
-                    return DIRTY(result.value);
-                return result;
-            }
-        }
-        if (effect.type === "refinement") {
-            const executeRefinement = (acc) => {
-                const result = effect.refinement(acc, checkCtx);
-                if (ctx.common.async) {
-                    return Promise.resolve(result);
-                }
-                if (result instanceof Promise) {
-                    throw new Error("Async refinement encountered during synchronous parse operation. Use .parseAsync instead.");
-                }
-                return acc;
-            };
-            if (ctx.common.async === false) {
-                const inner = this._def.schema._parseSync({
-                    data: ctx.data,
-                    path: ctx.path,
-                    parent: ctx,
-                });
-                if (inner.status === "aborted")
-                    return parseUtil_INVALID;
-                if (inner.status === "dirty")
-                    status.dirty();
-                // return value is ignored
-                executeRefinement(inner.value);
-                return { status: status.value, value: inner.value };
-            }
-            else {
-                return this._def.schema._parseAsync({ data: ctx.data, path: ctx.path, parent: ctx }).then((inner) => {
-                    if (inner.status === "aborted")
-                        return parseUtil_INVALID;
-                    if (inner.status === "dirty")
-                        status.dirty();
-                    return executeRefinement(inner.value).then(() => {
-                        return { status: status.value, value: inner.value };
-                    });
-                });
-            }
-        }
-        if (effect.type === "transform") {
-            if (ctx.common.async === false) {
-                const base = this._def.schema._parseSync({
-                    data: ctx.data,
-                    path: ctx.path,
-                    parent: ctx,
-                });
-                if (!isValid(base))
-                    return parseUtil_INVALID;
-                const result = effect.transform(base.value, checkCtx);
-                if (result instanceof Promise) {
-                    throw new Error(`Asynchronous transform encountered during synchronous parse operation. Use .parseAsync instead.`);
-                }
-                return { status: status.value, value: result };
-            }
-            else {
-                return this._def.schema._parseAsync({ data: ctx.data, path: ctx.path, parent: ctx }).then((base) => {
-                    if (!isValid(base))
-                        return parseUtil_INVALID;
-                    return Promise.resolve(effect.transform(base.value, checkCtx)).then((result) => ({
-                        status: status.value,
-                        value: result,
-                    }));
-                });
-            }
-        }
-        util.assertNever(effect);
+        if (inst._zod.def.params)
+            _iss.params = inst._zod.def.params;
+        payload.issues.push(util_issue(_iss));
     }
 }
-ZodEffects.create = (schema, effect, params) => {
-    return new ZodEffects({
-        schema,
-        typeName: ZodFirstPartyTypeKind.ZodEffects,
-        effect,
-        ...processCreateParams(params),
-    });
-};
-ZodEffects.createWithPreprocess = (preprocess, schema, params) => {
-    return new ZodEffects({
-        schema,
-        effect: { type: "preprocess", transform: preprocess },
-        typeName: ZodFirstPartyTypeKind.ZodEffects,
-        ...processCreateParams(params),
-    });
-};
 
-class ZodOptional extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType === ZodParsedType.undefined) {
-            return OK(undefined);
-        }
-        return this._def.innerType._parse(input);
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/registries.js
+var registries_a;
+const $output = /*@__PURE__*/ (/* unused pure expression or super */ null && (Symbol("ZodOutput")));
+const $input = /*@__PURE__*/ (/* unused pure expression or super */ null && (Symbol("ZodInput")));
+class $ZodRegistry {
+    constructor() {
+        this._map = new WeakMap();
+        this._idmap = new Map();
     }
-    unwrap() {
-        return this._def.innerType;
+    add(schema, ..._meta) {
+        const meta = _meta[0];
+        this._map.set(schema, meta);
+        if (meta && typeof meta === "object" && "id" in meta) {
+            this._idmap.set(meta.id, schema);
+        }
+        return this;
+    }
+    clear() {
+        this._map = new WeakMap();
+        this._idmap = new Map();
+        return this;
+    }
+    remove(schema) {
+        const meta = this._map.get(schema);
+        if (meta && typeof meta === "object" && "id" in meta) {
+            this._idmap.delete(meta.id);
+        }
+        this._map.delete(schema);
+        return this;
+    }
+    get(schema) {
+        // return this._map.get(schema) as any;
+        // inherit metadata
+        const p = schema._zod.parent;
+        if (p) {
+            const pm = { ...(this.get(p) ?? {}) };
+            delete pm.id; // do not inherit id
+            const f = { ...pm, ...this._map.get(schema) };
+            return Object.keys(f).length ? f : undefined;
+        }
+        return this._map.get(schema);
+    }
+    has(schema) {
+        return this._map.has(schema);
     }
 }
-ZodOptional.create = (type, params) => {
-    return new ZodOptional({
-        innerType: type,
-        typeName: ZodFirstPartyTypeKind.ZodOptional,
-        ...processCreateParams(params),
+// registries
+function registry() {
+    return new $ZodRegistry();
+}
+(registries_a = globalThis).__zod_globalRegistry ?? (registries_a.__zod_globalRegistry = registry());
+const globalRegistry = globalThis.__zod_globalRegistry;
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/api.js
+
+
+
+
+function snapshotChecks(def) {
+    if (def.checks)
+        def.checks = [...def.checks];
+    return def;
+}
+// @__NO_SIDE_EFFECTS__
+function _string(Class, params) {
+    return new Class(snapshotChecks({ type: "string", ...normalizeParams(params) }));
+}
+// @__NO_SIDE_EFFECTS__
+function _coercedString(Class, params) {
+    return new Class(snapshotChecks({ type: "string", coerce: true, ...util.normalizeParams(params) }));
+}
+// @__NO_SIDE_EFFECTS__
+function _email(Class, params) {
+    return new Class({
+        type: "string",
+        format: "email",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
     });
-};
-class ZodNullable extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType === ZodParsedType.null) {
-            return OK(null);
-        }
-        return this._def.innerType._parse(input);
-    }
-    unwrap() {
-        return this._def.innerType;
-    }
 }
-ZodNullable.create = (type, params) => {
-    return new ZodNullable({
-        innerType: type,
-        typeName: ZodFirstPartyTypeKind.ZodNullable,
-        ...processCreateParams(params),
+// @__NO_SIDE_EFFECTS__
+function _guid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "guid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
     });
-};
-class ZodDefault extends ZodType {
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        let data = ctx.data;
-        if (ctx.parsedType === ZodParsedType.undefined) {
-            data = this._def.defaultValue();
-        }
-        return this._def.innerType._parse({
-            data,
-            path: ctx.path,
-            parent: ctx,
-        });
-    }
-    removeDefault() {
-        return this._def.innerType;
-    }
 }
-ZodDefault.create = (type, params) => {
-    return new ZodDefault({
-        innerType: type,
-        typeName: ZodFirstPartyTypeKind.ZodDefault,
-        defaultValue: typeof params.default === "function" ? params.default : () => params.default,
-        ...processCreateParams(params),
+// @__NO_SIDE_EFFECTS__
+function _uuid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "uuid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
     });
-};
-class ZodCatch extends ZodType {
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        // newCtx is used to not collect issues from inner types in ctx
-        const newCtx = {
-            ...ctx,
-            common: {
-                ...ctx.common,
-                issues: [],
-            },
-        };
-        const result = this._def.innerType._parse({
-            data: newCtx.data,
-            path: newCtx.path,
-            parent: {
-                ...newCtx,
-            },
-        });
-        if (isAsync(result)) {
-            return result.then((result) => {
-                return {
-                    status: "valid",
-                    value: result.status === "valid"
-                        ? result.value
-                        : this._def.catchValue({
-                            get error() {
-                                return new ZodError(newCtx.common.issues);
-                            },
-                            input: newCtx.data,
-                        }),
-                };
-            });
-        }
-        else {
-            return {
-                status: "valid",
-                value: result.status === "valid"
-                    ? result.value
-                    : this._def.catchValue({
-                        get error() {
-                            return new ZodError(newCtx.common.issues);
-                        },
-                        input: newCtx.data,
-                    }),
-            };
-        }
-    }
-    removeCatch() {
-        return this._def.innerType;
-    }
 }
-ZodCatch.create = (type, params) => {
-    return new ZodCatch({
-        innerType: type,
-        typeName: ZodFirstPartyTypeKind.ZodCatch,
-        catchValue: typeof params.catch === "function" ? params.catch : () => params.catch,
-        ...processCreateParams(params),
+// @__NO_SIDE_EFFECTS__
+function _uuidv4(Class, params) {
+    return new Class({
+        type: "string",
+        format: "uuid",
+        check: "string_format",
+        abort: false,
+        version: "v4",
+        ...normalizeParams(params),
     });
-};
-class ZodNaN extends ZodType {
-    _parse(input) {
-        const parsedType = this._getType(input);
-        if (parsedType !== ZodParsedType.nan) {
-            const ctx = this._getOrReturnCtx(input);
-            addIssueToContext(ctx, {
-                code: ZodIssueCode.invalid_type,
-                expected: ZodParsedType.nan,
-                received: ctx.parsedType,
-            });
-            return parseUtil_INVALID;
-        }
-        return { status: "valid", value: input.data };
-    }
 }
-ZodNaN.create = (params) => {
-    return new ZodNaN({
-        typeName: ZodFirstPartyTypeKind.ZodNaN,
-        ...processCreateParams(params),
+// @__NO_SIDE_EFFECTS__
+function _uuidv6(Class, params) {
+    return new Class({
+        type: "string",
+        format: "uuid",
+        check: "string_format",
+        abort: false,
+        version: "v6",
+        ...normalizeParams(params),
     });
-};
-const BRAND = Symbol("zod_brand");
-class ZodBranded extends ZodType {
-    _parse(input) {
-        const { ctx } = this._processInputParams(input);
-        const data = ctx.data;
-        return this._def.type._parse({
-            data,
-            path: ctx.path,
-            parent: ctx,
-        });
-    }
-    unwrap() {
-        return this._def.type;
-    }
 }
-class ZodPipeline extends ZodType {
-    _parse(input) {
-        const { status, ctx } = this._processInputParams(input);
-        if (ctx.common.async) {
-            const handleAsync = async () => {
-                const inResult = await this._def.in._parseAsync({
-                    data: ctx.data,
-                    path: ctx.path,
-                    parent: ctx,
-                });
-                if (inResult.status === "aborted")
-                    return parseUtil_INVALID;
-                if (inResult.status === "dirty") {
-                    status.dirty();
-                    return DIRTY(inResult.value);
-                }
-                else {
-                    return this._def.out._parseAsync({
-                        data: inResult.value,
-                        path: ctx.path,
-                        parent: ctx,
-                    });
-                }
-            };
-            return handleAsync();
-        }
-        else {
-            const inResult = this._def.in._parseSync({
-                data: ctx.data,
-                path: ctx.path,
-                parent: ctx,
-            });
-            if (inResult.status === "aborted")
-                return parseUtil_INVALID;
-            if (inResult.status === "dirty") {
-                status.dirty();
-                return {
-                    status: "dirty",
-                    value: inResult.value,
-                };
-            }
-            else {
-                return this._def.out._parseSync({
-                    data: inResult.value,
-                    path: ctx.path,
-                    parent: ctx,
-                });
-            }
-        }
-    }
-    static create(a, b) {
-        return new ZodPipeline({
-            in: a,
-            out: b,
-            typeName: ZodFirstPartyTypeKind.ZodPipeline,
-        });
-    }
-}
-class ZodReadonly extends ZodType {
-    _parse(input) {
-        const result = this._def.innerType._parse(input);
-        const freeze = (data) => {
-            if (isValid(data)) {
-                data.value = Object.freeze(data.value);
-            }
-            return data;
-        };
-        return isAsync(result) ? result.then((data) => freeze(data)) : freeze(result);
-    }
-    unwrap() {
-        return this._def.innerType;
-    }
-}
-ZodReadonly.create = (type, params) => {
-    return new ZodReadonly({
-        innerType: type,
-        typeName: ZodFirstPartyTypeKind.ZodReadonly,
-        ...processCreateParams(params),
+// @__NO_SIDE_EFFECTS__
+function _uuidv7(Class, params) {
+    return new Class({
+        type: "string",
+        format: "uuid",
+        check: "string_format",
+        abort: false,
+        version: "v7",
+        ...normalizeParams(params),
     });
-};
-////////////////////////////////////////
-////////////////////////////////////////
-//////////                    //////////
-//////////      z.custom      //////////
-//////////                    //////////
-////////////////////////////////////////
-////////////////////////////////////////
-function cleanParams(params, data) {
-    const p = typeof params === "function" ? params(data) : typeof params === "string" ? { message: params } : params;
-    const p2 = typeof p === "string" ? { message: p } : p;
-    return p2;
 }
-function custom(check, _params = {}, 
+// @__NO_SIDE_EFFECTS__
+function _url(Class, params) {
+    return new Class({
+        type: "string",
+        format: "url",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function api_emoji(Class, params) {
+    return new Class({
+        type: "string",
+        format: "emoji",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _nanoid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "nanoid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
 /**
- * @deprecated
- *
- * Pass `fatal` into the params object instead:
+ * @deprecated CUID v1 is deprecated by its authors due to information leakage
+ * (timestamps embedded in the id). Use {@link _cuid2} instead.
+ * See https://github.com/paralleldrive/cuid.
+ */
+// @__NO_SIDE_EFFECTS__
+function _cuid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "cuid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _cuid2(Class, params) {
+    return new Class({
+        type: "string",
+        format: "cuid2",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _ulid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "ulid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _xid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "xid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _ksuid(Class, params) {
+    return new Class({
+        type: "string",
+        format: "ksuid",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _ipv4(Class, params) {
+    return new Class({
+        type: "string",
+        format: "ipv4",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _ipv6(Class, params) {
+    return new Class({
+        type: "string",
+        format: "ipv6",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _mac(Class, params) {
+    return new Class({
+        type: "string",
+        format: "mac",
+        check: "string_format",
+        abort: false,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _cidrv4(Class, params) {
+    return new Class({
+        type: "string",
+        format: "cidrv4",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _cidrv6(Class, params) {
+    return new Class({
+        type: "string",
+        format: "cidrv6",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _base64(Class, params) {
+    return new Class({
+        type: "string",
+        format: "base64",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _base64url(Class, params) {
+    return new Class({
+        type: "string",
+        format: "base64url",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _e164(Class, params) {
+    return new Class({
+        type: "string",
+        format: "e164",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _creditCard(Class, params) {
+    return new Class({
+        type: "string",
+        format: "credit_card",
+        check: "string_format",
+        abort: false,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _iban(Class, params) {
+    return new Class({
+        type: "string",
+        format: "iban",
+        check: "string_format",
+        abort: false,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _jwt(Class, params) {
+    return new Class({
+        type: "string",
+        format: "jwt",
+        check: "string_format",
+        abort: false,
+        ...normalizeParams(params),
+    });
+}
+const TimePrecision = {
+    Any: null,
+    Minute: -1,
+    Second: 0,
+    Millisecond: 3,
+    Microsecond: 6,
+};
+// @__NO_SIDE_EFFECTS__
+function _isoDateTime(Class, params) {
+    return new Class({
+        type: "string",
+        format: "datetime",
+        check: "string_format",
+        offset: false,
+        local: false,
+        precision: null,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _isoDate(Class, params) {
+    return new Class({
+        type: "string",
+        format: "date",
+        check: "string_format",
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _isoTime(Class, params) {
+    return new Class({
+        type: "string",
+        format: "time",
+        check: "string_format",
+        precision: null,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _isoDuration(Class, params) {
+    return new Class({
+        type: "string",
+        format: "duration",
+        check: "string_format",
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _number(Class, params) {
+    return new Class(snapshotChecks({ type: "number", checks: [], ...util.normalizeParams(params) }));
+}
+// @__NO_SIDE_EFFECTS__
+function _coercedNumber(Class, params) {
+    return new Class(snapshotChecks({ type: "number", coerce: true, checks: [], ...util.normalizeParams(params) }));
+}
+// @__NO_SIDE_EFFECTS__
+function _int(Class, params) {
+    return new Class({
+        type: "number",
+        check: "number_format",
+        abort: false,
+        format: "safeint",
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _float32(Class, params) {
+    return new Class({
+        type: "number",
+        check: "number_format",
+        abort: false,
+        format: "float32",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _float64(Class, params) {
+    return new Class({
+        type: "number",
+        check: "number_format",
+        abort: false,
+        format: "float64",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _int32(Class, params) {
+    return new Class({
+        type: "number",
+        check: "number_format",
+        abort: false,
+        format: "int32",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _uint32(Class, params) {
+    return new Class({
+        type: "number",
+        check: "number_format",
+        abort: false,
+        format: "uint32",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _boolean(Class, params) {
+    return new Class({
+        type: "boolean",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _coercedBoolean(Class, params) {
+    return new Class({
+        type: "boolean",
+        coerce: true,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _bigint(Class, params) {
+    return new Class({
+        type: "bigint",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _coercedBigint(Class, params) {
+    return new Class({
+        type: "bigint",
+        coerce: true,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _int64(Class, params) {
+    return new Class({
+        type: "bigint",
+        check: "bigint_format",
+        abort: false,
+        format: "int64",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _uint64(Class, params) {
+    return new Class({
+        type: "bigint",
+        check: "bigint_format",
+        abort: false,
+        format: "uint64",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _symbol(Class, params) {
+    return new Class({
+        type: "symbol",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function api_undefined(Class, params) {
+    return new Class({
+        type: "undefined",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function api_null(Class, params) {
+    return new Class({
+        type: "null",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _any(Class) {
+    return new Class({
+        type: "any",
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _unknown(Class) {
+    return new Class({
+        type: "unknown",
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _never(Class, params) {
+    return new Class({
+        type: "never",
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _void(Class, params) {
+    return new Class({
+        type: "void",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _date(Class, params) {
+    return new Class({
+        type: "date",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _coercedDate(Class, params) {
+    return new Class({
+        type: "date",
+        coerce: true,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _nan(Class, params) {
+    return new Class({
+        type: "nan",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _lt(value, params) {
+    return new $ZodCheckLessThan({
+        check: "less_than",
+        ...normalizeParams(params),
+        value,
+        inclusive: false,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _lte(value, params) {
+    return new $ZodCheckLessThan({
+        check: "less_than",
+        ...normalizeParams(params),
+        value,
+        inclusive: true,
+    });
+}
+
+// @__NO_SIDE_EFFECTS__
+function _gt(value, params) {
+    return new $ZodCheckGreaterThan({
+        check: "greater_than",
+        ...normalizeParams(params),
+        value,
+        inclusive: false,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _gte(value, params) {
+    return new $ZodCheckGreaterThan({
+        check: "greater_than",
+        ...normalizeParams(params),
+        value,
+        inclusive: true,
+    });
+}
+
+// @__NO_SIDE_EFFECTS__
+function _positive(params) {
+    return _gt(0, params);
+}
+// negative
+// @__NO_SIDE_EFFECTS__
+function _negative(params) {
+    return _lt(0, params);
+}
+// nonpositive
+// @__NO_SIDE_EFFECTS__
+function _nonpositive(params) {
+    return _lte(0, params);
+}
+// nonnegative
+// @__NO_SIDE_EFFECTS__
+function _nonnegative(params) {
+    return _gte(0, params);
+}
+// @__NO_SIDE_EFFECTS__
+function _multipleOf(value, params) {
+    return new $ZodCheckMultipleOf({
+        check: "multiple_of",
+        ...normalizeParams(params),
+        value,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _maxSize(maximum, params) {
+    return new checks.$ZodCheckMaxSize({
+        check: "max_size",
+        ...util.normalizeParams(params),
+        maximum,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _minSize(minimum, params) {
+    return new checks.$ZodCheckMinSize({
+        check: "min_size",
+        ...util.normalizeParams(params),
+        minimum,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _size(size, params) {
+    return new checks.$ZodCheckSizeEquals({
+        check: "size_equals",
+        ...util.normalizeParams(params),
+        size,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _maxLength(maximum, params) {
+    const ch = new $ZodCheckMaxLength({
+        check: "max_length",
+        ...normalizeParams(params),
+        maximum,
+    });
+    return ch;
+}
+// @__NO_SIDE_EFFECTS__
+function _minLength(minimum, params) {
+    return new $ZodCheckMinLength({
+        check: "min_length",
+        ...normalizeParams(params),
+        minimum,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _length(length, params) {
+    return new $ZodCheckLengthEquals({
+        check: "length_equals",
+        ...normalizeParams(params),
+        length,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _regex(pattern, params) {
+    return new $ZodCheckRegex({
+        check: "string_format",
+        format: "regex",
+        ...normalizeParams(params),
+        pattern,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _lowercase(params) {
+    return new $ZodCheckLowerCase({
+        check: "string_format",
+        format: "lowercase",
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _uppercase(params) {
+    return new $ZodCheckUpperCase({
+        check: "string_format",
+        format: "uppercase",
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _includes(includes, params) {
+    return new $ZodCheckIncludes({
+        check: "string_format",
+        format: "includes",
+        ...normalizeParams(params),
+        includes,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _startsWith(prefix, params) {
+    return new $ZodCheckStartsWith({
+        check: "string_format",
+        format: "starts_with",
+        ...normalizeParams(params),
+        prefix,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _endsWith(suffix, params) {
+    return new $ZodCheckEndsWith({
+        check: "string_format",
+        format: "ends_with",
+        ...normalizeParams(params),
+        suffix,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _property(property, schema, params) {
+    return new checks.$ZodCheckProperty({
+        check: "property",
+        property,
+        schema,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _properties(shape, params) {
+    return new $ZodCheckProperties({
+        check: "properties",
+        shape,
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _mime(types, params) {
+    return new checks.$ZodCheckMimeType({
+        check: "mime_type",
+        mime: types,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _overwrite(tx) {
+    return new $ZodCheckOverwrite({
+        check: "overwrite",
+        tx,
+    });
+}
+// normalize
+// @__NO_SIDE_EFFECTS__
+function _normalize(form) {
+    return _overwrite((input) => input.normalize(form));
+}
+// trim
+// @__NO_SIDE_EFFECTS__
+function _trim() {
+    return _overwrite((input) => input.trim());
+}
+// toLowerCase
+// @__NO_SIDE_EFFECTS__
+function _toLowerCase() {
+    return _overwrite((input) => input.toLowerCase());
+}
+// toUpperCase
+// @__NO_SIDE_EFFECTS__
+function _toUpperCase() {
+    return _overwrite((input) => input.toUpperCase());
+}
+// slugify
+// @__NO_SIDE_EFFECTS__
+function _slugify() {
+    return _overwrite((input) => slugify(input));
+}
+// @__NO_SIDE_EFFECTS__
+function _array(Class, element, params) {
+    return new Class({
+        type: "array",
+        element,
+        // get element() {
+        //   return element;
+        // },
+        ...normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _union(Class, options, params) {
+    return new Class({
+        type: "union",
+        options,
+        ...util.normalizeParams(params),
+    });
+}
+function _xor(Class, options, params) {
+    return new Class({
+        type: "union",
+        options,
+        inclusive: false,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _discriminatedUnion(Class, discriminator, options, params) {
+    return new Class({
+        type: "union",
+        options: options,
+        discriminator,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _intersection(Class, left, right) {
+    return new Class({
+        type: "intersection",
+        left,
+        right,
+    });
+}
+// export function _tuple(
+//   Class: util.SchemaClass<schemas.$ZodTuple>,
+//   items: [],
+//   params?: string | $ZodTupleParams
+// ): schemas.$ZodTuple<[], null>;
+// @__NO_SIDE_EFFECTS__
+function _tuple(Class, items, _paramsOrRest, _params) {
+    const hasRest = _paramsOrRest instanceof schemas.$ZodType;
+    const params = hasRest ? _params : _paramsOrRest;
+    const rest = hasRest ? _paramsOrRest : null;
+    return new Class({
+        type: "tuple",
+        items,
+        rest,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _record(Class, keyType, valueType, params) {
+    return new Class({
+        type: "record",
+        keyType,
+        valueType,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _map(Class, keyType, valueType, params) {
+    return new Class({
+        type: "map",
+        keyType,
+        valueType,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _set(Class, valueType, params) {
+    return new Class({
+        type: "set",
+        valueType,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _enum(Class, values, params) {
+    const entries = Array.isArray(values) ? Object.fromEntries(values.map((v) => [v, v])) : values;
+    // if (Array.isArray(values)) {
+    //   for (const value of values) {
+    //     entries[value] = value;
+    //   }
+    // } else {
+    //   Object.assign(entries, values);
+    // }
+    // const entries: util.EnumLike = {};
+    // for (const val of values) {
+    //   entries[val] = val;
+    // }
+    return new Class({
+        type: "enum",
+        entries,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+/** @deprecated This API has been merged into `z.enum()`. Use `z.enum()` instead.
  *
  * ```ts
- * z.string().custom((val) => val.length > 5, { fatal: false })
+ * enum Colors { red, green, blue }
+ * z.enum(Colors);
+ * ```
+ */
+function _nativeEnum(Class, entries, params) {
+    return new Class({
+        type: "enum",
+        entries,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _literal(Class, value, params) {
+    return new Class({
+        type: "literal",
+        values: Array.isArray(value) ? value : [value],
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _file(Class, params) {
+    return new Class({
+        type: "file",
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _transform(Class, fn) {
+    return new Class({
+        type: "transform",
+        transform: fn,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _optional(Class, innerType) {
+    return new Class({
+        type: "optional",
+        innerType,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _nullable(Class, innerType) {
+    return new Class({
+        type: "nullable",
+        innerType,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _default(Class, innerType, defaultValue) {
+    return new Class({
+        type: "default",
+        innerType,
+        get defaultValue() {
+            return typeof defaultValue === "function" ? defaultValue() : util.shallowClone(defaultValue);
+        },
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _nonoptional(Class, innerType, params) {
+    return new Class({
+        type: "nonoptional",
+        innerType,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _success(Class, innerType) {
+    return new Class({
+        type: "success",
+        innerType,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _catch(Class, innerType, catchValue) {
+    return new Class({
+        type: "catch",
+        innerType,
+        catchValue: (typeof catchValue === "function" ? catchValue : util.constantCatch(catchValue)),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _pipe(Class, in_, out) {
+    return new Class({
+        type: "pipe",
+        in: in_,
+        out,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _readonly(Class, innerType) {
+    return new Class({
+        type: "readonly",
+        innerType,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _templateLiteral(Class, parts, params) {
+    return new Class({
+        type: "template_literal",
+        parts,
+        ...util.normalizeParams(params),
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _lazy(Class, getter) {
+    return new Class({
+        type: "lazy",
+        getter,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _promise(Class, innerType) {
+    return new Class({
+        type: "promise",
+        innerType,
+    });
+}
+// @__NO_SIDE_EFFECTS__
+function _custom(Class, fn, _params) {
+    const norm = util.normalizeParams(_params);
+    norm.abort ?? (norm.abort = true); // default to abort:false
+    const schema = new Class({
+        type: "custom",
+        check: "custom",
+        fn: fn,
+        ...norm,
+    });
+    return schema;
+}
+// same as _custom but defaults to abort:false
+// @__NO_SIDE_EFFECTS__
+function _refine(Class, fn, _params) {
+    const schema = new Class({
+        type: "custom",
+        check: "custom",
+        fn: fn,
+        ...normalizeParams(_params),
+    });
+    return schema;
+}
+// @__NO_SIDE_EFFECTS__
+function _superRefine(fn, params) {
+    const ch = _check((payload) => {
+        payload.addIssue = (issue) => {
+            if (typeof issue === "string") {
+                payload.issues.push(util_issue(issue, payload.value, ch._zod.def));
+            }
+            else {
+                // for Zod 3 backwards compatibility
+                const _issue = issue;
+                if (_issue.fatal)
+                    _issue.continue = false;
+                _issue.code ?? (_issue.code = "custom");
+                if (!("input" in _issue))
+                    _issue.input = payload.value;
+                _issue.inst ?? (_issue.inst = ch);
+                _issue.continue ?? (_issue.continue = !ch._zod.def.abort); // abort is always undefined, so this is always true...
+                payload.issues.push(util_issue(_issue));
+            }
+        };
+        return fn(payload.value, payload);
+    }, params);
+    return ch;
+}
+// @__NO_SIDE_EFFECTS__
+function _check(fn, params) {
+    const ch = new $ZodCheck({
+        check: "custom",
+        ...normalizeParams(params),
+    });
+    ch._zod.check = fn;
+    return ch;
+}
+// @__NO_SIDE_EFFECTS__
+function describe(description) {
+    const ch = new $ZodCheck({ check: "describe" });
+    ch._zod.onattach = [
+        (inst) => {
+            const existing = globalRegistry.get(inst) ?? {};
+            globalRegistry.add(inst, { ...existing, description });
+        },
+    ];
+    ch._zod.check = () => { }; // no-op check
+    return ch;
+}
+// @__NO_SIDE_EFFECTS__
+function meta(metadata) {
+    const ch = new $ZodCheck({ check: "meta" });
+    ch._zod.onattach = [
+        (inst) => {
+            const existing = globalRegistry.get(inst) ?? {};
+            globalRegistry.add(inst, { ...existing, ...metadata });
+        },
+    ];
+    ch._zod.check = () => { }; // no-op check
+    return ch;
+}
+// @__NO_SIDE_EFFECTS__
+function _stringbool(Classes, _params) {
+    const params = util.normalizeParams(_params);
+    let truthyArray = params.truthy ?? ["true", "1", "yes", "on", "y", "enabled"];
+    let falsyArray = params.falsy ?? ["false", "0", "no", "off", "n", "disabled"];
+    if (params.case !== "sensitive") {
+        truthyArray = truthyArray.map((v) => (typeof v === "string" ? v.toLowerCase() : v));
+        falsyArray = falsyArray.map((v) => (typeof v === "string" ? v.toLowerCase() : v));
+    }
+    const truthySet = new Set(truthyArray);
+    const falsySet = new Set(falsyArray);
+    const _Codec = Classes.Codec ?? schemas.$ZodCodec;
+    const _Boolean = Classes.Boolean ?? schemas.$ZodBoolean;
+    const _String = Classes.String ?? schemas.$ZodString;
+    const stringSchema = new _String({ type: "string", error: params.error });
+    const booleanSchema = new _Boolean({ type: "boolean", error: params.error });
+    const codec = new _Codec({
+        type: "pipe",
+        in: stringSchema,
+        out: booleanSchema,
+        transform: ((input, payload) => {
+            let data = input;
+            if (params.case !== "sensitive")
+                data = data.toLowerCase();
+            if (truthySet.has(data)) {
+                return true;
+            }
+            else if (falsySet.has(data)) {
+                return false;
+            }
+            else {
+                payload.issues.push({
+                    code: "invalid_value",
+                    expected: "stringbool",
+                    values: [...truthySet, ...falsySet],
+                    input: payload.value,
+                    inst: codec,
+                    continue: false,
+                });
+                return {};
+            }
+        }),
+        reverseTransform: ((input, _payload) => {
+            if (input === true) {
+                return truthyArray[0] || "true";
+            }
+            else {
+                return falsyArray[0] || "false";
+            }
+        }),
+        error: params.error,
+    });
+    codec._zod.bag.truthy = truthyArray;
+    codec._zod.bag.falsy = falsyArray;
+    codec._zod.bag.case = params.case ?? "insensitive";
+    return codec;
+}
+// @__NO_SIDE_EFFECTS__
+function _stringFormat(Class, format, fnOrRegex, _params = {}) {
+    const params = util.normalizeParams(_params);
+    const def = {
+        check: "string_format",
+        type: "string",
+        format,
+        fn: typeof fnOrRegex === "function" ? fnOrRegex : (val) => fnOrRegex.test(val),
+        ...params,
+    };
+    if (fnOrRegex instanceof RegExp) {
+        def.pattern = fnOrRegex;
+    }
+    const inst = new Class(def);
+    return inst;
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/to-json-schema.js
+
+
+function assignProps(target, ...sources) {
+    for (const source of sources) {
+        for (const key of Reflect.ownKeys(source)) {
+            if (Object.prototype.propertyIsEnumerable.call(source, key)) {
+                util_assignProp(target, key, source[key]);
+            }
+        }
+    }
+    return target;
+}
+// function initializeContext<T extends schemas.$ZodType>(inputs: JSONSchemaGeneratorParams<T>): ToJSONSchemaContext<T> {
+//   return {
+//     processor: inputs.processor,
+//     metadataRegistry: inputs.metadata ?? globalRegistry,
+//     target: inputs.target ?? "draft-2020-12",
+//     unrepresentable: inputs.unrepresentable ?? "throw",
+//   };
+// }
+function to_json_schema_initializeContext(params) {
+    // Normalize target: convert old non-hyphenated versions to hyphenated versions
+    let target = params?.target ?? "draft-2020-12";
+    if (target === "draft-4")
+        target = "draft-04";
+    if (target === "draft-7")
+        target = "draft-07";
+    return {
+        processors: params.processors ?? {},
+        metadataRegistry: params?.metadata ?? globalRegistry,
+        target,
+        unrepresentable: params?.unrepresentable ?? "throw",
+        override: params?.override ?? (() => { }),
+        io: params?.io ?? "output",
+        counter: 0,
+        seen: new Map(),
+        sharedDefsExtractedFor: undefined,
+        sharedEmitDoneFor: undefined,
+        cycles: params?.cycles ?? "ref",
+        reused: params?.reused ?? "inline",
+        intersections: [],
+        deferred: [],
+        external: params?.external ?? undefined,
+    };
+}
+/**
+ * Applies the `unrepresentable` setting at a site that has no JSON Schema equivalent. Throws
+ * `message` unless the setting (or the handler's return value) says otherwise. Returns `true` if a
+ * custom JSON Schema was written into `json`, in which case the caller must not write its own.
+ */
+function handleUnrepresentable(schema, ctx, json, params, message) {
+    const result = typeof ctx.unrepresentable === "function"
+        ? ctx.unrepresentable({ zodSchema: schema, path: params.path, message })
+        : ctx.unrepresentable;
+    if (result === "any")
+        return false;
+    if (result === undefined || result === "throw")
+        throw new Error(message);
+    Object.assign(json, result);
+    return true;
+}
+// never rename this back to `process`: bundler polyfills inject a top-level `const process` that a lexical declaration of the same name collides with (#6397)
+function to_json_schema_processSchema(schema, ctx, _params = { path: [], schemaPath: [] }) {
+    var _a;
+    const def = schema._zod.def;
+    // check for schema in seens
+    const seen = ctx.seen.get(schema);
+    if (seen) {
+        seen.count++;
+        // check if cycle
+        const isCycle = _params.schemaPath.includes(schema);
+        if (isCycle) {
+            seen.cycle = _params.path;
+        }
+        return seen.schema;
+    }
+    // initialize
+    const result = { schema: {}, count: 1, cycle: undefined, path: _params.path };
+    ctx.seen.set(schema, result);
+    ctx.sharedDefsExtractedFor = undefined;
+    ctx.sharedEmitDoneFor = undefined;
+    // custom method overrides default behavior
+    const overrideSchema = schema._zod.toJSONSchema?.();
+    if (overrideSchema) {
+        result.schema = overrideSchema;
+    }
+    else {
+        const params = {
+            ..._params,
+            schemaPath: [..._params.schemaPath, schema],
+            path: _params.path,
+        };
+        if (schema._zod.processJSONSchema) {
+            schema._zod.processJSONSchema(ctx, result.schema, params);
+        }
+        else {
+            const _json = result.schema;
+            const processor = ctx.processors[def.type];
+            if (!processor) {
+                throw new Error(`[toJSONSchema]: Non-representable type encountered: ${def.type}`);
+            }
+            processor(schema, ctx, _json, params);
+        }
+        const parent = schema._zod.parent;
+        if (parent) {
+            // Also set ref if processor didn't (for inheritance)
+            if (!result.ref)
+                result.ref = parent;
+            to_json_schema_processSchema(parent, ctx, params);
+            ctx.seen.get(parent).isParent = true;
+        }
+    }
+    // metadata
+    const meta = ctx.metadataRegistry.get(schema);
+    if (meta)
+        assignProps(result.schema, meta);
+    if (ctx.io === "input" && isTransforming(schema)) {
+        // examples/defaults only apply to output type of pipe
+        delete result.schema.examples;
+        delete result.schema.default;
+    }
+    // set prefault as default
+    if (ctx.io === "input" && "_prefault" in result.schema)
+        (_a = result.schema).default ?? (_a.default = result.schema._prefault);
+    delete result.schema._prefault;
+    // pulling fresh from ctx.seen in case it was overwritten
+    const _result = ctx.seen.get(schema);
+    return _result.schema;
+}
+/** @deprecated Renamed to `processSchema`. An export alias declares no binding, so it is safe to keep. */
+
+// Escape a reference token for use in a JSON Pointer fragment (RFC 6901): `~` becomes `~0` and `/` becomes `~1`. The `~` replacement must run first.
+function encodeJSONPointerSegment(segment) {
+    return segment.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+function to_json_schema_extractDefs(ctx, schema
+// params: EmitParams
+) {
+    // iterate over seen map;
+    const root = ctx.seen.get(schema);
+    if (!root)
+        throw new Error("Unprocessed schema. This is a bug in Zod.");
+    // With `external` set, every registered schema resolves through the external branch of `makeURI`, so the root branch below produces the same ref the external branch would — this pass is identical whichever schema it is called with, and only needs to run once.
+    if (ctx.external && ctx.sharedDefsExtractedFor === ctx.external)
+        return;
+    // Track ids to detect duplicates across different schemas
+    const idToSchema = new Map();
+    for (const entry of ctx.seen.entries()) {
+        const id = ctx.metadataRegistry.get(entry[0])?.id;
+        if (id) {
+            const existing = idToSchema.get(id);
+            if (existing && existing !== entry[0]) {
+                throw new Error(`Duplicate schema id "${id}" detected during JSON Schema conversion. Two different schemas cannot share the same id when converted together.`);
+            }
+            idToSchema.set(id, entry[0]);
+        }
+    }
+    // returns a ref to the schema defId will be empty if the ref points to an external schema (or #)
+    const makeURI = (entry) => {
+        // comparing the seen objects because sometimes multiple schemas map to the same seen object. e.g. lazy
+        // external is configured
+        const defsSegment = ctx.target === "draft-2020-12" ? "$defs" : "definitions";
+        if (ctx.external) {
+            const externalId = ctx.external.registry.get(entry[0])?.id; // ?? "__shared";// `__schema${ctx.counter++}`;
+            // check if schema is in the external registry
+            const uriGenerator = ctx.external.uri ?? ((id) => id);
+            if (externalId) {
+                return { ref: uriGenerator(externalId) };
+            }
+            // otherwise, add to __shared
+            const id = entry[1].defId ?? entry[1].schema.id ?? `schema${ctx.counter++}`;
+            entry[1].defId = id; // set defId so it will be reused if needed
+            return { defId: id, ref: `${uriGenerator("__shared")}#/${defsSegment}/${encodeJSONPointerSegment(id)}` };
+        }
+        const uriPrefix = `#`;
+        const defUriPrefix = `${uriPrefix}/${defsSegment}/`;
+        // an id-less root has nowhere to be extracted to, so it stays inline and self-references as `#`
+        if (entry[1] === root && !entry[1].schema.id) {
+            return { ref: uriPrefix };
+        }
+        // self-contained schema
+        const defId = entry[1].schema.id ?? `__schema${ctx.counter++}`;
+        return { defId, ref: defUriPrefix + encodeJSONPointerSegment(defId) };
+    };
+    // stored cached version in `def` property remove all properties, set $ref
+    const extractToDef = (entry) => {
+        // if the schema is already a reference, do not extract it
+        if (entry[1].schema.$ref) {
+            return;
+        }
+        const seen = entry[1];
+        const { ref, defId } = makeURI(entry);
+        seen.def = { ...seen.schema };
+        // defId won't be set if the schema is a reference to an external schema or if the schema is the root schema
+        if (defId)
+            seen.defId = defId;
+        // wipe away all properties except $ref
+        const schema = seen.schema;
+        for (const key in schema) {
+            delete schema[key];
+        }
+        schema.$ref = ref;
+    };
+    // throw on cycles
+    // break cycles
+    if (ctx.cycles === "throw") {
+        for (const entry of ctx.seen.entries()) {
+            const seen = entry[1];
+            if (seen.cycle) {
+                throw new Error("Cycle detected: " +
+                    `#/${seen.cycle?.join("/")}/<root>` +
+                    '\n\nSet the `cycles` parameter to `"ref"` to resolve cyclical schemas with defs.');
+            }
+        }
+    }
+    // extract schemas into $defs
+    for (const entry of ctx.seen.entries()) {
+        const seen = entry[1];
+        // convert root schema to # $ref
+        if (schema === entry[0]) {
+            extractToDef(entry); // this has special handling for the root schema
+            continue;
+        }
+        // extract schemas that are in the external registry
+        if (ctx.external) {
+            const ext = ctx.external.registry.get(entry[0])?.id;
+            if (schema !== entry[0] && ext) {
+                extractToDef(entry);
+                continue;
+            }
+        }
+        // extract schemas with `id` meta
+        const id = ctx.metadataRegistry.get(entry[0])?.id;
+        if (id) {
+            extractToDef(entry);
+            continue;
+        }
+        // break cycles
+        if (seen.cycle) {
+            // any
+            extractToDef(entry);
+            continue;
+        }
+        // extract reused schemas
+        if (seen.count > 1) {
+            if (ctx.reused === "ref") {
+                extractToDef(entry);
+            }
+        }
+    }
+    if (ctx.external)
+        ctx.sharedDefsExtractedFor = ctx.external;
+}
+/** Rewrites `anyOf: [{type: "a"}, {type: "b"}]` to `type: ["a", "b"]`, which every JSON Schema draft treats as equivalent and most consumers render far better for the nullable case. Only branches that are a bare type assertion qualify — anything carrying a constraint, `$ref`, `const` or metadata is left alone. Runs after `flattenRef`, so a branch an override decorated or `$defs` extraction turned into a `$ref` is no longer bare and correctly stays in `anyOf`. `oneOf` is excluded: `integer` and `number` overlap, so "exactly one" and "at least one" are not the same there. OpenAPI 3.0 is excluded: its `type` must be a single string. */
+function compactTypeUnion(schema) {
+    const options = schema.anyOf;
+    if (!Array.isArray(options) || options.length === 0 || schema.type !== undefined)
+        return;
+    const types = [];
+    for (const option of options) {
+        if (!option || typeof option !== "object")
+            return;
+        // A branch that is itself a compactible union folds into this one — nested `anyOf` and a flat `type` array say the same thing. Compacting it first also makes the result independent of the order this pass walks the seen map in.
+        compactTypeUnion(option);
+        const keys = Object.keys(option);
+        if (keys.length !== 1 || keys[0] !== "type")
+            return;
+        const type = option.type;
+        for (const member of Array.isArray(type) ? type : [type]) {
+            if (typeof member !== "string")
+                return;
+            if (!types.includes(member))
+                types.push(member);
+        }
+    }
+    delete schema.anyOf;
+    // A `type` array must be non-empty and unique (metaschema); a single member is spelled as a bare string.
+    schema.type = types.length === 1 ? types[0] : types;
+}
+/** Keywords `foldIntersection` knows how to combine. Anything else — `$ref`, `patternProperties`,
+ * an annotation like `description` — makes a member unfoldable, so a constraint this does not
+ * understand leaves the `allOf` alone instead of being silently dropped or misattributed. */
+const FOLDABLE_KEYS = new Set(["type", "properties", "required", "additionalProperties"]);
+const UNION_KEYS = ["oneOf", "anyOf"];
+/** A member's constraint on a key it does not declare itself. A `catchall` states one; `false`, an absent `additionalProperties`, and the empty schema a loose object emits state nothing. */
+function undeclaredConstraint(member) {
+    const extra = member.additionalProperties;
+    if (extra === undefined || extra === false || typeof extra !== "object" || extra === null)
+        return null;
+    return Object.keys(extra).length ? extra : null;
+}
+/** Combines object members into the single object they describe together, or returns `null` if any of them carries a keyword outside {@link FOLDABLE_KEYS}. */
+function foldObjects(members) {
+    const objects = [];
+    for (const member of members) {
+        // A boolean subschema is legal JSON Schema and carries no keywords to fold.
+        if (typeof member !== "object" || member.type !== "object")
+            return null;
+        for (const key in member) {
+            if (!FOLDABLE_KEYS.has(key))
+                return null;
+        }
+        objects.push(member);
+    }
+    const properties = {};
+    const required = new Set();
+    for (const object of objects) {
+        for (const key in object.properties) {
+            // `in` would report a `__proto__` key as already present via the prototype chain and skip it.
+            if (Object.prototype.hasOwnProperty.call(properties, key))
+                continue;
+            // Every member constrains this key: the ones that declare it say how, and a `catchall` member constrains it too even though it does not name it. The key has to satisfy all of them, which is the same intersection one level down.
+            const parts = [];
+            for (const other of objects) {
+                const part = other.properties?.[key] ?? undeclaredConstraint(other);
+                if (part === null || part === undefined)
+                    continue;
+                if (!parts.some((seen) => JSON.stringify(seen) === JSON.stringify(part)))
+                    parts.push(part);
+            }
+            const merged = parts.length === 1
+                ? parts[0]
+                : (foldObjects(parts) ?? { allOf: parts });
+            util_assignProp(properties, key, merged);
+        }
+        for (const key of object.required ?? [])
+            required.add(key);
+    }
+    const folded = { type: "object", properties };
+    if (required.size)
+        folded.required = [...required];
+    // A key no member declares is rejected only when every member rejects it, so the fold is closed only when every member is. Otherwise it carries whatever the `catchall` members demand of such a key.
+    if (objects.every((object) => object.additionalProperties === false)) {
+        folded.additionalProperties = false;
+    }
+    else {
+        const constraints = [];
+        for (const object of objects) {
+            const constraint = undeclaredConstraint(object);
+            if (constraint && !constraints.some((seen) => JSON.stringify(seen) === JSON.stringify(constraint)))
+                constraints.push(constraint);
+        }
+        if (constraints.length === 1)
+            folded.additionalProperties = constraints[0];
+        else if (constraints.length > 1)
+            folded.additionalProperties = { allOf: constraints };
+    }
+    return folded;
+}
+/** `additionalProperties` in an `allOf` member sees only that member's own `properties`, so two
+ * closed object members reject each other's keys and the schema validates nothing. Zod's parser
+ * pools the key sets instead — `handleIntersectionResults` reports a key as unrecognized only when
+ * *every* side rejects it — so the emitted schema has to pool them too, and folding the members
+ * into one object is the encoding that says so on every target.
+ *
+ * This runs from `finalize`, after `extractDefs`, which is what keeps it clear of the `$ref`
+ * machinery: a member extracted into `$defs` is already a `$ref` by now and declines to fold, so it
+ * keeps its reference and its own closedness rather than being inlined as a stale copy. */
+function foldIntersection(json) {
+    const allOf = json.allOf;
+    if (!Array.isArray(allOf) || allOf.length < 2)
+        return;
+    // An `override` runs before this pass and may have written object keywords onto the intersection itself. Those are deliberate, so decline rather than overwrite them.
+    for (const key of FOLDABLE_KEYS)
+        if (key in json)
+            return;
+    // An intersection distributes over a union: `A & (X | Y)` is `(A & X) | (A & Y)`. Only the first union is distributed over; a second one stays among the members every branch folds against, where it fails the object check and declines the whole intersection rather than multiplying out.
+    const unions = allOf.filter((m) => UNION_KEYS.some((k) => Array.isArray(m[k])));
+    let folded = null;
+    if (!unions.length) {
+        folded = foldObjects(allOf);
+    }
+    else {
+        const union = unions[0];
+        const keyword = UNION_KEYS.find((k) => Array.isArray(union[k]));
+        if (Object.keys(union).length !== 1)
+            return;
+        const rest = allOf.filter((m) => m !== union);
+        const branches = union[keyword].map((branch) => foldObjects([...rest, branch]));
+        if (branches.some((b) => !b))
+            return;
+        folded = { [keyword]: branches };
+    }
+    if (!folded)
+        return;
+    delete json.allOf;
+    assignProps(json, folded);
+}
+function to_json_schema_finalize(ctx, schema) {
+    const root = ctx.seen.get(schema);
+    if (!root)
+        throw new Error("Unprocessed schema. This is a bug in Zod.");
+    // flatten refs - inherit properties from parent schemas
+    const flattenRef = (zodSchema) => {
+        const seen = ctx.seen.get(zodSchema);
+        // already processed
+        if (seen.ref === null)
+            return;
+        const schema = seen.def ?? seen.schema;
+        const _cached = { ...schema };
+        const ref = seen.ref;
+        seen.ref = null; // prevent infinite recursion
+        if (ref) {
+            flattenRef(ref);
+            const refSeen = ctx.seen.get(ref);
+            const refSchema = refSeen.schema;
+            // merge referenced schema into current
+            if (refSchema.$ref && (ctx.target === "draft-07" || ctx.target === "draft-04" || ctx.target === "openapi-3.0")) {
+                // older drafts can't combine $ref with other properties
+                schema.allOf = schema.allOf ?? [];
+                schema.allOf.push(refSchema);
+            }
+            else {
+                assignProps(schema, refSchema);
+            }
+            // restore child's own properties (child wins)
+            assignProps(schema, _cached);
+            const isParentRef = zodSchema._zod.parent === ref;
+            // For parent chain, child is a refinement - remove parent-only properties
+            if (isParentRef) {
+                for (const key in schema) {
+                    if (key === "$ref" || key === "allOf")
+                        continue;
+                    if (!(key in _cached)) {
+                        delete schema[key];
+                    }
+                }
+            }
+            // When ref was extracted to $defs, remove properties that match the definition
+            if (refSchema.$ref && refSeen.def) {
+                for (const key in schema) {
+                    if (key === "$ref" || key === "allOf")
+                        continue;
+                    if (key in refSeen.def && JSON.stringify(schema[key]) === JSON.stringify(refSeen.def[key])) {
+                        delete schema[key];
+                    }
+                }
+            }
+        }
+        // If parent was extracted (has $ref), propagate $ref to this schema. This handles cases like: readonly().meta({id}).describe() where processor sets ref to innerType but parent should be referenced
+        const parent = zodSchema._zod.parent;
+        if (parent && parent !== ref) {
+            // Ensure parent is processed first so its def has inherited properties
+            flattenRef(parent);
+            const parentSeen = ctx.seen.get(parent);
+            if (parentSeen?.schema.$ref) {
+                schema.$ref = parentSeen.schema.$ref;
+                // De-duplicate with parent's definition
+                if (parentSeen.def) {
+                    for (const key in schema) {
+                        if (key === "$ref" || key === "allOf")
+                            continue;
+                        if (key in parentSeen.def && JSON.stringify(schema[key]) === JSON.stringify(parentSeen.def[key])) {
+                            delete schema[key];
+                        }
+                    }
+                }
+            }
+        }
+        // execute overrides
+        ctx.override({
+            zodSchema: zodSchema,
+            jsonSchema: schema,
+            path: seen.path ?? [],
+        });
+    };
+    // Flattening walks the whole map and clears each `ref` as it goes, so a second call over the same map is a no-op scan. Skip it outright once it has run for a registry conversion.
+    if (!ctx.external || ctx.sharedEmitDoneFor !== ctx.external) {
+        for (const entry of [...ctx.seen.entries()].reverse()) {
+            flattenRef(entry[0]);
+        }
+        if (ctx.target !== "openapi-3.0") {
+            for (const entry of ctx.seen.entries()) {
+                compactTypeUnion(entry[1].def ?? entry[1].schema);
+            }
+        }
+        for (const rewrite of ctx.deferred)
+            rewrite();
+        // After flattening, every member that was extracted is a `$ref`, so the fold sees the final shape. A schema that inherits an intersection — through `z.lazy`, or any `ref` chain — holds the same `allOf` array, so fold by array identity to catch every copy.
+        if (ctx.intersections.length) {
+            const carriers = new Map();
+            for (const seen of ctx.seen.values()) {
+                for (const json of [seen.schema, seen.def]) {
+                    const allOf = json?.allOf;
+                    if (!Array.isArray(allOf))
+                        continue;
+                    const existing = carriers.get(allOf);
+                    if (existing)
+                        existing.push(json);
+                    else
+                        carriers.set(allOf, [json]);
+                }
+            }
+            for (const allOf of ctx.intersections) {
+                for (const json of carriers.get(allOf) ?? [])
+                    foldIntersection(json);
+            }
+        }
+    }
+    const result = {};
+    if (ctx.target === "draft-2020-12") {
+        result.$schema = "https://json-schema.org/draft/2020-12/schema";
+    }
+    else if (ctx.target === "draft-07") {
+        result.$schema = "http://json-schema.org/draft-07/schema#";
+    }
+    else if (ctx.target === "draft-04") {
+        result.$schema = "http://json-schema.org/draft-04/schema#";
+    }
+    else if (ctx.target === "openapi-3.0") {
+        // OpenAPI 3.0 schema objects should not include a $schema property
+    }
+    else {
+        // Arbitrary string values are allowed but won't have a $schema property set
+    }
+    if (ctx.external?.uri) {
+        const id = ctx.external.registry.get(schema)?.id;
+        if (!id)
+            throw new Error("Schema is missing an `id` property");
+        result.$id = ctx.external.uri(id);
+    }
+    // when the root was extracted into $defs, `root.schema` is the `$ref` wrapper and `root.def` is the body that now lives under $defs
+    assignProps(result, root.defId ? root.schema : (root.def ?? root.schema));
+    // The `id` in `.meta()` is a Zod-specific registration tag used to extract schemas into $defs — it is not user-facing JSON Schema metadata. Strip it from the output body where it would otherwise leak. The id is preserved implicitly via the $defs key (and via $ref paths).
+    const rootMetaId = ctx.metadataRegistry.get(schema)?.id;
+    if (rootMetaId !== undefined && result.id === rootMetaId)
+        delete result.id;
+    // build defs object. With `external`, `defs` is the shared object every schema writes into, so the same entries are reassigned on every call. Without it, `defs` is fresh per call and must be rebuilt.
+    const defs = ctx.external?.defs ?? {};
+    if (!ctx.external || ctx.sharedEmitDoneFor !== ctx.external) {
+        for (const entry of ctx.seen.entries()) {
+            const seen = entry[1];
+            if (seen.def && seen.defId) {
+                if (seen.def.id === seen.defId)
+                    delete seen.def.id;
+                util_assignProp(defs, seen.defId, seen.def);
+            }
+        }
+    }
+    if (ctx.external)
+        ctx.sharedEmitDoneFor = ctx.external;
+    // set definitions in result
+    if (ctx.external) {
+    }
+    else {
+        if (Object.keys(defs).length > 0) {
+            if (ctx.target === "draft-2020-12") {
+                result.$defs = defs;
+            }
+            else {
+                result.definitions = defs;
+            }
+        }
+    }
+    try {
+        // this "finalizes" this schema and ensures all cycles are removed each call to finalize() is functionally independent though the seen map is shared
+        const finalized = JSON.parse(JSON.stringify(result));
+        Object.defineProperty(finalized, "~standard", {
+            value: {
+                ...schema["~standard"],
+                jsonSchema: {
+                    input: createStandardJSONSchemaMethod(schema, "input", ctx.processors),
+                    output: createStandardJSONSchemaMethod(schema, "output", ctx.processors),
+                },
+            },
+            enumerable: false,
+            writable: false,
+        });
+        return finalized;
+    }
+    catch (_err) {
+        throw new Error("Error converting schema to JSON.");
+    }
+}
+function isTransforming(_schema, _ctx) {
+    const ctx = _ctx ?? { seen: new Set() };
+    if (ctx.seen.has(_schema))
+        return false;
+    ctx.seen.add(_schema);
+    const def = _schema._zod.def;
+    if (def.type === "transform")
+        return true;
+    if (def.type === "array")
+        return isTransforming(def.element, ctx);
+    if (def.type === "set")
+        return isTransforming(def.valueType, ctx);
+    if (def.type === "lazy")
+        return isTransforming(def.getter(), ctx);
+    if (def.type === "promise" ||
+        def.type === "optional" ||
+        def.type === "nonoptional" ||
+        def.type === "nullable" ||
+        def.type === "readonly" ||
+        def.type === "default" ||
+        def.type === "prefault" ||
+        def.type === "catch") {
+        return isTransforming(def.innerType, ctx);
+    }
+    if (def.type === "intersection") {
+        return isTransforming(def.left, ctx) || isTransforming(def.right, ctx);
+    }
+    if (def.type === "record" || def.type === "map") {
+        return isTransforming(def.keyType, ctx) || isTransforming(def.valueType, ctx);
+    }
+    if (def.type === "pipe") {
+        if (_schema._zod.traits.has("$ZodCodec"))
+            return true;
+        return isTransforming(def.in, ctx) || isTransforming(def.out, ctx);
+    }
+    if (def.type === "object") {
+        for (const key in def.shape) {
+            if (isTransforming(def.shape[key], ctx))
+                return true;
+        }
+        return false;
+    }
+    if (def.type === "union") {
+        for (const option of def.options) {
+            if (isTransforming(option, ctx))
+                return true;
+        }
+        return false;
+    }
+    if (def.type === "tuple") {
+        for (const item of def.items) {
+            if (isTransforming(item, ctx))
+                return true;
+        }
+        if (def.rest && isTransforming(def.rest, ctx))
+            return true;
+        return false;
+    }
+    return false;
+}
+/**
+ * Creates a toJSONSchema method for a schema instance.
+ * This encapsulates the logic of initializing context, processing, extracting defs, and finalizing.
+ */
+const createToJSONSchemaMethod = (schema, processors = {}) => (params) => {
+    const ctx = to_json_schema_initializeContext({ ...params, processors });
+    to_json_schema_processSchema(schema, ctx);
+    to_json_schema_extractDefs(ctx, schema);
+    return to_json_schema_finalize(ctx, schema);
+};
+const createStandardJSONSchemaMethod = (schema, io, processors = {}) => (params) => {
+    const { libraryOptions, target } = params ?? {};
+    const ctx = to_json_schema_initializeContext({ ...(libraryOptions ?? {}), target, io, processors });
+    to_json_schema_processSchema(schema, ctx);
+    to_json_schema_extractDefs(ctx, schema);
+    return to_json_schema_finalize(ctx, schema);
+};
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/json-schema-processors.js
+
+
+
+
+const narrowMin = (agg, key, value) => {
+    if (agg[key] === undefined || value > agg[key])
+        agg[key] = value;
+};
+const narrowMax = (agg, key, value) => {
+    if (agg[key] === undefined || value < agg[key])
+        agg[key] = value;
+};
+const narrowBoth = (agg, value) => {
+    narrowMin(agg, "minimum", value);
+    narrowMax(agg, "maximum", value);
+};
+const addDivisor = (agg, value) => {
+    agg.multipleOf ?? (agg.multipleOf = []);
+    if (!agg.multipleOf.includes(value))
+        agg.multipleOf.push(value);
+};
+const addPattern = (agg, pattern) => {
+    agg.patterns ?? (agg.patterns = new Set());
+    agg.patterns.add(pattern);
+};
+const intersectMime = (agg, mime) => {
+    agg.mime = agg.mime ? agg.mime.filter((m) => mime.includes(m)) : [...mime];
+};
+// last-wins, matching the bag's historical write order; the flag keeps an integer format from being lost to a later float one
+const setFormat = (agg, format) => {
+    agg.format = format;
+    if (format.includes("int"))
+        agg.isInt = true;
+};
+const minContributor = (agg, def) => narrowMin(agg, "minimum", def.minimum);
+const maxContributor = (agg, def) => narrowMax(agg, "maximum", def.maximum);
+const formatContributor = (ranges) => (agg, def) => {
+    setFormat(agg, def.format);
+    const [minimum, maximum] = ranges[def.format];
+    narrowMin(agg, "minimum", minimum);
+    narrowMax(agg, "maximum", maximum);
+};
+const contributors = {
+    greater_than: (agg, def) => narrowMin(agg, def.inclusive ? "minimum" : "exclusiveMinimum", def.value),
+    less_than: (agg, def) => narrowMax(agg, def.inclusive ? "maximum" : "exclusiveMaximum", def.value),
+    multiple_of: (agg, def) => addDivisor(agg, def.value),
+    number_format: formatContributor(NUMBER_FORMAT_RANGES),
+    bigint_format: formatContributor(BIGINT_FORMAT_RANGES),
+    min_length: minContributor,
+    max_length: maxContributor,
+    length_equals: (agg, def) => narrowBoth(agg, def.length),
+    min_size: minContributor,
+    max_size: maxContributor,
+    size_equals: (agg, def) => narrowBoth(agg, def.size),
+    string_format: (agg, def) => {
+        setFormat(agg, def.format);
+        if (def.pattern)
+            addPattern(agg, def.pattern);
+        if (def.format === "base64" || def.format === "base64url")
+            agg.contentEncoding = def.format;
+        if (def.local || def.precision === -1)
+            agg.laxFormat = true;
+    },
+    mime_type: (agg, def) => intersectMime(agg, def.mime),
+};
+function aggregateChecks(schema) {
+    const agg = {};
+    const def = schema._zod.def;
+    // a format schema is its own first check, same rule as $ZodType init
+    const list = schema._zod.traits.has("$ZodCheck")
+        ? [schema, ...(def.checks ?? [])]
+        : (def.checks ?? []);
+    for (const ch of list)
+        contributors[ch._zod.def.check]?.(agg, ch._zod.def);
+    // reconcile with the bag so third-party onattach contributions still land; first-party residue is never tighter than the fold, so merging it back is idempotent for one and additive for the other
+    const bag = schema._zod.bag;
+    if (bag.minimum !== undefined)
+        narrowMin(agg, "minimum", bag.minimum);
+    if (bag.exclusiveMinimum !== undefined)
+        narrowMin(agg, "exclusiveMinimum", bag.exclusiveMinimum);
+    if (bag.maximum !== undefined)
+        narrowMax(agg, "maximum", bag.maximum);
+    if (bag.exclusiveMaximum !== undefined)
+        narrowMax(agg, "exclusiveMaximum", bag.exclusiveMaximum);
+    if (bag.multipleOf !== undefined)
+        addDivisor(agg, bag.multipleOf);
+    if (bag.format !== undefined) {
+        agg.format ?? (agg.format = bag.format);
+        if (bag.format.includes("int"))
+            agg.isInt = true;
+    }
+    if (bag.mime)
+        intersectMime(agg, bag.mime);
+    for (const pattern of bag.patterns ?? [])
+        addPattern(agg, pattern);
+    return agg;
+}
+const formatMap = {
+    guid: "uuid",
+    url: "uri",
+    datetime: "date-time",
+    json_string: "json-string",
+    regex: "", // do not set
+};
+// ==================== SIMPLE TYPE PROCESSORS ====================
+// the runtime patterns are lax so parse paths never overflow the regex stack; the emitted schema swaps in the exact block forms, which zod itself never executes
+const exactPatterns = new Map([
+    [base64Charset, base64],
+    [base64urlCharset, base64url],
+]);
+const exactPattern = (p) => exactPatterns.get(p) ?? p;
+const stringProcessor = (schema, ctx, _json, _params) => {
+    const json = _json;
+    json.type = "string";
+    const { minimum, maximum, format, patterns, contentEncoding, laxFormat } = aggregateChecks(schema);
+    if (typeof minimum === "number")
+        json.minLength = minimum;
+    if (typeof maximum === "number")
+        json.maxLength = maximum;
+    // custom pattern overrides format
+    if (format) {
+        json.format = formatMap[format] ?? format;
+        if (json.format === "")
+            delete json.format; // empty format is not valid
+        // `z.iso.time()` is never full-time, and `laxFormat` carries the datetime shapes that also accept what their keyword forbids
+        if (format === "time" || laxFormat) {
+            delete json.format;
+        }
+    }
+    if (contentEncoding)
+        json.contentEncoding = contentEncoding;
+    if (patterns && patterns.size > 0) {
+        const patternList = [...patterns].map(exactPattern);
+        if (patternList.length === 1)
+            json.pattern = patternList[0].source;
+        else if (patternList.length > 1) {
+            json.allOf = [
+                ...patternList.map((regex) => ({
+                    ...(ctx.target === "draft-07" || ctx.target === "draft-04" || ctx.target === "openapi-3.0"
+                        ? { type: "string" }
+                        : {}),
+                    pattern: regex.source,
+                })),
+            ];
+        }
+    }
+};
+const numberProcessor = (schema, ctx, _json, params) => {
+    const json = _json;
+    const { minimum, maximum, multipleOf, exclusiveMaximum, exclusiveMinimum, isInt } = aggregateChecks(schema);
+    json.type = isInt ? "integer" : "number";
+    // when both minimum and exclusiveMinimum exist, pick the more restrictive one
+    const exMin = typeof exclusiveMinimum === "number" && exclusiveMinimum >= (minimum ?? Number.NEGATIVE_INFINITY);
+    const exMax = typeof exclusiveMaximum === "number" && exclusiveMaximum <= (maximum ?? Number.POSITIVE_INFINITY);
+    const legacy = ctx.target === "draft-04" || ctx.target === "openapi-3.0";
+    if (exMin) {
+        if (legacy) {
+            json.minimum = exclusiveMinimum;
+            json.exclusiveMinimum = true;
+        }
+        else {
+            json.exclusiveMinimum = exclusiveMinimum;
+        }
+    }
+    else if (typeof minimum === "number") {
+        json.minimum = minimum;
+    }
+    if (exMax) {
+        if (legacy) {
+            json.maximum = exclusiveMaximum;
+            json.exclusiveMaximum = true;
+        }
+        else {
+            json.exclusiveMaximum = exclusiveMaximum;
+        }
+    }
+    else if (typeof maximum === "number") {
+        json.maximum = maximum;
+    }
+    if (multipleOf) {
+        // JSON Schema requires a divisor strictly greater than zero, and a non-finite one does not survive JSON at all. A negative divisor accepts exactly what its absolute value accepts, so it still maps; zero, NaN and Infinity have no keyword form.
+        const divisors = new Set();
+        for (const divisor of multipleOf) {
+            if (Number.isFinite(divisor) && divisor !== 0)
+                divisors.add(Math.abs(divisor));
+            else
+                handleUnrepresentable(schema, ctx, json, params, `A multipleOf divisor of ${divisor} cannot be represented in JSON Schema`);
+        }
+        // chained divisors are a conjunction the keyword cannot carry alone, so extras ride an allOf, same as stacked patterns
+        const [first, ...rest] = divisors;
+        if (first !== undefined)
+            json.multipleOf = first;
+        if (rest.length)
+            json.allOf = [...(json.allOf ?? []), ...rest.map((m) => ({ multipleOf: m }))];
+    }
+};
+const booleanProcessor = (_schema, _ctx, json, _params) => {
+    json.type = "boolean";
+};
+const bigintProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "BigInt cannot be represented in JSON Schema");
+};
+const symbolProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Symbols cannot be represented in JSON Schema");
+};
+const nullProcessor = (_schema, ctx, json, _params) => {
+    if (ctx.target === "openapi-3.0") {
+        json.type = "string";
+        json.nullable = true;
+        json.enum = [null];
+    }
+    else {
+        json.type = "null";
+    }
+};
+const undefinedProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Undefined cannot be represented in JSON Schema");
+};
+const voidProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Void cannot be represented in JSON Schema");
+};
+const neverProcessor = (_schema, _ctx, json, _params) => {
+    json.not = {};
+};
+const anyProcessor = (_schema, _ctx, _json, _params) => {
+    // empty schema accepts anything
+};
+const unknownProcessor = (_schema, _ctx, _json, _params) => {
+    // empty schema accepts anything
+};
+const dateProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Date cannot be represented in JSON Schema");
+};
+const enumProcessor = (schema, _ctx, json, _params) => {
+    const def = schema._zod.def;
+    const values = getEnumValues(def.entries);
+    // an empty enum accepts nothing, same as z.never()
+    if (values.length === 0) {
+        json.not = {};
+        return;
+    }
+    // Number enums can have both string and number values
+    if (values.every((v) => typeof v === "number"))
+        json.type = "number";
+    if (values.every((v) => typeof v === "string"))
+        json.type = "string";
+    json.enum = values;
+};
+const literalProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    // a literal with no values accepts nothing, same as z.never()
+    if (def.values.length === 0) {
+        json.not = {};
+        return;
+    }
+    const vals = [];
+    for (const val of def.values) {
+        if (val === undefined) {
+            // a custom schema replaces the whole literal, so there is nothing left to accumulate
+            if (handleUnrepresentable(schema, ctx, json, params, "Literal `undefined` cannot be represented in JSON Schema"))
+                return;
+            // otherwise do not add to vals
+        }
+        else if (typeof val === "bigint") {
+            if (handleUnrepresentable(schema, ctx, json, params, "BigInt literals cannot be represented in JSON Schema"))
+                return;
+            vals.push(Number(val));
+        }
+        else {
+            vals.push(val);
+        }
+    }
+    if (vals.length === 0) {
+        // do nothing (an undefined literal was stripped)
+    }
+    else if (vals.length === 1) {
+        const val = vals[0];
+        json.type = val === null ? "null" : typeof val;
+        if (ctx.target === "draft-04" || ctx.target === "openapi-3.0") {
+            json.enum = [val];
+        }
+        else {
+            json.const = val;
+        }
+    }
+    else {
+        if (vals.every((v) => typeof v === "number"))
+            json.type = "number";
+        if (vals.every((v) => typeof v === "string"))
+            json.type = "string";
+        if (vals.every((v) => typeof v === "boolean"))
+            json.type = "boolean";
+        if (vals.every((v) => v === null))
+            json.type = "null";
+        json.enum = vals;
+    }
+};
+const nanProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "NaN cannot be represented in JSON Schema");
+};
+const templateLiteralProcessor = (schema, _ctx, json, _params) => {
+    const _json = json;
+    const pattern = schema._zod.pattern;
+    if (!pattern)
+        throw new Error("Pattern not found in template literal");
+    _json.type = "string";
+    _json.pattern = pattern.source;
+};
+const fileProcessor = (schema, _ctx, json, _params) => {
+    const _json = json;
+    _json.type = "string";
+    _json.format = "binary";
+    _json.contentEncoding = "binary";
+    const { minimum, maximum, mime } = aggregateChecks(schema);
+    if (minimum !== undefined)
+        _json.minLength = minimum;
+    if (maximum !== undefined)
+        _json.maxLength = maximum;
+    if (!mime)
+        return;
+    // an empty intersection means the mime checks share no value, so nothing passes at runtime; `anyOf` must be non-empty, so the false schema is `not: {}`
+    if (mime.length === 0)
+        _json.not = {};
+    else if (mime.length === 1)
+        _json.contentMediaType = mime[0];
+    // only contentMediaType differs, so the shared props stay at the root
+    else
+        _json.anyOf = mime.map((m) => ({ contentMediaType: m }));
+};
+const successProcessor = (_schema, _ctx, json, _params) => {
+    json.type = "boolean";
+};
+const customProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Custom types cannot be represented in JSON Schema");
+};
+const functionProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Function types cannot be represented in JSON Schema");
+};
+const transformProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Transforms cannot be represented in JSON Schema");
+};
+const mapProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Map cannot be represented in JSON Schema");
+};
+const setProcessor = (schema, ctx, json, params) => {
+    handleUnrepresentable(schema, ctx, json, params, "Set cannot be represented in JSON Schema");
+};
+// ==================== COMPOSITE TYPE PROCESSORS ====================
+const arrayProcessor = (schema, ctx, _json, params) => {
+    const json = _json;
+    const def = schema._zod.def;
+    const { minimum, maximum } = aggregateChecks(schema);
+    if (typeof minimum === "number")
+        json.minItems = minimum;
+    if (typeof maximum === "number")
+        json.maxItems = maximum;
+    json.type = "array";
+    json.items = to_json_schema_processSchema(def.element, ctx, {
+        ...params,
+        path: [...params.path, "items"],
+    });
+};
+// Transform and catch set `optin = "optional"` at runtime so the parser lets them observe an
+// absent key, but their declared input type stays required. An input JSON Schema describes the
+// declared type, so resolve past them to the schema that actually carries the optionality.
+// Used by both `objectProcessor` (for `required`) and `tupleProcessor` (for `minItems`); see
+// wiki/optionality.md, "The JSON Schema emitter reads the *static* value".
+function inputOptin(schema) {
+    const def = schema._zod.def;
+    if (def.type === "pipe" && def.in._zod.traits.has("$ZodTransform")) {
+        return inputOptin(def.out);
+    }
+    if (def.type === "catch") {
+        return inputOptin(def.innerType);
+    }
+    return schema._zod.optin;
+}
+const objectProcessor = (schema, ctx, _json, params) => {
+    const json = _json;
+    const def = schema._zod.def;
+    const shape = def.shape;
+    // dropping it while still emitting `additionalProperties: false` would emit a schema that rejects data this one requires
+    const symbolKeys = Object.getOwnPropertySymbols(shape);
+    if (symbolKeys.length &&
+        handleUnrepresentable(schema, ctx, json, params, "Symbol keys cannot be represented in JSON Schema")) {
+        return;
+    }
+    json.type = "object";
+    json.properties = {};
+    for (const key in shape) {
+        // assignProp so a __proto__ key becomes an own property instead of hitting the inherited setter on the plain {} we build into
+        util_assignProp(json.properties, key, to_json_schema_processSchema(shape[key], ctx, {
+            ...params,
+            path: [...params.path, "properties", key],
+        }));
+    }
+    // required keys
+    const requiredKeys = [];
+    for (const key of Object.keys(shape)) {
+        const field = def.shape[key];
+        if (ctx.io === "input" ? inputOptin(field) === undefined : field._zod.optout === undefined) {
+            requiredKeys.push(key);
+        }
+    }
+    if (requiredKeys.length > 0) {
+        json.required = requiredKeys;
+    }
+    // catchall
+    if (def.catchall?._zod.def.type === "never") {
+        // strict
+        json.additionalProperties = false;
+    }
+    else if (!def.catchall) {
+        // regular
+        if (ctx.io === "output")
+            json.additionalProperties = false;
+    }
+    else if (def.catchall) {
+        json.additionalProperties = to_json_schema_processSchema(def.catchall, ctx, {
+            ...params,
+            path: [...params.path, "additionalProperties"],
+        });
+    }
+};
+const unionProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    // Exclusive unions (inclusive === false) use oneOf (exactly one match) instead of anyOf (one or more matches). This includes both z.xor() and discriminated unions
+    const isExclusive = def.inclusive === false;
+    const options = def.options.map((x, i) => to_json_schema_processSchema(x, ctx, {
+        ...params,
+        path: [...params.path, isExclusive ? "oneOf" : "anyOf", i],
+    }));
+    if (isExclusive) {
+        json.oneOf = options;
+    }
+    else {
+        json.anyOf = options;
+    }
+};
+const intersectionProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    const a = to_json_schema_processSchema(def.left, ctx, {
+        ...params,
+        path: [...params.path, "allOf", 0],
+    });
+    const b = to_json_schema_processSchema(def.right, ctx, {
+        ...params,
+        path: [...params.path, "allOf", 1],
+    });
+    const isSimpleIntersection = (val) => "allOf" in val && Object.keys(val).length === 1;
+    const allOf = [
+        ...(isSimpleIntersection(a) ? a.allOf : [a]),
+        ...(isSimpleIntersection(b) ? b.allOf : [b]),
+    ];
+    json.allOf = allOf;
+    // Recorded innermost first, so a nested intersection has already folded by the time this one is considered. The array is the handle rather than the schema, because a wrapper that inherits this schema shares the same array; `finalize` folds every object holding it. See `foldIntersection`.
+    ctx.intersections.push(allOf);
+};
+const tupleProcessor = (schema, ctx, _json, params) => {
+    const json = _json;
+    const def = schema._zod.def;
+    json.type = "array";
+    const prefixPath = ctx.target === "draft-2020-12" ? "prefixItems" : "items";
+    const restPath = ctx.target === "draft-2020-12" ? "items" : ctx.target === "openapi-3.0" ? "items" : "additionalItems";
+    const prefixItems = def.items.map((x, i) => to_json_schema_processSchema(x, ctx, {
+        ...params,
+        path: [...params.path, prefixPath, i],
+    }));
+    const rest = def.rest
+        ? to_json_schema_processSchema(def.rest, ctx, {
+            ...params,
+            path: [...params.path, restPath, ...(ctx.target === "openapi-3.0" ? [def.items.length] : [])],
+        })
+        : null;
+    let minItems = def.items.length;
+    while (minItems > 0) {
+        const item = def.items[minItems - 1];
+        const optional = ctx.io === "input" ? inputOptin(item) !== undefined : item._zod.optout === "optional";
+        if (!optional)
+            break;
+        minItems--;
+    }
+    const maxItems = def.items.length;
+    const isClosed = !def.rest;
+    if (ctx.target === "draft-2020-12") {
+        json.prefixItems = prefixItems;
+        if (isClosed) {
+            json.items = false;
+        }
+        else if (rest) {
+            json.items = rest;
+        }
+        if (minItems > 0)
+            json.minItems = minItems;
+        if (isClosed)
+            json.maxItems = maxItems;
+    }
+    else if (ctx.target === "openapi-3.0") {
+        json.items = {
+            anyOf: prefixItems,
+        };
+        if (rest) {
+            json.items.anyOf.push(rest);
+        }
+        if (minItems > 0)
+            json.minItems = minItems;
+        if (isClosed)
+            json.maxItems = maxItems;
+    }
+    else {
+        json.items = prefixItems;
+        if (isClosed) {
+            json.additionalItems = false;
+        }
+        else if (rest) {
+            json.additionalItems = rest;
+        }
+        if (minItems > 0)
+            json.minItems = minItems;
+        if (isClosed)
+            json.maxItems = maxItems;
+    }
+    // explicit user-defined length checks take precedence
+    const { minimum, maximum } = aggregateChecks(schema);
+    if (typeof minimum === "number")
+        json.minItems = minimum;
+    if (typeof maximum === "number")
+        json.maxItems = maximum;
+};
+/** JSON object keys are always strings, so a numeric record key schema is re-expressed over the
+ * numeric-string form the record parser matches. Deferred to `finalize`, after the flatten: a key
+ * behind a wrapper only carries its own `type` before then, and a union key only has its branches.
+ *
+ * A numeric bound cannot apply to a property name, so `minimum` and its siblings are dropped rather
+ * than carried over: keeping them beside `type: "string"` reproduces the match-nothing schema this
+ * exists to fix. A key that carries one therefore emits wider than the record parses — `z.record(z.number().min(5), V)`
+ * accepts `"3"` — which is the deliberate trade, since throwing on it would reject an ordinary schema
+ * outright. */
+function stringifyKeyNames(bySchema, json, visited) {
+    // an extracted key that rewrites cannot go on sharing its definition — the string form a key position needs is not the number form every other reference wants — so it inlines. One that does not rewrite keeps the `$ref`.
+    if (json.$ref) {
+        // a recursive key holds its own reference inside its definition, so a node already on the path is left alone rather than resolved again
+        if (visited.has(json))
+            return json;
+        visited.add(json);
+        const def = bySchema.get(json)?.def;
+        if (!def)
+            return json;
+        const inlined = stringifyKeyNames(bySchema, def, visited);
+        return inlined === def ? json : inlined;
+    }
+    for (const keyword of ["anyOf", "oneOf"]) {
+        const branches = json[keyword];
+        if (!Array.isArray(branches))
+            continue;
+        const mapped = branches.map((branch) => stringifyKeyNames(bySchema, branch, visited));
+        // rebuilding regardless would detach a key that had nothing to re-express, dropping its `$ref` and leaking the internal `id`
+        if (mapped.some((branch, i) => branch !== branches[i]))
+            json = { ...json, [keyword]: mapped };
+    }
+    // a member that already admits a string leaves the key unconstrained, so the node's own type re-expresses only when every member is numeric
+    const types = Array.isArray(json.type) ? json.type : [json.type];
+    const numericType = !types.includes("string") && types.some((t) => t === "number" || t === "integer");
+    // a heterogeneous key carries no type at all, so its numeric members are caught here instead
+    const values = json.enum ?? (json.const !== undefined ? [json.const] : undefined);
+    if (!numericType && !values?.some((v) => typeof v === "number"))
+        return json;
+    const { minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, format, id, ...rest } = json;
+    if (rest.enum)
+        rest.enum = rest.enum.map((v) => (typeof v === "number" ? String(v) : v));
+    else if (typeof rest.const === "number")
+        rest.const = String(rest.const);
+    // a heterogeneous key keeps its absent type: the stringified members already say what a key may be
+    if (!numericType)
+        return rest;
+    rest.type = "string";
+    if (!values)
+        rest.pattern = (types.includes("number") ? number : integer).source;
+    return rest;
+}
+/** Every record of one conversion, so the carriers are found in a single pass rather than once per record. */
+const pendingRecords = new WeakMap();
+function rewriteKeyNames(ctx) {
+    // an extracted key is resolved by the object `extractToDef` left in its place, so the map is built once rather than searched per reference. `_zod.toJSONSchema` can hand the same object to two schemas, so the first entry carrying a body wins, as a search would have found it.
+    const bySchema = new Map();
+    for (const entry of ctx.seen.values()) {
+        if (entry.def && !bySchema.has(entry.schema))
+            bySchema.set(entry.schema, entry);
+    }
+    const rewrites = new Map();
+    for (const record of pendingRecords.get(ctx) ?? []) {
+        const seen = ctx.seen.get(record);
+        const names = (seen?.def ?? seen?.schema)?.propertyNames;
+        if (!names || names === true || rewrites.has(names))
+            continue;
+        const rewritten = stringifyKeyNames(bySchema, names, new Set());
+        if (rewritten !== names)
+            rewrites.set(names, rewritten);
+    }
+    if (!rewrites.size)
+        return;
+    // the flatten has already copied each record's own properties onto every wrapper by reference, and an extracted body is another such copy, so every carrier holding a rewritten key is updated together
+    for (const entry of ctx.seen.values()) {
+        for (const carrier of [entry.schema, entry.def]) {
+            const rewritten = carrier && rewrites.get(carrier.propertyNames);
+            if (rewritten)
+                carrier.propertyNames = rewritten;
+        }
+    }
+}
+const recordProcessor = (schema, ctx, _json, params) => {
+    const json = _json;
+    const def = schema._zod.def;
+    json.type = "object";
+    // For looseRecord with regex patterns, use patternProperties. This correctly represents "only validate keys matching the pattern" semantics and composes well with allOf (intersections)
+    const keyType = def.keyType;
+    const patterns = aggregateChecks(keyType).patterns;
+    if (def.mode === "loose" && patterns && patterns.size > 0) {
+        // Use patternProperties for looseRecord with regex patterns
+        const valueSchema = to_json_schema_processSchema(def.valueType, ctx, {
+            ...params,
+            path: [...params.path, "patternProperties", "*"],
+        });
+        json.patternProperties = {};
+        for (const pattern of patterns) {
+            util_assignProp(json.patternProperties, exactPattern(pattern).source, valueSchema);
+        }
+    }
+    else {
+        // Default behavior: use propertyNames + additionalProperties
+        if (ctx.target === "draft-07" || ctx.target === "draft-2020-12") {
+            json.propertyNames = to_json_schema_processSchema(def.keyType, ctx, {
+                ...params,
+                path: [...params.path, "propertyNames"],
+            });
+            let pending = pendingRecords.get(ctx);
+            if (!pending) {
+                pending = [];
+                pendingRecords.set(ctx, pending);
+                ctx.deferred.push(() => rewriteKeyNames(ctx));
+            }
+            pending.push(schema);
+        }
+        json.additionalProperties = to_json_schema_processSchema(def.valueType, ctx, {
+            ...params,
+            path: [...params.path, "additionalProperties"],
+        });
+    }
+    // Add required for keys with discrete values (enum, literal, etc.)
+    const keyValues = keyType._zod.values;
+    // Every key shares one value schema, so an optional-in value makes the whole key set omittable on input. Output keeps them: the exhaustive branch assigns every key, even one whose value came back undefined.
+    const omittableOnInput = ctx.io === "input" && inputOptin(def.valueType) !== undefined;
+    if (keyValues && !def.partial && !omittableOnInput) {
+        const validKeyValues = [...keyValues].filter((v) => typeof v === "string" || typeof v === "number");
+        if (validKeyValues.length > 0) {
+            json.required = validKeyValues.map(String);
+        }
+    }
+};
+const nullableProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    const inner = to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    if (ctx.target === "openapi-3.0") {
+        seen.ref = def.innerType;
+        json.nullable = true;
+    }
+    else {
+        json.anyOf = [inner, { type: "null" }];
+    }
+};
+const nonoptionalProcessor = (schema, ctx, _json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+};
+/** Round-trips a default value through JSON so the emitted schema is guaranteed to be valid JSON.
+ * A BigInt has no reliable encoding, so it goes through `unrepresentable` like any other
+ * unrepresentable value. Returns a sentinel when the caller must not write a default of its own. */
+const UNREPRESENTABLE_DEFAULT = Symbol();
+function serializeDefaultValue(value, schema, ctx, json, params) {
+    let unrepresentable = false;
+    const serialized = JSON.stringify(value, (_, val) => {
+        if (typeof val !== "bigint")
+            return val;
+        unrepresentable = true;
+        return null;
+    });
+    if (!unrepresentable)
+        return JSON.parse(serialized);
+    handleUnrepresentable(schema, ctx, json, params, "BigInt defaults cannot be represented in JSON Schema");
+    return UNREPRESENTABLE_DEFAULT;
+}
+const defaultProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+    const value = serializeDefaultValue(def.defaultValue, schema, ctx, json, params);
+    if (value !== UNREPRESENTABLE_DEFAULT)
+        json.default = value;
+};
+const prefaultProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+    if (ctx.io !== "input")
+        return;
+    const value = serializeDefaultValue(def.defaultValue, schema, ctx, json, params);
+    if (value !== UNREPRESENTABLE_DEFAULT)
+        json._prefault = value;
+};
+const catchProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+    let catchValue;
+    try {
+        catchValue = def.catchValue(undefined);
+    }
+    catch {
+        handleUnrepresentable(schema, ctx, json, params, "Dynamic catch values are not supported in JSON Schema");
+        return;
+    }
+    json.default = catchValue;
+};
+const pipeProcessor = (schema, ctx, _json, params) => {
+    const def = schema._zod.def;
+    const inIsTransform = def.in._zod.traits.has("$ZodTransform");
+    const innerType = ctx.io === "input" ? (inIsTransform ? def.out : def.in) : def.out;
+    to_json_schema_processSchema(innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = innerType;
+};
+const readonlyProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+    json.readOnly = true;
+};
+const promiseProcessor = (schema, ctx, _json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+};
+const optionalProcessor = (schema, ctx, _json, params) => {
+    const def = schema._zod.def;
+    to_json_schema_processSchema(def.innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = def.innerType;
+};
+const lazyProcessor = (schema, ctx, _json, params) => {
+    const innerType = schema._zod.innerType;
+    to_json_schema_processSchema(innerType, ctx, params);
+    const seen = ctx.seen.get(schema);
+    seen.ref = innerType;
+};
+// ==================== ALL PROCESSORS ====================
+const allProcessors = {
+    string: stringProcessor,
+    number: numberProcessor,
+    boolean: booleanProcessor,
+    bigint: bigintProcessor,
+    symbol: symbolProcessor,
+    null: nullProcessor,
+    undefined: undefinedProcessor,
+    void: voidProcessor,
+    never: neverProcessor,
+    any: anyProcessor,
+    unknown: unknownProcessor,
+    date: dateProcessor,
+    enum: enumProcessor,
+    literal: literalProcessor,
+    nan: nanProcessor,
+    template_literal: templateLiteralProcessor,
+    file: fileProcessor,
+    success: successProcessor,
+    custom: customProcessor,
+    function: functionProcessor,
+    transform: transformProcessor,
+    map: mapProcessor,
+    set: setProcessor,
+    array: arrayProcessor,
+    object: objectProcessor,
+    union: unionProcessor,
+    intersection: intersectionProcessor,
+    tuple: tupleProcessor,
+    record: recordProcessor,
+    nullable: nullableProcessor,
+    nonoptional: nonoptionalProcessor,
+    default: defaultProcessor,
+    prefault: prefaultProcessor,
+    catch: catchProcessor,
+    pipe: pipeProcessor,
+    readonly: readonlyProcessor,
+    promise: promiseProcessor,
+    optional: optionalProcessor,
+    lazy: lazyProcessor,
+};
+function toJSONSchema(input, params) {
+    if ("_idmap" in input) {
+        // Registry case
+        const registry = input;
+        const ctx = initializeContext({ ...params, processors: allProcessors });
+        const defs = {};
+        // First pass: process all schemas to build the seen map
+        for (const entry of registry._idmap.entries()) {
+            const [_, schema] = entry;
+            processSchema(schema, ctx);
+        }
+        const schemas = {};
+        const external = {
+            registry,
+            uri: params?.uri,
+            defs,
+        };
+        // Update the context with external configuration
+        ctx.external = external;
+        // Second pass: emit each schema
+        for (const entry of registry._idmap.entries()) {
+            const [key, schema] = entry;
+            extractDefs(ctx, schema);
+            assignProp(schemas, key, finalize(ctx, schema));
+        }
+        if (Object.keys(defs).length > 0) {
+            const defsSegment = ctx.target === "draft-2020-12" ? "$defs" : "definitions";
+            schemas.__shared = {
+                [defsSegment]: defs,
+            };
+        }
+        return { schemas };
+    }
+    // Single schema case
+    const ctx = initializeContext({ ...params, processors: allProcessors });
+    processSchema(input, ctx);
+    extractDefs(ctx, input);
+    return finalize(ctx, input);
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/locales/en.js
+
+const en_error = () => {
+    const Sizable = {
+        string: { unit: "characters", verb: "to have" },
+        file: { unit: "bytes", verb: "to have" },
+        array: { unit: "items", verb: "to have" },
+        set: { unit: "items", verb: "to have" },
+        map: { unit: "entries", verb: "to have" },
+    };
+    function getSizing(origin) {
+        return Sizable[origin] ?? null;
+    }
+    const FormatDictionary = {
+        regex: "input",
+        email: "email address",
+        url: "URL",
+        emoji: "emoji",
+        uuid: "UUID",
+        uuidv4: "UUIDv4",
+        uuidv6: "UUIDv6",
+        nanoid: "nanoid",
+        guid: "GUID",
+        cuid: "cuid",
+        cuid2: "cuid2",
+        ulid: "ULID",
+        xid: "XID",
+        ksuid: "KSUID",
+        datetime: "ISO datetime",
+        date: "ISO date",
+        time: "ISO time",
+        duration: "ISO duration",
+        ipv4: "IPv4 address",
+        ipv6: "IPv6 address",
+        mac: "MAC address",
+        cidrv4: "IPv4 range",
+        cidrv6: "IPv6 range",
+        base64: "base64-encoded string",
+        base64url: "base64url-encoded string",
+        json_string: "JSON string",
+        e164: "E.164 number",
+        currency_code: "currency code",
+        credit_card: "credit card number",
+        iban: "IBAN",
+        jwt: "JWT",
+        template_literal: "input",
+    };
+    // type names: missing keys = do not translate (use raw value via ?? fallback)
+    const TypeDictionary = {
+        // Compatibility: "nan" -> "NaN" for display
+        nan: "NaN",
+        // All other type names omitted - they fall back to raw values via ?? operator
+    };
+    function getTypeName(type, input) {
+        if (type === "number" && typeof input === "number" && !Number.isFinite(input)) {
+            return String(input);
+        }
+        return TypeDictionary[type] ?? type;
+    }
+    return (issue) => {
+        switch (issue.code) {
+            case "invalid_type": {
+                const expected = getTypeName(issue.expected);
+                const receivedType = parsedType(issue.input);
+                const received = getTypeName(receivedType, issue.input);
+                return `Invalid input: expected ${expected}, received ${received}`;
+            }
+            case "invalid_value":
+                if (issue.values.length === 1)
+                    return `Invalid input: expected ${stringifyPrimitive(issue.values[0])}`;
+                return `Invalid option: expected one of ${joinValues(issue.values, "|")}`;
+            case "too_big": {
+                const adj = issue.exact ? "exactly " : issue.inclusive ? "<=" : "<";
+                const sizing = getSizing(issue.origin);
+                if (sizing)
+                    return `Too big: expected ${issue.origin ?? "value"} to have ${adj}${issue.maximum.toString()} ${sizing.unit ?? "elements"}`;
+                return `Too big: expected ${issue.origin ?? "value"} to be ${adj}${issue.maximum.toString()}`;
+            }
+            case "too_small": {
+                const adj = issue.exact ? "exactly " : issue.inclusive ? ">=" : ">";
+                const sizing = getSizing(issue.origin);
+                if (sizing) {
+                    return `Too small: expected ${issue.origin} to have ${adj}${issue.minimum.toString()} ${sizing.unit}`;
+                }
+                return `Too small: expected ${issue.origin} to be ${adj}${issue.minimum.toString()}`;
+            }
+            case "invalid_format": {
+                const _issue = issue;
+                if (_issue.format === "starts_with") {
+                    return `Invalid string: must start with "${_issue.prefix}"`;
+                }
+                if (_issue.format === "ends_with")
+                    return `Invalid string: must end with "${_issue.suffix}"`;
+                if (_issue.format === "includes")
+                    return `Invalid string: must include "${_issue.includes}"`;
+                if (_issue.format === "regex")
+                    return `Invalid string: must match pattern ${_issue.pattern}`;
+                return `Invalid ${FormatDictionary[_issue.format] ?? issue.format}`;
+            }
+            case "not_multiple_of":
+                return `Invalid number: must be a multiple of ${issue.divisor}`;
+            case "unrecognized_keys":
+                return `Unrecognized key${issue.keys.length > 1 ? "s" : ""}: ${joinValues(issue.keys, ", ")}`;
+            case "invalid_key":
+                return `Invalid key in ${issue.origin}`;
+            case "invalid_union":
+                if (issue.options && Array.isArray(issue.options) && issue.options.length > 0) {
+                    const opts = issue.options.map((o) => `'${o}'`).join(" | ");
+                    return `Invalid discriminator value. Expected ${opts}`;
+                }
+                if (issue.inclusive === false) {
+                    return "Invalid input: more than one option matched";
+                }
+                return "Invalid input";
+            case "invalid_element":
+                return `Invalid value in ${issue.origin}`;
+            default:
+                return `Invalid input`;
+        }
+    };
+};
+/* harmony default export */ function en() {
+    return {
+        localeError: en_error(),
+    };
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/errors.js
+
+
+/* Computing the message eagerly is expensive (pretty-printed JSON of all
+ * issues), so defer it until first read. The accessor functions and
+ * descriptors are shared across instances to keep error construction
+ * cheap; the computed message is cached on the internals object. The
+ * setter preserves plain assignment semantics for consumers that
+ * overwrite `message`. */
+function _getMessage() {
+    const internals = this._zod;
+    internals.message ?? (internals.message = JSON.stringify(internals.def, jsonStringifyReplacer, 2));
+    return internals.message;
+}
+function _setMessage(value) {
+    this._zod.message = value;
+}
+const _messageDesc = {
+    get: _getMessage,
+    set: _setMessage,
+    enumerable: true,
+    configurable: true,
+};
+const _issuesDesc = { value: undefined, enumerable: false };
+/* Prototypes that already carry the lazy `toString`. Seeded with the
+ * intrinsics so that `init` on a foreign object — it accepts any object —
+ * can never install an accessor onto a prototype we do not own. */
+const _installedToString = /* @__PURE__ */ new WeakSet([Object.prototype, Error.prototype]);
+const initializer = (inst, def) => {
+    inst.name = "$ZodError";
+    // `_zod` is already non-enumerable: $constructor's init defined it with this same descriptor
+    _issuesDesc.value = def;
+    Object.defineProperty(inst, "issues", _issuesDesc);
+    // Clear the shared slot; a retained `value` pins the last error's issues.
+    _issuesDesc.value = undefined;
+    Object.defineProperty(inst, "message", _messageDesc);
+    /* `toString` lives as a non-enumerable lazy getter on the shared
+     * prototype; on first access it caches a per-instance closure so
+     * detached usage still works. */
+    const proto = Object.getPrototypeOf(inst);
+    if (!_installedToString.has(proto)) {
+        _installedToString.add(proto);
+        Object.defineProperty(proto, "toString", {
+            configurable: true,
+            enumerable: false,
+            get() {
+                const value = () => this.message;
+                Object.defineProperty(this, "toString", { value, configurable: true, writable: true });
+                return value;
+            },
+            set(value) {
+                Object.defineProperty(this, "toString", { value, configurable: true, writable: true });
+            },
+        });
+    }
+};
+const $ZodError = $constructor("$ZodError", initializer);
+const $ZodRealError = $constructor("$ZodError", initializer, undefined, {
+    Parent: Error,
+});
+/** Get-or-create `obj[key]` as an own data property. A path segment naming an inherited member
+ * ("toString", "constructor") would otherwise read through to the prototype, and assigning
+ * "__proto__" would hit the setter instead of creating a key. */
+function node(obj, key, make) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+        if (key === "__proto__") {
+            Object.defineProperty(obj, key, { value: make(), writable: true, enumerable: true, configurable: true });
+        }
+        else {
+            obj[key] = make();
+        }
+    }
+    return obj[key];
+}
+function flattenError(error, mapper = (issue) => issue.message) {
+    const fieldErrors = {};
+    const formErrors = [];
+    for (const sub of error.issues) {
+        if (sub.path.length > 0) {
+            node(fieldErrors, sub.path[0], () => []).push(mapper(sub));
+        }
+        else {
+            formErrors.push(mapper(sub));
+        }
+    }
+    return { formErrors, fieldErrors };
+}
+function formatError(error, mapper = (issue) => issue.message) {
+    const fieldErrors = { _errors: [] };
+    const processError = (error, path = []) => {
+        for (const issue of error.issues) {
+            if (issue.code === "invalid_union" && issue.errors.length) {
+                issue.errors.map((issues) => processError({ issues }, [...path, ...issue.path]));
+            }
+            else if (issue.code === "invalid_key") {
+                processError({ issues: issue.issues }, [...path, ...issue.path]);
+            }
+            else if (issue.code === "invalid_element") {
+                processError({ issues: issue.issues }, [...path, ...issue.path]);
+            }
+            else {
+                const fullpath = [...path, ...issue.path];
+                if (fullpath.length === 0) {
+                    fieldErrors._errors.push(mapper(issue));
+                }
+                else {
+                    let curr = fieldErrors;
+                    let i = 0;
+                    while (i < fullpath.length) {
+                        const el = fullpath[i];
+                        const terminal = i === fullpath.length - 1;
+                        // `_errors` is reserved by this legacy format, so merge a matching path segment into the current node instead of treating its array as a child.
+                        if (el === "_errors") {
+                            if (terminal)
+                                curr._errors.push(mapper(issue));
+                            i++;
+                            continue;
+                        }
+                        // A path element may collide with an inherited property name such as
+                        // "__proto__" or "constructor". Truthiness checks read the prototype
+                        // (so no node is created, then ._errors.push throws), and bracket
+                        // assignment of "__proto__" hits the setter instead of creating an
+                        // own key. Guard the read with hasOwnProperty and create the node
+                        // with defineProperty so any path element becomes a real own key.
+                        if (!Object.prototype.hasOwnProperty.call(curr, el)) {
+                            Object.defineProperty(curr, el, {
+                                value: { _errors: [] },
+                                enumerable: true,
+                                writable: true,
+                                configurable: true,
+                            });
+                        }
+                        const node = curr[el];
+                        if (terminal) {
+                            node._errors.push(mapper(issue));
+                        }
+                        curr = node;
+                        i++;
+                    }
+                }
+            }
+        }
+    };
+    processError(error);
+    return fieldErrors;
+}
+function treeifyError(error, mapper = (issue) => issue.message) {
+    const result = { errors: [] };
+    const processError = (error, path = []) => {
+        var _a;
+        for (const issue of error.issues) {
+            if (issue.code === "invalid_union" && issue.errors.length) {
+                // regular union error
+                issue.errors.map((issues) => processError({ issues }, [...path, ...issue.path]));
+            }
+            else if (issue.code === "invalid_key") {
+                processError({ issues: issue.issues }, [...path, ...issue.path]);
+            }
+            else if (issue.code === "invalid_element") {
+                processError({ issues: issue.issues }, [...path, ...issue.path]);
+            }
+            else {
+                const fullpath = [...path, ...issue.path];
+                if (fullpath.length === 0) {
+                    result.errors.push(mapper(issue));
+                    continue;
+                }
+                let curr = result;
+                let i = 0;
+                while (i < fullpath.length) {
+                    const el = fullpath[i];
+                    const terminal = i === fullpath.length - 1;
+                    if (typeof el === "string") {
+                        curr.properties ?? (curr.properties = {});
+                        // el may collide with an inherited property name ("__proto__",
+                        // "constructor", ...); ??= reads the prototype so the node is never
+                        // created and curr.errors.push throws. Guard with hasOwnProperty and
+                        // create the node with defineProperty so "__proto__" becomes a real
+                        // own key rather than invoking the prototype setter.
+                        if (!Object.prototype.hasOwnProperty.call(curr.properties, el)) {
+                            Object.defineProperty(curr.properties, el, {
+                                value: { errors: [] },
+                                enumerable: true,
+                                writable: true,
+                                configurable: true,
+                            });
+                        }
+                        curr = curr.properties[el];
+                    }
+                    else {
+                        curr.items ?? (curr.items = []);
+                        (_a = curr.items)[el] ?? (_a[el] = { errors: [] });
+                        curr = curr.items[el];
+                    }
+                    if (terminal) {
+                        curr.errors.push(mapper(issue));
+                    }
+                    i++;
+                }
+            }
+        }
+    };
+    processError(error);
+    return result;
+}
+/** Format a ZodError as a human-readable string in the following form.
+ *
+ * From
+ *
+ * ```ts
+ * ZodError {
+ *   issues: [
+ *     {
+ *       expected: 'string',
+ *       code: 'invalid_type',
+ *       path: [ 'username' ],
+ *       message: 'Invalid input: expected string'
+ *     },
+ *     {
+ *       expected: 'number',
+ *       code: 'invalid_type',
+ *       path: [ 'favoriteNumbers', 1 ],
+ *       message: 'Invalid input: expected number'
+ *     }
+ *   ];
+ * }
  * ```
  *
+ * to
+ *
+ * ```
+ * username
+ *   ✖ Expected number, received string at "username
+ * favoriteNumbers[0]
+ *   ✖ Invalid input: expected number
+ * ```
  */
-fatal) {
-    if (check)
-        return ZodAny.create().superRefine((data, ctx) => {
-            const r = check(data);
-            if (r instanceof Promise) {
-                return r.then((r) => {
-                    if (!r) {
-                        const params = cleanParams(_params, data);
-                        const _fatal = params.fatal ?? fatal ?? true;
-                        ctx.addIssue({ code: "custom", ...params, fatal: _fatal });
-                    }
-                });
-            }
-            if (!r) {
-                const params = cleanParams(_params, data);
-                const _fatal = params.fatal ?? fatal ?? true;
-                ctx.addIssue({ code: "custom", ...params, fatal: _fatal });
-            }
-            return;
-        });
-    return ZodAny.create();
+function toDotPath(_path) {
+    const segs = [];
+    const path = _path.map((seg) => (typeof seg === "object" ? seg.key : seg));
+    for (const seg of path) {
+        if (typeof seg === "number")
+            segs.push(`[${seg}]`);
+        else if (typeof seg === "symbol")
+            segs.push(`[${JSON.stringify(String(seg))}]`);
+        else if (/[^\w$]/.test(seg))
+            segs.push(`[${JSON.stringify(seg)}]`);
+        else {
+            if (segs.length)
+                segs.push(".");
+            segs.push(seg);
+        }
+    }
+    return segs.join("");
+}
+function prettifyError(error) {
+    const lines = [];
+    // sort by path length
+    const issues = [...error.issues].sort((a, b) => (a.path ?? []).length - (b.path ?? []).length);
+    // Process each issue
+    for (const issue of issues) {
+        lines.push(`✖ ${issue.message}`);
+        if (issue.path?.length)
+            lines.push(`  → at ${toDotPath(issue.path)}`);
+    }
+    // Convert Map to formatted string
+    return lines.join("\n");
 }
 
-const late = {
-    object: ZodObject.lazycreate,
+;// CONCATENATED MODULE: ./node_modules/zod/v4/core/parse.js
+
+
+
+// Always both keys, so the `_params` read site in `_parse` sees one object shape rather than two.
+function finalizeParams(callee, params) {
+    return { callee: params?.callee ?? callee, Err: params?.Err };
+}
+const _parse = (_Err) => {
+    const fn = (schema, value, _ctx, _params) => {
+        const ctx = _ctx ? { ..._ctx, async: false } : { async: false };
+        const result = schema._zod.run({ value, issues: [] }, ctx);
+        if (result instanceof Promise) {
+            throw new $ZodAsyncError();
+        }
+        if (result.issues.length) {
+            const e = new (_params?.Err ?? _Err)(result.issues.map((iss) => finalizeIssue(iss, ctx, config())));
+            captureStackTrace(e, _params?.callee ?? fn);
+            throw e;
+        }
+        return result.value;
+    };
+    return fn;
 };
+const parse_parse = /* @__PURE__*/ _parse($ZodRealError);
+const _parseAsync = (_Err) => {
+    const fn = async (schema, value, _ctx, params) => {
+        const ctx = _ctx ? { ..._ctx, async: true } : { async: true };
+        let result = schema._zod.run({ value, issues: [] }, ctx);
+        if (result instanceof Promise)
+            result = await result;
+        if (result.issues.length) {
+            const e = new (params?.Err ?? _Err)(result.issues.map((iss) => finalizeIssue(iss, ctx, config())));
+            captureStackTrace(e, params?.callee ?? fn);
+            throw e;
+        }
+        return result.value;
+    };
+    return fn;
+};
+const parse_parseAsync = /* @__PURE__*/ _parseAsync($ZodRealError);
+const _safeParse = (_Err) => (schema, value, _ctx) => {
+    const ctx = _ctx ? { ..._ctx, async: false } : { async: false };
+    const result = schema._zod.run({ value, issues: [] }, ctx);
+    if (result instanceof Promise) {
+        throw new $ZodAsyncError();
+    }
+    return result.issues.length ? failure(_Err, result.issues, ctx) : { success: true, data: result.value };
+};
+const safeParse = /* @__PURE__*/ _safeParse($ZodRealError);
+// the error is built on the first read of `error`: finalizing the issues and constructing the instance is most of a failing parse, and a caller that only branches on `success` never pays it. a getter in the literal keeps this small; the alternative, one shared accessor descriptor plus a hidden state slot, reads ~15% faster but costs ~75 B gzipped in every bundle
+function failure(Err, issues, ctx) {
+    let error;
+    return {
+        success: false,
+        get error() {
+            if (!error) {
+                error = new Err(issues.map((iss) => finalizeIssue(iss, ctx, config())));
+                // finalizeIssue drops `input`, so the built error holds nothing; keeping the raw issues past this point pins the parsed value for the life of the result
+                issues = undefined;
+                ctx = undefined;
+            }
+            return error;
+        },
+        set error(e) {
+            error = e;
+            // a replacement makes the getter's branch unreachable, so the captures have to go here too
+            issues = undefined;
+            ctx = undefined;
+        },
+    };
+}
+const _safeParseAsync = (_Err) => async (schema, value, _ctx) => {
+    const ctx = _ctx ? { ..._ctx, async: true } : { async: true };
+    let result = schema._zod.run({ value, issues: [] }, ctx);
+    if (result instanceof Promise)
+        result = await result;
+    return result.issues.length ? failure(_Err, result.issues, ctx) : { success: true, data: result.value };
+};
+const safeParseAsync = /* @__PURE__*/ _safeParseAsync($ZodRealError);
+// registry mirrors of the compiler's sentinels, so this module never imports the compiler
+const COMPILE_INVALID = /* @__PURE__ */ Symbol.for("zod.compile.invalid");
+const COMPILE_FALLBACK = /* @__PURE__ */ Symbol.for("zod.compile.fallback");
+// Deliberately tiny, because v8 will not inline a body carrying the fallback's object literals and throw. Everything that is not the compiled happy path lives in validateFallback, and that split is worth ~35% on a compiled schema.
+const validate = ((schema, value, _ctx) => {
+    const validator = schema._zod.bag.validator;
+    if (validator !== undefined) {
+        if (validator(value) !== COMPILE_INVALID)
+            return true;
+        // a definite sentinel means the runtime would reject, so skip the re-parse; a ctx can still change the answer
+        if (validator.definite === true && _ctx === undefined)
+            return false;
+    }
+    return validateFallback(schema, value, _ctx);
+});
+function validateFallback(schema, value, _ctx) {
+    const ctx = _ctx
+        ? { ..._ctx, async: false, abortEarly: true }
+        : { async: false, abortEarly: true };
+    const fallbackRun = schema._zod.bag.fallbackRun;
+    let result;
+    if (fallbackRun) {
+        // skip nested fast paths on the fallback, so user callbacks keep the at-most-twice bound
+        ctx[COMPILE_FALLBACK] = true;
+        result = fallbackRun({ value, issues: [] }, ctx);
+    }
+    else {
+        result = schema._zod.run({ value, issues: [] }, ctx);
+    }
+    if (result instanceof Promise) {
+        throw new $ZodAsyncError();
+    }
+    return result.issues.length === 0;
+}
+// no fast path: the compiler keeps async parses on the runtime, because a promise-returning callback that is not declared async compiles to a throw
+const parse_validateAsync = async (schema, value, _ctx) => {
+    const ctx = _ctx
+        ? { ..._ctx, async: true, abortEarly: true }
+        : { async: true, abortEarly: true };
+    let result = schema._zod.run({ value, issues: [] }, ctx);
+    if (result instanceof Promise)
+        result = await result;
+    return result.issues.length === 0;
+};
+const _encode = (_Err) => {
+    const parse = _parse(_Err);
+    const fn = (schema, value, _ctx, _params) => {
+        const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
+        return parse(schema, value, ctx, finalizeParams(fn, _params));
+    };
+    return fn;
+};
+const encode = /* @__PURE__*/ _encode($ZodRealError);
+const _decode = (_Err) => {
+    const parse = _parse(_Err);
+    const fn = (schema, value, _ctx, _params) => {
+        return parse(schema, value, _ctx, finalizeParams(fn, _params));
+    };
+    return fn;
+};
+const decode = /* @__PURE__*/ _decode($ZodRealError);
+const _encodeAsync = (_Err) => {
+    const parseAsync = _parseAsync(_Err);
+    const fn = async (schema, value, _ctx, _params) => {
+        const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
+        return (await parseAsync(schema, value, ctx, finalizeParams(fn, _params)));
+    };
+    return fn;
+};
+const encodeAsync = /* @__PURE__*/ _encodeAsync($ZodRealError);
+const _decodeAsync = (_Err) => {
+    const parseAsync = _parseAsync(_Err);
+    const fn = async (schema, value, _ctx, _params) => {
+        return await parseAsync(schema, value, _ctx, finalizeParams(fn, _params));
+    };
+    return fn;
+};
+const decodeAsync = /* @__PURE__*/ _decodeAsync($ZodRealError);
+const _safeEncode = (_Err) => (schema, value, _ctx) => {
+    const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
+    return _safeParse(_Err)(schema, value, ctx);
+};
+const safeEncode = /* @__PURE__*/ _safeEncode($ZodRealError);
+const _safeDecode = (_Err) => (schema, value, _ctx) => {
+    return _safeParse(_Err)(schema, value, _ctx);
+};
+const safeDecode = /* @__PURE__*/ _safeDecode($ZodRealError);
+const _safeEncodeAsync = (_Err) => async (schema, value, _ctx) => {
+    const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
+    return _safeParseAsync(_Err)(schema, value, ctx);
+};
+const safeEncodeAsync = /* @__PURE__*/ _safeEncodeAsync($ZodRealError);
+const _safeDecodeAsync = (_Err) => async (schema, value, _ctx) => {
+    return _safeParseAsync(_Err)(schema, value, _ctx);
+};
+const safeDecodeAsync = /* @__PURE__*/ _safeDecodeAsync($ZodRealError);
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/classic/errors.js
+
+
+
+/* Prototypes that already carry the lazy helper methods. Seeded with the
+ * intrinsics so that `init` on a foreign object — it accepts any object —
+ * can never install an accessor onto a prototype we do not own. */
+const _installedErrorProtos = /* @__PURE__ */ new WeakSet([Object.prototype, Error.prototype]);
+/* Helper methods live as non-enumerable lazy getters on the shared
+ * prototype instead of own properties on every instance. On first
+ * access the getter allocates the per-instance closure and caches it
+ * as a non-enumerable own property, so detached usage still works and
+ * the allocation only happens for methods actually touched. */
+function _lazyMethod(proto, key, make) {
+    Object.defineProperty(proto, key, {
+        configurable: true,
+        enumerable: false,
+        get() {
+            const value = make(this);
+            Object.defineProperty(this, key, { value, configurable: true, writable: true });
+            return value;
+        },
+        set(value) {
+            Object.defineProperty(this, key, { value, configurable: true, writable: true });
+        },
+    });
+}
+const errors_initializer = (inst, issues) => {
+    $ZodError.init(inst, issues);
+    inst.name = "ZodError";
+    const proto = Object.getPrototypeOf(inst);
+    if (_installedErrorProtos.has(proto))
+        return;
+    _installedErrorProtos.add(proto);
+    _lazyMethod(proto, "format", (self) => (mapper) => formatError(self, mapper));
+    _lazyMethod(proto, "flatten", (self) => (mapper) => flattenError(self, mapper));
+    _lazyMethod(proto, "addIssue", (self) => (issue) => {
+        self.issues.push(issue);
+        self.message = JSON.stringify(self.issues, jsonStringifyReplacer, 2);
+    });
+    _lazyMethod(proto, "addIssues", (self) => (issues) => {
+        self.issues.push(...issues);
+        self.message = JSON.stringify(self.issues, jsonStringifyReplacer, 2);
+    });
+    Object.defineProperty(proto, "isEmpty", {
+        configurable: true,
+        enumerable: false,
+        get() {
+            return this.issues.length === 0;
+        },
+    });
+};
+const ZodError = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodError", errors_initializer)));
+const ZodRealError = /*@__PURE__*/ $constructor("ZodError", errors_initializer, undefined, {
+    Parent: Error,
+});
+// /** @deprecated Use `z.core.$ZodErrorMapCtx` instead. */
+// export type ErrorMapCtx = core.$ZodErrorMapCtx;
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/classic/parse.js
+
+
+const classic_parse_parse = /* @__PURE__ */ _parse(ZodRealError);
+const classic_parse_parseAsync = /* @__PURE__ */ _parseAsync(ZodRealError);
+const parse_safeParse = /* @__PURE__ */ _safeParse(ZodRealError);
+const parse_safeParseAsync = /* @__PURE__ */ _safeParseAsync(ZodRealError);
+
+// Codec functions
+const parse_encode = /* @__PURE__ */ _encode(ZodRealError);
+const parse_decode = /* @__PURE__ */ _decode(ZodRealError);
+const parse_encodeAsync = /* @__PURE__ */ _encodeAsync(ZodRealError);
+const parse_decodeAsync = /* @__PURE__ */ _decodeAsync(ZodRealError);
+const parse_safeEncode = /* @__PURE__ */ _safeEncode(ZodRealError);
+const parse_safeDecode = /* @__PURE__ */ _safeDecode(ZodRealError);
+const parse_safeEncodeAsync = /* @__PURE__ */ _safeEncodeAsync(ZodRealError);
+const parse_safeDecodeAsync = /* @__PURE__ */ _safeDecodeAsync(ZodRealError);
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/classic/schemas.js
+
+
+
+
+
+
+
+
+// Register English as the default locale on first ZodType construction. Hooked into the `ZodType` `$constructor` (rather than a top-level `config(en())` in `external.ts`) so bundlers honoring `sideEffects: false` can't tree-shake it out — see #5953, #5725. An explicit `z.config(z.locales.xx())` call wins regardless of order, since this only sets the default when none is present.
+function _ensureDefaultLocale() {
+    if (!globalConfig.localeError)
+        config(en());
+}
+// the default memoizer is read by the core container init, which runs before `ZodType.init`, so each container calls this first
+function _ensureDefaultMemoizer() {
+    if (!globalConfig.memoizer)
+        config({ memoizer: memoizer() });
+}
+const ZodType = /*@__PURE__*/ $constructor("ZodType", (inst, def) => {
+    _ensureDefaultLocale();
+    $ZodType.init(inst, def);
+    inst.def = def;
+    inst.type = def.type;
+    return inst;
+}, {
+    check(...chks) {
+        const def = this.def;
+        return this.clone(mergeDefs(def, {
+            checks: [
+                ...(def.checks ?? []),
+                ...chks.map((ch) => typeof ch === "function" ? { _zod: { check: ch, def: { check: "custom" }, onattach: [] } } : ch),
+            ],
+        }), { parent: true });
+    },
+    with(...chks) {
+        return this.check(...chks);
+    },
+    clone(def, params) {
+        return clone(this, def, params);
+    },
+    brand() {
+        return this;
+    },
+    register(reg, meta) {
+        reg.add(this, meta);
+        return this;
+    },
+    refine(check, params) {
+        return this.check(refine(check, params));
+    },
+    superRefine(refinement, params) {
+        return this.check(superRefine(refinement, params));
+    },
+    overwrite(fn) {
+        return this.check(_overwrite(fn));
+    },
+    optional() {
+        return optional(this);
+    },
+    exactOptional() {
+        return exactOptional(this);
+    },
+    nullable() {
+        return nullable(this);
+    },
+    nullish() {
+        return optional(nullable(this));
+    },
+    nonoptional(params) {
+        return nonoptional(this, params);
+    },
+    array() {
+        return array(this);
+    },
+    or(arg) {
+        return union([this, arg]);
+    },
+    and(arg) {
+        return intersection(this, arg);
+    },
+    transform(tx) {
+        return pipe(this, transform(tx));
+    },
+    default(d) {
+        return schemas_default(this, d);
+    },
+    prefault(d) {
+        return prefault(this, d);
+    },
+    catch(params) {
+        return schemas_catch(this, params);
+    },
+    pipe(target) {
+        return pipe(this, target);
+    },
+    readonly() {
+        return readonly(this);
+    },
+    describe(description) {
+        const cl = this.clone();
+        globalRegistry.add(cl, { description });
+        return cl;
+    },
+    meta(...args) {
+        // overloaded: meta() returns the registered metadata, meta(data) returns a clone with `data` registered. The mapped type picks up the second overload, so we accept variadic any-args and return `any` to satisfy both at runtime.
+        if (args.length === 0)
+            return globalRegistry.get(this);
+        const cl = this.clone();
+        globalRegistry.add(cl, args[0]);
+        return cl;
+    },
+    isOptional() {
+        return this.safeParse(undefined).success;
+    },
+    isNullable() {
+        return this.safeParse(null).success;
+    },
+    apply(fn, ...args) {
+        return args.length === 0 ? fn(this) : fn(this, ...args);
+    },
+    // Overrides core's `~standard` to add `jsonSchema`. Must stay a prototype entry: redefining it per instance demotes instances to dictionary mode.
+    get "~standard"() {
+        return hide(this, "~standard", {
+            ...standardProps(this),
+            jsonSchema: {
+                input: createStandardJSONSchemaMethod(this, "input"),
+                output: createStandardJSONSchemaMethod(this, "output"),
+            },
+        });
+    },
+    set "~standard"(value) {
+        own(this, "~standard", value);
+    },
+    parse: function _parse(data, params) {
+        return classic_parse_parse(this, data, params, { callee: _parse });
+    },
+    parseAsync: async function _parseAsync(data, params) {
+        return await classic_parse_parseAsync(this, data, params, { callee: _parseAsync });
+    },
+    safeParse(data, params) {
+        return parse_safeParse(this, data, params);
+    },
+    async safeParseAsync(data, params) {
+        return parse_safeParseAsync(this, data, params);
+    },
+    // `spa` is an alias: same function object as `safeParseAsync`, as before.
+    get spa() {
+        return this?.safeParseAsync;
+    },
+    set spa(value) {
+        own(this, "spa", value);
+    },
+    validate(data, params) {
+        return validate(this, data, params);
+    },
+    validateAsync(data, params) {
+        return parse_validateAsync(this, data, params);
+    },
+    encode: function _encode(data, params) {
+        return parse_encode(this, data, params, { callee: _encode });
+    },
+    decode: function _decode(data, params) {
+        return parse_decode(this, data, params, { callee: _decode });
+    },
+    encodeAsync: async function _encodeAsync(data, params) {
+        return await parse_encodeAsync(this, data, params, { callee: _encodeAsync });
+    },
+    decodeAsync: async function _decodeAsync(data, params) {
+        return await parse_decodeAsync(this, data, params, { callee: _decodeAsync });
+    },
+    safeEncode(data, params) {
+        return parse_safeEncode(this, data, params);
+    },
+    safeDecode(data, params) {
+        return parse_safeDecode(this, data, params);
+    },
+    async safeEncodeAsync(data, params) {
+        return parse_safeEncodeAsync(this, data, params);
+    },
+    async safeDecodeAsync(data, params) {
+        return parse_safeDecodeAsync(this, data, params);
+    },
+    toJSONSchema(params) {
+        return createToJSONSchemaMethod(this, {})(params);
+    },
+    // Reads through to the registry on every access, so it must not cache.
+    get description() {
+        return globalRegistry.get(this)?.description;
+    },
+    // No setter: `schema._def = x` throws, as it did when `_def` was a non-writable own property.
+    get _def() {
+        return this._zod.def;
+    },
+});
+/** @internal */
+const _ZodString = /*@__PURE__*/ $constructor("_ZodString", (inst, def) => {
+    $ZodString.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => stringProcessor(inst, ctx, json, params);
+}, 
+/*@__PURE__*/ derived({
+    format: (inst) => aggregateChecks(inst).format ?? null,
+    minLength: (inst) => aggregateChecks(inst).minimum ?? null,
+    maxLength: (inst) => aggregateChecks(inst).maximum ?? null,
+}, {
+    regex(...args) {
+        return this.check(_regex(...args));
+    },
+    includes(...args) {
+        return this.check(_includes(...args));
+    },
+    startsWith(...args) {
+        return this.check(_startsWith(...args));
+    },
+    endsWith(...args) {
+        return this.check(_endsWith(...args));
+    },
+    min(...args) {
+        return this.check(_minLength(...args));
+    },
+    max(...args) {
+        return this.check(_maxLength(...args));
+    },
+    length(...args) {
+        return this.check(_length(...args));
+    },
+    nonempty(...args) {
+        return this.check(_minLength(1, ...args));
+    },
+    lowercase(params) {
+        return this.check(_lowercase(params));
+    },
+    uppercase(params) {
+        return this.check(_uppercase(params));
+    },
+    trim() {
+        return this.check(_trim());
+    },
+    normalize(...args) {
+        return this.check(_normalize(...args));
+    },
+    toLowerCase() {
+        return this.check(_toLowerCase());
+    },
+    toUpperCase() {
+        return this.check(_toUpperCase());
+    },
+    slugify() {
+        return this.check(_slugify());
+    },
+}));
+const ZodString = /*@__PURE__*/ $constructor("ZodString", (inst, def) => {
+    $ZodString.init(inst, def);
+    _ZodString.init(inst, def);
+}, {
+    email(params) {
+        return this.check(_email(ZodEmail, params));
+    },
+    url(params) {
+        return this.check(_url(ZodURL, params));
+    },
+    jwt(params) {
+        return this.check(_jwt(ZodJWT, params));
+    },
+    emoji(params) {
+        return this.check(api_emoji(ZodEmoji, params));
+    },
+    guid(params) {
+        return this.check(_guid(ZodGUID, params));
+    },
+    uuid(params) {
+        return this.check(_uuid(ZodUUID, params));
+    },
+    uuidv4(params) {
+        return this.check(_uuidv4(ZodUUID, params));
+    },
+    uuidv6(params) {
+        return this.check(_uuidv6(ZodUUID, params));
+    },
+    uuidv7(params) {
+        return this.check(_uuidv7(ZodUUID, params));
+    },
+    nanoid(params) {
+        return this.check(_nanoid(ZodNanoID, params));
+    },
+    cuid(params) {
+        return this.check(_cuid(ZodCUID, params));
+    },
+    cuid2(params) {
+        return this.check(_cuid2(ZodCUID2, params));
+    },
+    ulid(params) {
+        return this.check(_ulid(ZodULID, params));
+    },
+    base64(params) {
+        return this.check(_base64(ZodBase64, params));
+    },
+    base64url(params) {
+        return this.check(_base64url(ZodBase64URL, params));
+    },
+    xid(params) {
+        return this.check(_xid(ZodXID, params));
+    },
+    ksuid(params) {
+        return this.check(_ksuid(ZodKSUID, params));
+    },
+    ipv4(params) {
+        return this.check(_ipv4(ZodIPv4, params));
+    },
+    ipv6(params) {
+        return this.check(_ipv6(ZodIPv6, params));
+    },
+    cidrv4(params) {
+        return this.check(_cidrv4(ZodCIDRv4, params));
+    },
+    cidrv6(params) {
+        return this.check(_cidrv6(ZodCIDRv6, params));
+    },
+    e164(params) {
+        return this.check(_e164(ZodE164, params));
+    },
+    datetime(params) {
+        return this.check(_isoDateTime(ZodISODateTime, params));
+    },
+    date(params) {
+        return this.check(_isoDate(ZodISODate, params));
+    },
+    time(params) {
+        return this.check(_isoTime(ZodISOTime, params));
+    },
+    duration(params) {
+        return this.check(_isoDuration(ZodISODuration, params));
+    },
+});
+function schemas_string(params) {
+    return _string(ZodString, params);
+}
+const ZodStringFormat = /*@__PURE__*/ $constructor("ZodStringFormat", (inst, def) => {
+    $ZodStringFormat.init(inst, def);
+    _ZodString.init(inst, def);
+});
+const ZodISODateTime = /*@__PURE__*/ $constructor("ZodISODateTime", (inst, def) => {
+    $ZodISODateTime.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+const ZodISODate = /*@__PURE__*/ $constructor("ZodISODate", (inst, def) => {
+    $ZodISODate.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+const ZodISOTime = /*@__PURE__*/ $constructor("ZodISOTime", (inst, def) => {
+    $ZodISOTime.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+const ZodISODuration = /*@__PURE__*/ $constructor("ZodISODuration", (inst, def) => {
+    $ZodISODuration.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+const ZodEmail = /*@__PURE__*/ $constructor("ZodEmail", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodEmail.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_email(params) {
+    return core._email(ZodEmail, params);
+}
+const ZodGUID = /*@__PURE__*/ $constructor("ZodGUID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodGUID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_guid(params) {
+    return core._guid(ZodGUID, params);
+}
+const ZodUUID = /*@__PURE__*/ $constructor("ZodUUID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodUUID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_uuid(params) {
+    return core._uuid(ZodUUID, params);
+}
+function uuidv4(params) {
+    return core._uuidv4(ZodUUID, params);
+}
+// ZodUUIDv6
+function uuidv6(params) {
+    return core._uuidv6(ZodUUID, params);
+}
+// ZodUUIDv7
+function uuidv7(params) {
+    return core._uuidv7(ZodUUID, params);
+}
+const ZodURL = /*@__PURE__*/ $constructor("ZodURL", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodURL.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function url(params) {
+    return core._url(ZodURL, params);
+}
+function httpUrl(params) {
+    return core._url(ZodURL, {
+        protocol: regexes.httpProtocol,
+        hostname: regexes.domain,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodEmoji = /*@__PURE__*/ $constructor("ZodEmoji", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodEmoji.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_emoji(params) {
+    return core._emoji(ZodEmoji, params);
+}
+const ZodNanoID = /*@__PURE__*/ $constructor("ZodNanoID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodNanoID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_nanoid(params) {
+    return core._nanoid(ZodNanoID, params);
+}
+/**
+ * @deprecated CUID v1 is deprecated by its authors due to information leakage
+ * (timestamps embedded in the id). Use {@link ZodCUID2} instead.
+ * See https://github.com/paralleldrive/cuid.
+ */
+const ZodCUID = /*@__PURE__*/ $constructor("ZodCUID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodCUID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+/**
+ * Validates a CUID v1 string.
+ *
+ * @deprecated CUID v1 is deprecated by its authors due to information leakage
+ * (timestamps embedded in the id). Use {@link cuid2 | `z.cuid2()`} instead.
+ * See https://github.com/paralleldrive/cuid.
+ */
+function schemas_cuid(params) {
+    return core._cuid(ZodCUID, params);
+}
+const ZodCUID2 = /*@__PURE__*/ $constructor("ZodCUID2", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodCUID2.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_cuid2(params) {
+    return core._cuid2(ZodCUID2, params);
+}
+const ZodULID = /*@__PURE__*/ $constructor("ZodULID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodULID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_ulid(params) {
+    return core._ulid(ZodULID, params);
+}
+const ZodXID = /*@__PURE__*/ $constructor("ZodXID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodXID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_xid(params) {
+    return core._xid(ZodXID, params);
+}
+const ZodKSUID = /*@__PURE__*/ $constructor("ZodKSUID", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodKSUID.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_ksuid(params) {
+    return core._ksuid(ZodKSUID, params);
+}
+const ZodIPv4 = /*@__PURE__*/ $constructor("ZodIPv4", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodIPv4.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_ipv4(params) {
+    return core._ipv4(ZodIPv4, params);
+}
+const ZodMAC = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodMAC", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    core.$ZodMAC.init(inst, def);
+    ZodStringFormat.init(inst, def);
+})));
+function schemas_mac(params) {
+    return core._mac(ZodMAC, params);
+}
+const ZodIPv6 = /*@__PURE__*/ $constructor("ZodIPv6", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodIPv6.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_ipv6(params) {
+    return core._ipv6(ZodIPv6, params);
+}
+const ZodCIDRv4 = /*@__PURE__*/ $constructor("ZodCIDRv4", (inst, def) => {
+    $ZodCIDRv4.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_cidrv4(params) {
+    return core._cidrv4(ZodCIDRv4, params);
+}
+const ZodCIDRv6 = /*@__PURE__*/ $constructor("ZodCIDRv6", (inst, def) => {
+    $ZodCIDRv6.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_cidrv6(params) {
+    return core._cidrv6(ZodCIDRv6, params);
+}
+const ZodBase64 = /*@__PURE__*/ $constructor("ZodBase64", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodBase64.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_base64(params) {
+    return core._base64(ZodBase64, params);
+}
+const ZodBase64URL = /*@__PURE__*/ $constructor("ZodBase64URL", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodBase64URL.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_base64url(params) {
+    return core._base64url(ZodBase64URL, params);
+}
+const ZodE164 = /*@__PURE__*/ $constructor("ZodE164", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodE164.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function schemas_e164(params) {
+    return core._e164(ZodE164, params);
+}
+const ZodCreditCard = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodCreditCard", (inst, def) => {
+    core.$ZodCreditCard.init(inst, def);
+    ZodStringFormat.init(inst, def);
+})));
+function schemas_creditCard(params) {
+    return core._creditCard(ZodCreditCard, params);
+}
+const ZodIBAN = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodIBAN", (inst, def) => {
+    core.$ZodIBAN.init(inst, def);
+    ZodStringFormat.init(inst, def);
+})));
+function schemas_iban(params) {
+    return core._iban(ZodIBAN, params);
+}
+const ZodJWT = /*@__PURE__*/ $constructor("ZodJWT", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    $ZodJWT.init(inst, def);
+    ZodStringFormat.init(inst, def);
+});
+function jwt(params) {
+    return core._jwt(ZodJWT, params);
+}
+const ZodCustomStringFormat = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodCustomStringFormat", (inst, def) => {
+    // ZodStringFormat.init(inst, def);
+    core.$ZodCustomStringFormat.init(inst, def);
+    ZodStringFormat.init(inst, def);
+})));
+function stringFormat(format, fnOrRegex, _params = {}) {
+    return core._stringFormat(ZodCustomStringFormat, format, fnOrRegex, _params);
+}
+function schemas_hostname(_params) {
+    return core._stringFormat(ZodCustomStringFormat, "hostname", regexes.hostname, _params);
+}
+function schemas_hex(_params) {
+    return core._stringFormat(ZodCustomStringFormat, "hex", regexes.hex, _params);
+}
+function schemas_currencyCode(_params) {
+    return core._stringFormat(ZodCustomStringFormat, "currency_code", regexes.currencyCode, _params);
+}
+function hash(alg, params) {
+    const enc = params?.enc ?? "hex";
+    const format = `${alg}_${enc}`;
+    const regex = core.regexes[format];
+    if (!regex)
+        throw new Error(`Unrecognized hash format: ${format}`);
+    return core._stringFormat(ZodCustomStringFormat, format, regex, params);
+}
+const ZodNumber = /*@__PURE__*/ $constructor("ZodNumber", (inst, def) => {
+    $ZodNumber.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => numberProcessor(inst, ctx, json, params);
+    inst.isFinite = true;
+}, 
+/*@__PURE__*/ derived({
+    minValue: (inst) => {
+        const { minimum, exclusiveMinimum } = aggregateChecks(inst);
+        return Math.max(minimum ?? Number.NEGATIVE_INFINITY, exclusiveMinimum ?? Number.NEGATIVE_INFINITY);
+    },
+    maxValue: (inst) => {
+        const { maximum, exclusiveMaximum } = aggregateChecks(inst);
+        return Math.min(maximum ?? Number.POSITIVE_INFINITY, exclusiveMaximum ?? Number.POSITIVE_INFINITY);
+    },
+    isInt: (inst) => {
+        const { isInt, multipleOf } = aggregateChecks(inst);
+        return !!isInt || !!multipleOf?.some(Number.isSafeInteger);
+    },
+    format: (inst) => aggregateChecks(inst).format ?? null,
+}, {
+    gt(value, params) {
+        return this.check(_gt(value, params));
+    },
+    gte(value, params) {
+        return this.check(_gte(value, params));
+    },
+    min(value, params) {
+        return this.check(_gte(value, params));
+    },
+    lt(value, params) {
+        return this.check(_lt(value, params));
+    },
+    lte(value, params) {
+        return this.check(_lte(value, params));
+    },
+    max(value, params) {
+        return this.check(_lte(value, params));
+    },
+    int(params) {
+        return this.check(schemas_int(params));
+    },
+    safe(params) {
+        return this.check(schemas_int(params));
+    },
+    positive(params) {
+        return this.check(_gt(0, params));
+    },
+    nonnegative(params) {
+        return this.check(_gte(0, params));
+    },
+    negative(params) {
+        return this.check(_lt(0, params));
+    },
+    nonpositive(params) {
+        return this.check(_lte(0, params));
+    },
+    multipleOf(value, params) {
+        return this.check(_multipleOf(value, params));
+    },
+    step(value, params) {
+        return this.check(_multipleOf(value, params));
+    },
+    finite() {
+        return this;
+    },
+}));
+function schemas_number(params) {
+    return core._number(ZodNumber, params);
+}
+const ZodNumberFormat = /*@__PURE__*/ $constructor("ZodNumberFormat", (inst, def) => {
+    $ZodNumberFormat.init(inst, def);
+    ZodNumber.init(inst, def);
+});
+function schemas_int(params) {
+    return _int(ZodNumberFormat, params);
+}
+function float32(params) {
+    return core._float32(ZodNumberFormat, params);
+}
+function float64(params) {
+    return core._float64(ZodNumberFormat, params);
+}
+function int32(params) {
+    return core._int32(ZodNumberFormat, params);
+}
+function uint32(params) {
+    return core._uint32(ZodNumberFormat, params);
+}
+const ZodBoolean = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodBoolean", (inst, def) => {
+    core.$ZodBoolean.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.booleanProcessor(inst, ctx, json, params);
+})));
+function schemas_boolean(params) {
+    return core._boolean(ZodBoolean, params);
+}
+const ZodBigInt = /*@__PURE__*/ $constructor("ZodBigInt", (inst, def) => {
+    $ZodBigInt.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => bigintProcessor(inst, ctx, json, params);
+}, 
+/*@__PURE__*/ derived({
+    minValue: (inst) => aggregateChecks(inst).minimum ?? null,
+    maxValue: (inst) => aggregateChecks(inst).maximum ?? null,
+    format: (inst) => aggregateChecks(inst).format ?? null,
+}, {
+    gte(value, params) {
+        return this.check(_gte(value, params));
+    },
+    min(value, params) {
+        return this.check(_gte(value, params));
+    },
+    gt(value, params) {
+        return this.check(_gt(value, params));
+    },
+    lt(value, params) {
+        return this.check(_lt(value, params));
+    },
+    lte(value, params) {
+        return this.check(_lte(value, params));
+    },
+    max(value, params) {
+        return this.check(_lte(value, params));
+    },
+    positive(params) {
+        return this.check(_gt(BigInt(0), params));
+    },
+    negative(params) {
+        return this.check(_lt(BigInt(0), params));
+    },
+    nonpositive(params) {
+        return this.check(_lte(BigInt(0), params));
+    },
+    nonnegative(params) {
+        return this.check(_gte(BigInt(0), params));
+    },
+    multipleOf(value, params) {
+        return this.check(_multipleOf(value, params));
+    },
+}));
+function schemas_bigint(params) {
+    return core._bigint(ZodBigInt, params);
+}
+const ZodBigIntFormat = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodBigIntFormat", (inst, def) => {
+    core.$ZodBigIntFormat.init(inst, def);
+    ZodBigInt.init(inst, def);
+})));
+function int64(params) {
+    return core._int64(ZodBigIntFormat, params);
+}
+function uint64(params) {
+    return core._uint64(ZodBigIntFormat, params);
+}
+const ZodSymbol = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodSymbol", (inst, def) => {
+    core.$ZodSymbol.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.symbolProcessor(inst, ctx, json, params);
+})));
+function symbol(params) {
+    return core._symbol(ZodSymbol, params);
+}
+const ZodUndefined = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodUndefined", (inst, def) => {
+    core.$ZodUndefined.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.undefinedProcessor(inst, ctx, json, params);
+})));
+function schemas_undefined(params) {
+    return core._undefined(ZodUndefined, params);
+}
+
+const ZodNull = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodNull", (inst, def) => {
+    core.$ZodNull.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.nullProcessor(inst, ctx, json, params);
+})));
+function schemas_null(params) {
+    return core._null(ZodNull, params);
+}
+
+const ZodAny = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodAny", (inst, def) => {
+    core.$ZodAny.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.anyProcessor(inst, ctx, json, params);
+})));
+function any() {
+    return core._any(ZodAny);
+}
+const ZodUnknown = /*@__PURE__*/ $constructor("ZodUnknown", (inst, def) => {
+    $ZodUnknown.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => unknownProcessor(inst, ctx, json, params);
+});
+function unknown() {
+    return _unknown(ZodUnknown);
+}
+const ZodNever = /*@__PURE__*/ $constructor("ZodNever", (inst, def) => {
+    $ZodNever.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => neverProcessor(inst, ctx, json, params);
+});
+function never(params) {
+    return _never(ZodNever, params);
+}
+const ZodVoid = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodVoid", (inst, def) => {
+    core.$ZodVoid.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.voidProcessor(inst, ctx, json, params);
+})));
+function schemas_void(params) {
+    return core._void(ZodVoid, params);
+}
+
+const ZodDate = /*@__PURE__*/ $constructor("ZodDate", (inst, def) => {
+    $ZodDate.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => dateProcessor(inst, ctx, json, params);
+    inst.min = (value, params) => inst.check(_gte(value, params));
+    inst.max = (value, params) => inst.check(_lte(value, params));
+}, 
+/*@__PURE__*/ derived({
+    minDate: (inst) => {
+        const { minimum } = aggregateChecks(inst);
+        return minimum ? new Date(minimum) : null;
+    },
+    maxDate: (inst) => {
+        const { maximum } = aggregateChecks(inst);
+        return maximum ? new Date(maximum) : null;
+    },
+}, {}));
+function schemas_date(params) {
+    return core._date(ZodDate, params);
+}
+const ZodArray = /*@__PURE__*/ $constructor("ZodArray", (inst, def) => {
+    _ensureDefaultMemoizer();
+    $ZodArray.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => arrayProcessor(inst, ctx, json, params);
+    inst.element = def.element;
+}, {
+    min(n, params) {
+        return this.check(_minLength(n, params));
+    },
+    nonempty(params) {
+        return this.check(_minLength(1, params));
+    },
+    max(n, params) {
+        return this.check(_maxLength(n, params));
+    },
+    length(n, params) {
+        return this.check(_length(n, params));
+    },
+    unwrap() {
+        return this.element;
+    },
+});
+function array(element, params) {
+    return _array(ZodArray, element, params);
+}
+// .keyof
+function keyof(schema) {
+    const shape = schema._zod.def.shape;
+    return schemas_enum(Object.keys(shape));
+}
+const ZodObject = /*@__PURE__*/ $constructor("ZodObject", (inst, def) => {
+    _ensureDefaultMemoizer();
+    $ZodObjectJIT.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => objectProcessor(inst, ctx, json, params);
+    installLazyProp(inst, "shape", (self) => self._zod.def.shape, false);
+}, {
+    keyof() {
+        return schemas_enum(Object.keys(this._zod.def.shape));
+    },
+    catchall(catchall) {
+        // `mergeDefs` rather than a spread: spreading reads `shape`, and resolving it can mint a whole fresh subtree
+        return this.clone(mergeDefs(this._zod.def, { catchall: catchall }));
+    },
+    passthrough() {
+        return this.clone(mergeDefs(this._zod.def, { catchall: unknown() }));
+    },
+    loose() {
+        return this.clone(mergeDefs(this._zod.def, { catchall: unknown() }));
+    },
+    strict() {
+        return this.clone(mergeDefs(this._zod.def, { catchall: never() }));
+    },
+    strip() {
+        return this.clone(mergeDefs(this._zod.def, { catchall: undefined }));
+    },
+    extend(incoming) {
+        return extend(this, incoming);
+    },
+    safeExtend(incoming) {
+        return safeExtend(this, incoming);
+    },
+    merge(other) {
+        return util_merge(this, other);
+    },
+    pick(mask) {
+        return pick(this, mask);
+    },
+    omit(mask) {
+        return util_omit(this, mask);
+    },
+    partial(...args) {
+        return partial(ZodOptional, this, args[0]);
+    },
+    exactPartial(...args) {
+        return partial(ZodExactOptional, this, args[0], "exactPartial");
+    },
+    required(...args) {
+        return required(ZodNonOptional, this, args[0]);
+    },
+});
+function object(shape, params) {
+    const def = {
+        type: "object",
+        shape: shape ?? {},
+        ...normalizeParams(params),
+    };
+    return new ZodObject(def);
+}
+// strictObject
+function strictObject(shape, params) {
+    return new ZodObject({
+        type: "object",
+        shape,
+        catchall: never(),
+        ...util.normalizeParams(params),
+    });
+}
+// looseObject
+function looseObject(shape, params) {
+    return new ZodObject({
+        type: "object",
+        shape,
+        catchall: unknown(),
+        ...util.normalizeParams(params),
+    });
+}
+const ZodUnion = /*@__PURE__*/ $constructor("ZodUnion", (inst, def) => {
+    $ZodUnion.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => unionProcessor(inst, ctx, json, params);
+    inst.options = def.options;
+});
+function union(options, params) {
+    return new ZodUnion({
+        type: "union",
+        options: options,
+        ...normalizeParams(params),
+    });
+}
+const ZodXor = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodXor", (inst, def) => {
+    ZodUnion.init(inst, def);
+    core.$ZodXor.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.unionProcessor(inst, ctx, json, params);
+    inst.options = def.options;
+})));
+/** Creates an exclusive union (XOR) where exactly one option must match.
+ * Unlike regular unions that succeed when any option matches, xor fails if
+ * zero or more than one option matches the input. */
+function xor(options, params) {
+    return new ZodXor({
+        type: "union",
+        options: options,
+        inclusive: false,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodDiscriminatedUnion = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodDiscriminatedUnion", (inst, def) => {
+    ZodUnion.init(inst, def);
+    core.$ZodDiscriminatedUnion.init(inst, def);
+})));
+function discriminatedUnion(discriminator, options, params) {
+    // const [options, params] = args;
+    return new ZodDiscriminatedUnion({
+        type: "union",
+        options: options,
+        discriminator,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodIntersection = /*@__PURE__*/ $constructor("ZodIntersection", (inst, def) => {
+    $ZodIntersection.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => intersectionProcessor(inst, ctx, json, params);
+});
+function intersection(left, right) {
+    return new ZodIntersection({
+        type: "intersection",
+        left: left,
+        right: right,
+    });
+}
+const ZodTuple = /*@__PURE__*/ $constructor("ZodTuple", (inst, def) => {
+    _ensureDefaultMemoizer();
+    $ZodTuple.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => tupleProcessor(inst, ctx, json, params);
+}, {
+    rest(rest) {
+        return this.clone({
+            ...this._zod.def,
+            rest: rest,
+        });
+    },
+    partial() {
+        const def = this._zod.def;
+        // a refinement was authored against the full arity; partialing would run it on a shorter array
+        if (def.checks?.length)
+            throw new Error(".partial() cannot be used on tuple schemas containing refinements");
+        return this.clone({
+            ...def,
+            items: def.items.map((item) => new ZodOptional({ type: "optional", innerType: item })),
+        });
+    },
+});
+function tuple(items, _paramsOrRest, _params) {
+    const hasRest = _paramsOrRest instanceof core.$ZodType;
+    const params = hasRest ? _params : _paramsOrRest;
+    const rest = hasRest ? _paramsOrRest : null;
+    return new ZodTuple({
+        type: "tuple",
+        items: items,
+        rest,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodRecord = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodRecord", (inst, def) => {
+    _ensureDefaultMemoizer();
+    core.$ZodRecord.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.recordProcessor(inst, ctx, json, params);
+    inst.keyType = def.keyType;
+    inst.valueType = def.valueType;
+})));
+function record(keyType, valueType, params) {
+    // v3-compat: z.record(valueType, params?) — defaults keyType to z.string()
+    if (!valueType || !valueType._zod) {
+        return new ZodRecord({
+            type: "record",
+            keyType: schemas_string(),
+            valueType: keyType,
+            ...util.normalizeParams(valueType),
+        });
+    }
+    return new ZodRecord({
+        type: "record",
+        keyType,
+        valueType: valueType,
+        ...util.normalizeParams(params),
+    });
+}
+// type alksjf = core.output<core.$ZodRecordKey>;
+function partialRecord(keyType, valueType, params) {
+    return new ZodRecord({
+        type: "record",
+        keyType,
+        valueType: valueType,
+        ...util.normalizeParams(params),
+        partial: true,
+    });
+}
+function looseRecord(keyType, valueType, params) {
+    return new ZodRecord({
+        type: "record",
+        keyType,
+        valueType: valueType,
+        mode: "loose",
+        ...util.normalizeParams(params),
+    });
+}
+const ZodMap = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodMap", (inst, def) => {
+    _ensureDefaultMemoizer();
+    core.$ZodMap.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.mapProcessor(inst, ctx, json, params);
+    inst.keyType = def.keyType;
+    inst.valueType = def.valueType;
+    inst.min = (...args) => inst.check(core._minSize(...args));
+    inst.nonempty = (params) => inst.check(core._minSize(1, params));
+    inst.max = (...args) => inst.check(core._maxSize(...args));
+    inst.size = (...args) => inst.check(core._size(...args));
+})));
+function map(keyType, valueType, params) {
+    return new ZodMap({
+        type: "map",
+        keyType: keyType,
+        valueType: valueType,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodSet = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodSet", (inst, def) => {
+    _ensureDefaultMemoizer();
+    core.$ZodSet.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.setProcessor(inst, ctx, json, params);
+    inst.min = (...args) => inst.check(core._minSize(...args));
+    inst.nonempty = (params) => inst.check(core._minSize(1, params));
+    inst.max = (...args) => inst.check(core._maxSize(...args));
+    inst.size = (...args) => inst.check(core._size(...args));
+})));
+function set(valueType, params) {
+    return new ZodSet({
+        type: "set",
+        valueType: valueType,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodEnum = /*@__PURE__*/ $constructor("ZodEnum", (inst, def) => {
+    $ZodEnum.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => enumProcessor(inst, ctx, json, params);
+    inst.enum = def.entries;
+    // reuse the parsed value set so a numeric TS enum's reverse-mapping keys stay out
+    inst.options = [...inst._zod.values];
+    const keys = new Set(Object.keys(def.entries));
+    inst.extract = (values, params) => {
+        const newEntries = {};
+        for (const value of values) {
+            if (keys.has(value)) {
+                newEntries[value] = def.entries[value];
+            }
+            else
+                throw new Error(`Key ${value} not found in enum`);
+        }
+        return new ZodEnum({
+            ...def,
+            checks: [],
+            ...normalizeParams(params),
+            entries: newEntries,
+        });
+    };
+    inst.exclude = (values, params) => {
+        const newEntries = { ...def.entries };
+        for (const value of values) {
+            if (keys.has(value)) {
+                delete newEntries[value];
+            }
+            else
+                throw new Error(`Key ${value} not found in enum`);
+        }
+        return new ZodEnum({
+            ...def,
+            checks: [],
+            ...normalizeParams(params),
+            entries: newEntries,
+        });
+    };
+});
+function schemas_enum(values, params) {
+    const entries = Array.isArray(values) ? Object.fromEntries(values.map((v) => [v, v])) : values;
+    return new ZodEnum({
+        type: "enum",
+        entries,
+        ...normalizeParams(params),
+    });
+}
+
+/** @deprecated This API has been merged into `z.enum()`. Use `z.enum()` instead.
+ *
+ * ```ts
+ * enum Colors { red, green, blue }
+ * z.enum(Colors);
+ * ```
+ */
+function nativeEnum(entries, params) {
+    return new ZodEnum({
+        type: "enum",
+        entries,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodLiteral = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodLiteral", (inst, def) => {
+    core.$ZodLiteral.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.literalProcessor(inst, ctx, json, params);
+    inst.values = new Set(def.values);
+    Object.defineProperty(inst, "value", {
+        get() {
+            if (def.values.length > 1) {
+                throw new Error("This schema contains multiple valid literal values. Use `.values` instead.");
+            }
+            return def.values[0];
+        },
+    });
+})));
+function literal(value, params) {
+    return new ZodLiteral({
+        type: "literal",
+        values: Array.isArray(value) ? value : [value],
+        ...util.normalizeParams(params),
+    });
+}
+const ZodFile = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodFile", (inst, def) => {
+    core.$ZodFile.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.fileProcessor(inst, ctx, json, params);
+    inst.min = (size, params) => inst.check(core._minSize(size, params));
+    inst.max = (size, params) => inst.check(core._maxSize(size, params));
+    inst.mime = (types, params) => inst.check(core._mime(Array.isArray(types) ? types : [types], params));
+})));
+function file(params) {
+    return core._file(ZodFile, params);
+}
+const ZodTransform = /*@__PURE__*/ $constructor("ZodTransform", (inst, def) => {
+    _ensureDefaultMemoizer();
+    $ZodTransform.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => transformProcessor(inst, ctx, json, params);
+    inst._zod.parse = (payload, _ctx) => {
+        if (_ctx.direction === "backward") {
+            throw new $ZodEncodeError(inst.constructor.name);
+        }
+        payload.addIssue = (issue) => {
+            if (typeof issue === "string") {
+                payload.issues.push(util_issue(issue, payload.value, def));
+            }
+            else {
+                // for Zod 3 backwards compatibility
+                const _issue = issue;
+                if (_issue.fatal)
+                    _issue.continue = false;
+                _issue.code ?? (_issue.code = "custom");
+                if (!("input" in _issue))
+                    _issue.input = payload.value;
+                _issue.inst ?? (_issue.inst = inst);
+                // _issue.continue ??= true;
+                payload.issues.push(util_issue(_issue));
+            }
+        };
+        const output = def.transform(payload.value, payload);
+        if (output instanceof Promise) {
+            return output.then((output) => {
+                payload.value = output;
+                return payload;
+            });
+        }
+        payload.value = output;
+        return payload;
+    };
+});
+function transform(fn) {
+    return new ZodTransform({
+        type: "transform",
+        transform: fn,
+    });
+}
+const ZodOptional = /*@__PURE__*/ $constructor("ZodOptional", (inst, def) => {
+    $ZodOptional.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => optionalProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+});
+function optional(innerType) {
+    return new ZodOptional({
+        type: "optional",
+        innerType: innerType,
+    });
+}
+const ZodExactOptional = /*@__PURE__*/ $constructor("ZodExactOptional", (inst, def) => {
+    $ZodExactOptional.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => optionalProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+});
+function exactOptional(innerType) {
+    return new ZodExactOptional({
+        type: "optional",
+        innerType: innerType,
+    });
+}
+const ZodNullable = /*@__PURE__*/ $constructor("ZodNullable", (inst, def) => {
+    $ZodNullable.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => nullableProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+});
+function nullable(innerType) {
+    return new ZodNullable({
+        type: "nullable",
+        innerType: innerType,
+    });
+}
+// nullish
+function schemas_nullish(innerType) {
+    return optional(nullable(innerType));
+}
+const ZodDefault = /*@__PURE__*/ $constructor("ZodDefault", (inst, def) => {
+    $ZodDefault.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => defaultProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+    inst.removeDefault = inst.unwrap;
+});
+function schemas_default(innerType, defaultValue) {
+    return new ZodDefault({
+        type: "default",
+        innerType: innerType,
+        get defaultValue() {
+            return typeof defaultValue === "function" ? defaultValue() : shallowClone(defaultValue);
+        },
+    });
+}
+const ZodPrefault = /*@__PURE__*/ $constructor("ZodPrefault", (inst, def) => {
+    $ZodPrefault.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => prefaultProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+});
+function prefault(innerType, defaultValue) {
+    return new ZodPrefault({
+        type: "prefault",
+        innerType: innerType,
+        get defaultValue() {
+            return typeof defaultValue === "function" ? defaultValue() : shallowClone(defaultValue);
+        },
+    });
+}
+const ZodNonOptional = /*@__PURE__*/ $constructor("ZodNonOptional", (inst, def) => {
+    $ZodNonOptional.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => nonoptionalProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+});
+function nonoptional(innerType, params) {
+    return new ZodNonOptional({
+        type: "nonoptional",
+        innerType: innerType,
+        ...normalizeParams(params),
+    });
+}
+const ZodSuccess = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodSuccess", (inst, def) => {
+    core.$ZodSuccess.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.successProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+})));
+function success(innerType) {
+    return new ZodSuccess({
+        type: "success",
+        innerType: innerType,
+    });
+}
+const ZodCatch = /*@__PURE__*/ $constructor("ZodCatch", (inst, def) => {
+    $ZodCatch.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => catchProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+    inst.removeCatch = inst.unwrap;
+});
+function schemas_catch(innerType, catchValue) {
+    return new ZodCatch({
+        type: "catch",
+        innerType: innerType,
+        catchValue: (typeof catchValue === "function" ? catchValue : constantCatch(catchValue)),
+    });
+}
+
+const ZodNaN = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodNaN", (inst, def) => {
+    core.$ZodNaN.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.nanProcessor(inst, ctx, json, params);
+})));
+function nan(params) {
+    return core._nan(ZodNaN, params);
+}
+const ZodPipe = /*@__PURE__*/ $constructor("ZodPipe", (inst, def) => {
+    $ZodPipe.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => pipeProcessor(inst, ctx, json, params);
+    inst.in = def.in;
+    inst.out = def.out;
+});
+function pipe(in_, out) {
+    return new ZodPipe({
+        type: "pipe",
+        in: in_,
+        out: out,
+        // ...util.normalizeParams(params),
+    });
+}
+const ZodCodec = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodCodec", (inst, def) => {
+    ZodPipe.init(inst, def);
+    core.$ZodCodec.init(inst, def);
+})));
+function codec(in_, out, params) {
+    return new ZodCodec({
+        type: "pipe",
+        in: in_,
+        out: out,
+        transform: params.decode,
+        reverseTransform: params.encode,
+    });
+}
+function invertCodec(codec) {
+    const def = codec._zod.def;
+    return new ZodCodec({
+        type: "pipe",
+        in: def.out,
+        out: def.in,
+        transform: def.reverseTransform,
+        reverseTransform: def.transform,
+    });
+}
+const ZodPreprocess = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodPreprocess", (inst, def) => {
+    ZodPipe.init(inst, def);
+    core.$ZodPreprocess.init(inst, def);
+})));
+const ZodReadonly = /*@__PURE__*/ $constructor("ZodReadonly", (inst, def) => {
+    $ZodReadonly.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => readonlyProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+});
+function readonly(innerType) {
+    return new ZodReadonly({
+        type: "readonly",
+        innerType: innerType,
+    });
+}
+const ZodTemplateLiteral = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodTemplateLiteral", (inst, def) => {
+    core.$ZodTemplateLiteral.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.templateLiteralProcessor(inst, ctx, json, params);
+})));
+function templateLiteral(parts, params) {
+    return new ZodTemplateLiteral({
+        type: "template_literal",
+        parts,
+        ...util.normalizeParams(params),
+    });
+}
+const ZodLazy = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodLazy", (inst, def) => {
+    core.$ZodLazy.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.lazyProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.getter();
+})));
+function lazy(getter) {
+    return new ZodLazy({
+        type: "lazy",
+        getter: getter,
+    });
+}
+const ZodPromise = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodPromise", (inst, def) => {
+    core.$ZodPromise.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.promiseProcessor(inst, ctx, json, params);
+    inst.unwrap = () => inst._zod.def.innerType;
+})));
+function promise(innerType) {
+    return new ZodPromise({
+        type: "promise",
+        innerType: innerType,
+    });
+}
+const ZodFunction = /*@__PURE__*/ (/* unused pure expression or super */ null && (core.$constructor("ZodFunction", (inst, def) => {
+    core.$ZodFunction.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => processors.functionProcessor(inst, ctx, json, params);
+})));
+function _function(params) {
+    return new ZodFunction({
+        type: "function",
+        input: Array.isArray(params?.input) ? tuple(params?.input) : (params?.input ?? array(unknown())),
+        output: params?.output ?? unknown(),
+    });
+}
+
+const ZodCustom = /*@__PURE__*/ $constructor("ZodCustom", (inst, def) => {
+    $ZodCustom.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => customProcessor(inst, ctx, json, params);
+});
+// custom checks
+function check(fn) {
+    const ch = new core.$ZodCheck({
+        check: "custom",
+        // ...util.normalizeParams(params),
+    });
+    ch._zod.check = fn;
+    return ch;
+}
+function custom(fn, _params) {
+    return core._custom(ZodCustom, fn ?? (() => true), _params);
+}
+function refine(fn, _params = {}) {
+    return _refine(ZodCustom, fn, _params);
+}
+// superRefine
+function superRefine(fn, params) {
+    return _superRefine(fn, params);
+}
+// Re-export describe and meta from core
+const schemas_describe = describe;
+const schemas_meta = meta;
+const ZodInstanceOf = /*@__PURE__*/ $constructor("ZodInstanceOf", (inst, def) => {
+    ZodCustom.init(inst, def);
+}, {
+    properties(shape, params) {
+        // asserts in place, so the narrowed output type is truthful without a wrapper
+        return this.check(_properties(shape, params));
+    },
+});
+function _instanceof(cls, params = {}) {
+    const inst = new ZodInstanceOf({
+        type: "custom",
+        check: "custom",
+        fn: (data) => data instanceof cls,
+        abort: true,
+        ...util.normalizeParams(params),
+    });
+    inst._zod.bag.Class = cls;
+    // Override check to emit invalid_type instead of custom
+    inst._zod.check = (payload) => {
+        if (!(payload.value instanceof cls)) {
+            payload.issues.push({
+                code: "invalid_type",
+                expected: cls.name,
+                input: payload.value,
+                inst,
+                path: [...(inst._zod.def.path ?? [])],
+            });
+        }
+    };
+    return inst;
+}
+
+// stringbool
+const stringbool = (...args) => core._stringbool({
+    Codec: ZodCodec,
+    Boolean: ZodBoolean,
+    String: ZodString,
+}, ...args);
+function json(params) {
+    const jsonSchema = lazy(() => {
+        return union([schemas_string(params), schemas_number(), schemas_boolean(), schemas_null(), array(jsonSchema), record(schemas_string(), jsonSchema)]);
+    });
+    return jsonSchema;
+}
+// preprocess
+function preprocess(fn, schema) {
+    return new ZodPreprocess({
+        type: "pipe",
+        in: transform(fn),
+        out: schema,
+    });
+}
+
+;// CONCATENATED MODULE: ./node_modules/zod/v4/classic/compat.js
+// Zod 3 compat layer
+
+/** @deprecated Use the raw string literal codes instead, e.g. "invalid_type". */
+const ZodIssueCode = {
+    invalid_type: "invalid_type",
+    too_big: "too_big",
+    too_small: "too_small",
+    invalid_format: "invalid_format",
+    not_multiple_of: "not_multiple_of",
+    unrecognized_keys: "unrecognized_keys",
+    invalid_union: "invalid_union",
+    invalid_key: "invalid_key",
+    invalid_element: "invalid_element",
+    invalid_value: "invalid_value",
+    custom: "custom",
+};
+
+/** @deprecated Use `z.config(params)` instead. */
+function setErrorMap(map) {
+    core.config({
+        customError: map,
+    });
+}
+/** @deprecated Use `z.config()` instead. */
+function getErrorMap() {
+    return core.config().customError;
+}
+/** @deprecated Do not use. Stub definition, only included for zod-to-json-schema compatibility. */
 var ZodFirstPartyTypeKind;
 (function (ZodFirstPartyTypeKind) {
-    ZodFirstPartyTypeKind["ZodString"] = "ZodString";
-    ZodFirstPartyTypeKind["ZodNumber"] = "ZodNumber";
-    ZodFirstPartyTypeKind["ZodNaN"] = "ZodNaN";
-    ZodFirstPartyTypeKind["ZodBigInt"] = "ZodBigInt";
-    ZodFirstPartyTypeKind["ZodBoolean"] = "ZodBoolean";
-    ZodFirstPartyTypeKind["ZodDate"] = "ZodDate";
-    ZodFirstPartyTypeKind["ZodSymbol"] = "ZodSymbol";
-    ZodFirstPartyTypeKind["ZodUndefined"] = "ZodUndefined";
-    ZodFirstPartyTypeKind["ZodNull"] = "ZodNull";
-    ZodFirstPartyTypeKind["ZodAny"] = "ZodAny";
-    ZodFirstPartyTypeKind["ZodUnknown"] = "ZodUnknown";
-    ZodFirstPartyTypeKind["ZodNever"] = "ZodNever";
-    ZodFirstPartyTypeKind["ZodVoid"] = "ZodVoid";
-    ZodFirstPartyTypeKind["ZodArray"] = "ZodArray";
-    ZodFirstPartyTypeKind["ZodObject"] = "ZodObject";
-    ZodFirstPartyTypeKind["ZodUnion"] = "ZodUnion";
-    ZodFirstPartyTypeKind["ZodDiscriminatedUnion"] = "ZodDiscriminatedUnion";
-    ZodFirstPartyTypeKind["ZodIntersection"] = "ZodIntersection";
-    ZodFirstPartyTypeKind["ZodTuple"] = "ZodTuple";
-    ZodFirstPartyTypeKind["ZodRecord"] = "ZodRecord";
-    ZodFirstPartyTypeKind["ZodMap"] = "ZodMap";
-    ZodFirstPartyTypeKind["ZodSet"] = "ZodSet";
-    ZodFirstPartyTypeKind["ZodFunction"] = "ZodFunction";
-    ZodFirstPartyTypeKind["ZodLazy"] = "ZodLazy";
-    ZodFirstPartyTypeKind["ZodLiteral"] = "ZodLiteral";
-    ZodFirstPartyTypeKind["ZodEnum"] = "ZodEnum";
-    ZodFirstPartyTypeKind["ZodEffects"] = "ZodEffects";
-    ZodFirstPartyTypeKind["ZodNativeEnum"] = "ZodNativeEnum";
-    ZodFirstPartyTypeKind["ZodOptional"] = "ZodOptional";
-    ZodFirstPartyTypeKind["ZodNullable"] = "ZodNullable";
-    ZodFirstPartyTypeKind["ZodDefault"] = "ZodDefault";
-    ZodFirstPartyTypeKind["ZodCatch"] = "ZodCatch";
-    ZodFirstPartyTypeKind["ZodPromise"] = "ZodPromise";
-    ZodFirstPartyTypeKind["ZodBranded"] = "ZodBranded";
-    ZodFirstPartyTypeKind["ZodPipeline"] = "ZodPipeline";
-    ZodFirstPartyTypeKind["ZodReadonly"] = "ZodReadonly";
 })(ZodFirstPartyTypeKind || (ZodFirstPartyTypeKind = {}));
-// requires TS 4.4+
-class Class {
-    constructor(..._) { }
-}
-const instanceOfType = (
-// const instanceOfType = <T extends new (...args: any[]) => any>(
-cls, params = {
-    message: `Input not instance of ${cls.name}`,
-}) => custom((data) => data instanceof cls, params);
-const stringType = ZodString.create;
-const numberType = ZodNumber.create;
-const nanType = ZodNaN.create;
-const bigIntType = ZodBigInt.create;
-const booleanType = ZodBoolean.create;
-const dateType = ZodDate.create;
-const symbolType = ZodSymbol.create;
-const undefinedType = ZodUndefined.create;
-const nullType = ZodNull.create;
-const anyType = ZodAny.create;
-const unknownType = ZodUnknown.create;
-const neverType = ZodNever.create;
-const voidType = ZodVoid.create;
-const arrayType = ZodArray.create;
-const objectType = ZodObject.create;
-const strictObjectType = ZodObject.strictCreate;
-const unionType = ZodUnion.create;
-const discriminatedUnionType = ZodDiscriminatedUnion.create;
-const intersectionType = ZodIntersection.create;
-const tupleType = ZodTuple.create;
-const recordType = ZodRecord.create;
-const mapType = ZodMap.create;
-const setType = ZodSet.create;
-const functionType = ZodFunction.create;
-const lazyType = ZodLazy.create;
-const literalType = ZodLiteral.create;
-const enumType = ZodEnum.create;
-const nativeEnumType = ZodNativeEnum.create;
-const promiseType = ZodPromise.create;
-const effectsType = ZodEffects.create;
-const optionalType = ZodOptional.create;
-const nullableType = ZodNullable.create;
-const preprocessType = ZodEffects.createWithPreprocess;
-const pipelineType = ZodPipeline.create;
-const ostring = () => stringType().optional();
-const onumber = () => numberType().optional();
-const oboolean = () => booleanType().optional();
-const coerce = {
-    string: ((arg) => ZodString.create({ ...arg, coerce: true })),
-    number: ((arg) => ZodNumber.create({ ...arg, coerce: true })),
-    boolean: ((arg) => ZodBoolean.create({
-        ...arg,
-        coerce: true,
-    })),
-    bigint: ((arg) => ZodBigInt.create({ ...arg, coerce: true })),
-    date: ((arg) => ZodDate.create({ ...arg, coerce: true })),
-};
-
-const NEVER = (/* unused pure expression or super */ null && (INVALID));
 
 ;// CONCATENATED MODULE: ./src/core/config.ts
+
 
 
 
@@ -62127,6 +68525,12 @@ const DEFAULT_PATHS = ['**/*.xcstrings', '**/*.strings', '**/*.stringsdict'];
 /**
  * Applied on top of whatever the user lists. These directories hold vendored or
  * derived copies of catalogs; reporting them is always noise.
+ *
+ * A `.framework` or `.xcframework` is always a build product: its tables are
+ * compiled (binary on iOS) and its languages are the vendor's, not the app's.
+ * `.bundle` is deliberately not here -- `Settings.bundle` and hand-made
+ * resource bundles hold source tables people translate, and nothing a user
+ * writes can take an entry off this list again.
  */
 const ALWAYS_IGNORED_FILES = [
     '**/node_modules/**',
@@ -62135,6 +68539,8 @@ const ALWAYS_IGNORED_FILES = [
     '**/.build/**',
     '**/DerivedData/**',
     '**/.git/**',
+    '**/*.framework/**',
+    '**/*.xcframework/**',
 ];
 const DEFAULT_FAIL_ON = ['missing', 'empty', 'new'];
 const DEFAULT_WARN_ON = ['needsReview', 'stale'];
@@ -62155,19 +68561,64 @@ const DEFAULT_CHECK_SEVERITY = {
     orphanKey: 'warn',
     identicalToSource: 'off',
 };
-const severitySchema = enumType(['error', 'warn', 'off']);
-const stateClassSchema = enumType(['missing', 'empty', 'new', 'needsReview', 'stale']);
-const nonEmptyString = stringType().min(1, 'must not be empty');
-const fileSchema = objectType({
-    paths: arrayType(nonEmptyString).min(1, 'must list at least one glob').optional(),
+const severitySchema = schemas_enum(['error', 'warn', 'off']);
+const stateClassSchema = schemas_enum(['missing', 'empty', 'new', 'needsReview', 'stale']);
+const nonEmptyString = schemas_string().min(1, 'must not be empty');
+/**
+ * A glob relative to the repository root.
+ *
+ * Config is read from the branch under test, so a glob that climbs out of the
+ * checkout would let a pull request point the check at catalogs elsewhere on
+ * the runner and print their keys in its own comment. An absolute glob was no
+ * better: it matched, then every read missed, and the run reported a green
+ * "fully translated" for files it never opened. Neither has a legitimate use --
+ * the action always runs from the repository root.
+ *
+ * This is the readable first line of defence. Brace expansion can still spell
+ * `..` without the segment, so the working tree listing checks every path it
+ * resolves as well.
+ */
+const repoGlob = nonEmptyString.superRefine((pattern, context) => {
+    const glob = pattern.startsWith('!') ? pattern.slice(1) : pattern;
+    if (/^(?:[\\/]|[A-Za-z]:[\\/])/.test(glob)) {
+        context.addIssue({
+            code: ZodIssueCode.custom,
+            message: 'must be relative to the repository root, not an absolute path',
+        });
+    }
+    else if (glob.split(/[\\/]/).includes('..')) {
+        context.addIssue({
+            code: ZodIssueCode.custom,
+            message: 'must stay inside the repository; ".." is not allowed',
+        });
+    }
+});
+const fileSchema = object({
+    paths: array(repoGlob)
+        .min(1, 'must list at least one glob')
+        // Negated entries only take files away; with nothing else listed, the
+        // check would match nothing at all.
+        .refine((paths) => paths.length === 0 || paths.some((pattern) => !pattern.startsWith('!')), {
+        message: 'must list at least one glob that is not negated with "!"',
+    })
+        .optional(),
     sourceLanguage: nonEmptyString.optional(),
-    required: arrayType(nonEmptyString).optional(),
-    failOn: arrayType(stateClassSchema).optional(),
-    warnOn: arrayType(stateClassSchema).optional(),
-    ignore: objectType({
-        keys: arrayType(stringType()).optional(),
-        patterns: arrayType(nonEmptyString).optional(),
-        files: arrayType(nonEmptyString).optional(),
+    // Empty would gate nothing and still pass every run; leaving the option
+    // out is how to gate every language found.
+    required: array(nonEmptyString)
+        .min(1, 'must list at least one language (leave it out to gate every language found)')
+        .optional(),
+    failOn: array(stateClassSchema).optional(),
+    warnOn: array(stateClassSchema).optional(),
+    ignore: object({
+        keys: array(schemas_string()).optional(),
+        patterns: array(nonEmptyString).optional(),
+        files: array(
+        // A negated ignore would un-ignore everything it does not name.
+        repoGlob.refine((pattern) => !pattern.startsWith('!'), {
+            message: 'cannot be negated with "!"; list only what to skip',
+        }))
+            .optional(),
     })
         .strict()
         .optional(),
@@ -62227,7 +68678,8 @@ function parseConfig(text, path = DEFAULT_CONFIG_PATH) {
     if (typeof raw !== 'object' || Array.isArray(raw)) {
         throw new ConfigError(`${path}: expected the file to contain a mapping of options, found ${Array.isArray(raw) ? 'a list' : typeof raw}`);
     }
-    const result = fileSchema.safeParse(raw);
+    // reportInput: formatIssues names the value that was rejected.
+    const result = fileSchema.safeParse(raw, { reportInput: true });
     if (!result.success)
         throw new ConfigError(formatIssues(path, result.error));
     const config = result.data;
@@ -62246,27 +68698,55 @@ const TOP_LEVEL_CHECKS = [
     'orphanKeys',
     'identicalToSource',
 ];
+/**
+ * The two mistakes people actually make, a misspelled value or a misspelled
+ * key, are worded here rather than by zod, so the message does not change
+ * with a zod upgrade. zod 4's own enum message also no longer says what it
+ * received, and the received value is what shows the typo.
+ */
 function formatIssues(path, error) {
     const lines = error.issues.map((issue) => {
         const where = issue.path.length > 0 ? issue.path.join('.') : '(root)';
         let message = issue.message;
-        // Point people at the right knob instead of just rejecting the value.
-        if ((where.startsWith('failOn') || where.startsWith('warnOn')) &&
-            issue.code === 'invalid_enum_value') {
-            const received = String(issue.received ?? '');
-            if (TOP_LEVEL_CHECKS.includes(received)) {
+        if (issue.code === 'invalid_value') {
+            const received = issue.input;
+            // Point people at the right knob instead of just rejecting the value.
+            if ((where.startsWith('failOn') || where.startsWith('warnOn')) &&
+                typeof received === 'string' &&
+                TOP_LEVEL_CHECKS.includes(received)) {
                 message = `"${received}" is configured with the top-level "${received}:" option, not in ${where.split('.')[0]}`;
             }
+            else {
+                const allowed = issue.values.map((value) => `'${String(value)}'`).join(' | ');
+                message = `Invalid enum value. Expected ${allowed}, received ${describeReceived(received)}`;
+            }
+        }
+        else if (issue.code === 'unrecognized_keys') {
+            message = `Unrecognized key(s) in object: ${issue.keys.map((key) => `'${key}'`).join(', ')}`;
         }
         return `  - ${where}: ${message}`;
     });
     return `${path}: invalid configuration\n${lines.join('\n')}`;
 }
+/** A string is quoted back as written; anything else is named by its type. */
+function describeReceived(value) {
+    if (typeof value === 'string')
+        return `'${value}'`;
+    if (value === null)
+        return 'null';
+    if (Array.isArray(value))
+        return 'array';
+    return typeof value;
+}
 function resolve(config) {
     // An explicit list replaces the default outright, so `failOn: [missing]`
     // genuinely means "only missing fails" rather than "missing plus the usual".
-    const failOn = config.failOn ?? DEFAULT_FAIL_ON;
+    // A class named in an explicit warnOn leaves the *default* failOn, though:
+    // `warnOn: [missing]` on its own is a request to warn on missing, and it
+    // used to leave missing blocking without a word. The other way round needs
+    // nothing, because failOn is consulted first.
     const warnOn = config.warnOn ?? DEFAULT_WARN_ON;
+    const failOn = config.failOn ?? DEFAULT_FAIL_ON.filter((issueClass) => !config.warnOn?.includes(issueClass));
     const severity = Object.fromEntries(ALL_ISSUE_CLASSES.map((issueClass) => [issueClass, 'off']));
     for (const issueClass of STATE_ISSUE_CLASSES) {
         if (failOn.includes(issueClass))
@@ -62282,8 +68762,14 @@ function resolve(config) {
     severity.identicalToSource = config.identicalToSource ?? DEFAULT_CHECK_SEVERITY.identicalToSource;
     return {
         paths: config.paths ?? DEFAULT_PATHS,
-        ...(config.sourceLanguage === undefined ? {} : { sourceLanguage: config.sourceLanguage }),
-        ...(config.required === undefined ? {} : { required: config.required }),
+        // Spelled as the parsers spell them, so `required: [pt_BR]` matches the
+        // `pt-BR` a String Catalog writes.
+        ...(config.sourceLanguage === undefined
+            ? {}
+            : { sourceLanguage: canonicalLanguage(config.sourceLanguage) }),
+        ...(config.required === undefined
+            ? {}
+            : { required: [...new Set(config.required.map(canonicalLanguage))] }),
         severity,
         ignoreKeys: config.ignore?.keys ?? [],
         ignoreKeyPatterns: config.ignore?.patterns ?? [],
@@ -62296,22 +68782,322 @@ function resolve(config) {
  * Key patterns are globs, not regexes -- `debug_*` is what a user writes and
  * expects to work, and using one syntax for both key and file patterns means
  * there is only one thing to learn.
+ *
+ * The syntax is shared, the path model is not. A key is not a path, and keys
+ * such as `debug_menu/title` or "Yes/No" are common, so in a key pattern `*`
+ * matches any run of characters, `/` included. Path mode let `debug_*` skip
+ * `debug_flags` and keep reporting `debug_menu/title`.
  */
 function createIgnoreMatchers(config) {
     const exactKeys = new Set(config.ignoreKeys);
     const keyMatcher = config.ignoreKeyPatterns.length > 0
-        ? picomatch_default()(config.ignoreKeyPatterns, { dot: true })
+        ? picomatch_default()(config.ignoreKeyPatterns, { dot: true, bash: true })
         : undefined;
-    const fileMatcher = config.ignoreFiles.length > 0 ? picomatch_default()(config.ignoreFiles, { dot: true }) : undefined;
+    const fileMatcher = matchesOrUnder(config.ignoreFiles.map(normalizeGlob));
     return {
         ignoresKey: (key) => exactKeys.has(key) || (keyMatcher?.(key) ?? false),
-        ignoresFile: (path) => fileMatcher?.(path) ?? false,
+        ignoresFile: (path) => fileMatcher(stripDotSlash(path)),
+    };
+}
+/**
+ * The directories every walk of the working tree skips outright. Exported so
+ * the walk can prune them without also pruning the user's own `ignore.files`,
+ * which have to stay visible to the shared path filter (see `createPathFilter`).
+ */
+const ALWAYS_IGNORED = ALWAYS_IGNORED_FILES;
+/**
+ * `./App/**` and `App/**` name the same files, and so do `Tests/` and `Tests`.
+ * Paths come back from git and from the file system with neither the prefix
+ * nor the slash, so a pattern that keeps them silently matches nothing.
+ */
+function normalizeGlob(pattern) {
+    let glob = pattern;
+    while (glob.startsWith('./'))
+        glob = glob.slice(2);
+    while (glob.length > 1 && glob.endsWith('/'))
+        glob = glob.slice(0, -1);
+    return glob;
+}
+function stripDotSlash(path) {
+    let clean = path;
+    while (clean.startsWith('./'))
+        clean = clean.slice(2);
+    return clean;
+}
+/** The `paths` globs, split into what they include and what a `!` entry takes out. */
+function pathGlobs(config) {
+    const include = [];
+    const exclude = [];
+    for (const pattern of config.paths) {
+        if (pattern.startsWith('!'))
+            exclude.push(normalizeGlob(pattern.slice(1)));
+        else
+            include.push(normalizeGlob(pattern));
+    }
+    return { include, exclude };
+}
+/**
+ * A matcher that also matches everything beneath a matching directory.
+ *
+ * An ignore such as `Tests`, or `Fixtures` at any depth, names a directory,
+ * and a directory walk -- fast-glob's, or git's own for .gitignore -- skips
+ * everything under it. picomatch only ever tests the whole path, so on its own
+ * it let those files straight back in on the base side, which lists files
+ * through git rather than by walking directories.
+ */
+function matchesOrUnder(patterns) {
+    if (patterns.length === 0)
+        return () => false;
+    const matches = picomatch_default()(patterns, { dot: true });
+    return (path) => {
+        if (matches(path))
+            return true;
+        for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1)) {
+            if (matches(path.slice(0, slash)))
+                return true;
+        }
+        return false;
+    };
+}
+/**
+ * Which files are in scope, as one predicate for every revision.
+ *
+ * The working tree and the base branch list their files in different ways -- a
+ * directory walk and `git ls-tree` -- so neither listing may decide anything.
+ * Both go through this and nothing else, which is what makes the two sides see
+ * the same files. When they did not, a directory the user ignored came back on
+ * the base side only: its broken fixtures failed every pull request, and its
+ * languages became targets for every other catalog in the repository.
+ *
+ * Negated `paths` entries are kept apart from the rest on purpose. picomatch
+ * ORs a list, so a negated entry handed over with the others matches every
+ * file it does not name -- the whole repository, more or less.
+ */
+function createPathFilter(config) {
+    const { include, exclude } = pathGlobs(config);
+    const included = include.length > 0 ? picomatch_default()(include, { dot: true }) : () => false;
+    const excluded = matchesOrUnder([...exclude, ...config.ignoreFiles.map(normalizeGlob)]);
+    return {
+        includes: (path) => included(stripDotSlash(path)),
+        excludes: (path) => excluded(stripDotSlash(path)),
     };
 }
 function createPathMatcher(config) {
-    const include = picomatch_default()(config.paths, { dot: true });
-    const { ignoresFile } = createIgnoreMatchers(config);
-    return (path) => include(path) && !ignoresFile(path);
+    const { includes, excludes } = createPathFilter(config);
+    return (path) => includes(path) && !excludes(path);
+}
+
+;// CONCATENATED MODULE: ./src/action/comment-instance.ts
+
+
+
+
+/** Plain enough to sit inside an HTML comment and a code span unescaped. */
+const TAG = /^[A-Za-z0-9._/-]{1,64}$/;
+/**
+ * The `comment-tag` input, or else the config path: jobs that check different
+ * configs get a comment each without having to ask. A tag is for the rest --
+ * two jobs on one config with different modes, say.
+ */
+function readCommentInstance(get) {
+    const tag = (get('comment-tag') || '').trim();
+    if (tag !== '') {
+        if (!TAG.test(tag)) {
+            throw new ConfigError(`comment-tag may only use letters, digits, ".", "_", "/" and "-", up to 64 of them, got "${tag}"`);
+        }
+        return { id: `tag=${tag}`, label: tag };
+    }
+    const config = normalise((get('config') || '').trim() || DEFAULT_CONFIG_PATH);
+    const id = `config=${comment_instance_encode(config)}`;
+    return config === DEFAULT_CONFIG_PATH ? { id } : { id, label: config };
+}
+/** Put the instance on a rendered comment, just ahead of its closing marker. */
+function stampInstance(body, instance) {
+    const stamp = `${instance.label ? `${code(instance.label)} · ` : ''}<!-- xcstrings-lint:${instance.id} -->`;
+    const at = body.lastIndexOf(COMMENT_MARKER);
+    if (at < 0)
+        return `${body}\n\n<sub>${stamp}${COMMENT_MARKER}</sub>`;
+    return `${body.slice(0, at)}${stamp}${body.slice(at)}`;
+}
+/**
+ * The instance a comment was stamped with, or undefined for one of ours from
+ * before instances existed. Only the stamp directly ahead of the closing
+ * marker counts.
+ */
+function instanceOf(body) {
+    if (!body || !isOurComment(body))
+        return undefined;
+    const end = body.trimEnd().replace(/<\/sub>$/, '');
+    const before = end.slice(0, end.length - COMMENT_MARKER.length);
+    return /<!-- xcstrings-lint:(\S+) -->$/.exec(before)?.[1];
+}
+function normalise(path) {
+    return external_node_path_namespaceObject.posix.normalize(path.replace(/\\/g, '/')).replace(/^(\.\/)+/, '');
+}
+/** Percent-encode anything outside the tag alphabet, so no path can close the comment. */
+function comment_instance_encode(value) {
+    return value.replace(/[^A-Za-z0-9._/-]/gu, (char) => Buffer.from(char)
+        .toString('hex')
+        .replace(/../g, (byte) => `%${byte.toUpperCase()}`));
+}
+
+;// CONCATENATED MODULE: ./src/action/comment.ts
+
+
+
+
+/**
+ * Post or update the sticky comment: the oldest comment this token wrote that
+ * ends in the marker and belongs to this instance, or a new one when there is
+ * none. Duplicates of it are removed.
+ *
+ * Never fatal. On a pull request from a fork the token is read-only and this
+ * 403s; that is a permissions fact about forks, not a problem with the code
+ * under review, so it degrades to a notice and the annotations and job summary
+ * carry the result. Switching to `pull_request_target` to get a writable token
+ * would run untrusted code with secrets, which is not a trade worth making.
+ * The same 403 on a pull request from the repository itself means the workflow
+ * lacks `pull-requests: write`, which its author can fix, so that one warns.
+ */
+async function postComment(body, options) {
+    const context = options.context ?? github_context;
+    const log = options.log ?? core_namespaceObject;
+    const issueNumber = context.payload.pull_request?.number;
+    if (!issueNumber) {
+        log.info(`no pull request associated with the "${context.eventName}" event; skipping comment`);
+        return;
+    }
+    if (!options.token) {
+        log.info('no github-token supplied; skipping comment');
+        return;
+    }
+    try {
+        const octokit = options.octokit ?? getOctokit(options.token);
+        const { owner, repo } = context.repo;
+        const listOurs = async () => (await octokit.paginate(octokit.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number: issueNumber,
+            per_page: 100,
+        })).filter((comment) => isOurComment(comment.body));
+        const update = async (id) => {
+            await octokit.rest.issues.updateComment({ owner, repo, comment_id: id, body });
+            log.debug(`updated comment ${id}`);
+        };
+        const remove = async (duplicates) => {
+            for (const duplicate of duplicates) {
+                try {
+                    await octokit.rest.issues.deleteComment({ owner, repo, comment_id: duplicate.id });
+                    log.debug(`deleted duplicate comment ${duplicate.id}`);
+                }
+                catch (error) {
+                    // Most likely another run removed it first.
+                    log.debug(`could not delete duplicate comment ${duplicate.id}: ${error.message}`);
+                }
+            }
+        };
+        const candidates = await listOurs();
+        const mine = candidates.length > 0 ? await identify(octokit) : () => false;
+        const found = comment_pick(candidates.filter((comment) => mine(comment.user)), options.instance);
+        if (found.keep) {
+            await update(found.keep.id);
+            await remove(found.extras);
+            return;
+        }
+        const { data: created } = await octokit.rest.issues.createComment({
+            owner,
+            repo,
+            issue_number: issueNumber,
+            body,
+        });
+        log.debug(`created comment ${created.id}`);
+        // Two runs that both found nothing have both just created one. Each settles
+        // on the oldest -- the same choice in every run -- and puts its report
+        // there, so they end with one comment rather than a second left to go
+        // stale. The comment just created says who this token is. The report is
+        // already posted, so a failure here is not worth a warning.
+        try {
+            const me = created.user ? byLogin(created.user.login) : mine;
+            const settled = comment_pick((await listOurs()).filter((comment) => me(comment.user)), options.instance);
+            if (settled.keep && settled.keep.id !== created.id)
+                await update(settled.keep.id);
+            await remove(settled.extras);
+        }
+        catch (error) {
+            log.debug(`could not check for a duplicate comment: ${error.message}`);
+        }
+    }
+    catch (error) {
+        const status = error.status;
+        const message = error instanceof Error ? error.message : String(error);
+        if ((status === 403 || status === 404) && fromFork(context)) {
+            log.info('Cannot comment on a pull request from a fork: GitHub gives its workflow a read-only ' +
+                'token. Results are in the annotations and the job summary.');
+            return;
+        }
+        if (status === 403 || status === 404) {
+            // Not a fork, so the workflow was not given the permission. Since 2023
+            // that is GitHub's default for new repositories and organisations.
+            log.warning(`Could not post the PR comment (HTTP ${status}: ${message}). Give the workflow ` +
+                '"permissions: pull-requests: write"; the default GITHUB_TOKEN is read-only in many ' +
+                'repositories. Results are in the annotations and the job summary.');
+            return;
+        }
+        log.warning(`Could not post the comment: ${message}`);
+    }
+}
+/**
+ * Whether the PR comes from another repository. A fork that has since been
+ * deleted arrives with a null head repo, and is still a fork.
+ */
+function fromFork(context) {
+    const head = context.payload.pull_request?.head?.repo?.full_name;
+    const base = context.payload.repository?.full_name;
+    if (typeof head !== 'string' || typeof base !== 'string')
+        return true;
+    return head.toLowerCase() !== base.toLowerCase();
+}
+/**
+ * This instance's comment among ours, and any duplicates of it.
+ *
+ * The oldest stamped with the instance; failing that, the oldest with no
+ * stamp at all, which a version from before instances wrote and the first
+ * run to find adopts. A comment stamped for another instance is another job's
+ * report and is never touched -- that is what the stamp is for.
+ */
+function comment_pick(ours, instance) {
+    const stamped = ours.filter((comment) => instanceOf(comment.body) === instance);
+    const pool = stamped.length > 0 ? stamped : ours.filter((comment) => instanceOf(comment.body) === undefined);
+    const [keep, ...extras] = [...pool].sort((a, b) => a.id - b.id);
+    return { keep, extras };
+}
+/**
+ * Who the token posts as, so that only a comment it wrote is taken for ours.
+ *
+ * Anyone else's is never adopted, whatever it contains. The marker is
+ * invisible, so anyone can put it in a comment, and updating that comment
+ * would put the report under their name -- where they can edit "failed" into
+ * "passed" -- or, when GitHub refuses the edit, post no report at all.
+ * GraphQL's viewer answers for a personal token and an app token alike, where
+ * REST /user refuses the latter. When it will not say, fall back to any bot:
+ * the GITHUB_TOKEN and app tokens post as bots, people do not.
+ */
+async function identify(octokit) {
+    try {
+        const { viewer } = await octokit.graphql('query { viewer { login } }');
+        return byLogin(viewer.login);
+    }
+    catch {
+        return (author) => author?.type === 'Bot';
+    }
+}
+function byLogin(login) {
+    const me = loginKey(login);
+    return (author) => author != null && loginKey(author.login) === me;
+}
+/** REST says `github-actions[bot]` where GraphQL may say `github-actions`. */
+function loginKey(login) {
+    return login.toLowerCase().replace(/\[bot\]$/, '');
 }
 
 ;// CONCATENATED MODULE: ./src/action/inputs.ts
@@ -62330,7 +69116,7 @@ function readInputs(get) {
         // The default path is allowed to be absent -- zero-config is supported.
         configExplicit: configPath !== DEFAULT_CONFIG_PATH,
         mode: readMode(get),
-        threshold: readThreshold(get),
+        ...readThreshold(get),
         comment: readBoolean(get, 'comment', true),
         annotations: readBoolean(get, 'annotations', true),
         fail: readBoolean(get, 'fail', true),
@@ -62365,39 +69151,61 @@ function readBoolean(get, name, fallback) {
         return false;
     throw new ConfigError(`${name} must be true or false, got "${raw}"`);
 }
+/**
+ * The threshold, and whether it was set. action.yml gives the input no
+ * default so that the two can be told apart: an explicit 100 is a gate the
+ * user asked for, which ratchet mode has to say it does not apply. Empty is
+ * unset, as it is for every other input.
+ */
 function readThreshold(get) {
-    const raw = (get('threshold') || '').trim() || '100';
+    const raw = (get('threshold') || '').trim();
+    if (raw === '')
+        return { threshold: 100, thresholdExplicit: false };
     const value = Number(raw);
     if (!Number.isFinite(value) || value < 0 || value > 100) {
         throw new ConfigError(`threshold must be a number between 0 and 100, got "${raw}"`);
     }
-    return value;
+    return { threshold: value, thresholdExplicit: true };
 }
 /**
  * Work out what to compare against.
  *
- * Pull requests give a base branch. Pushes do not, but `payload.before` is the
- * commit the branch was at, which is the right comparison for a push -- so
- * `on: push` gets the new-versus-pre-existing split too, without anyone having
- * to configure it. Undefined simply means no split; only ratchet mode treats
- * that as fatal.
+ * Pull requests give a base branch. A merge group gives the exact commit it
+ * was built on, with its branch as the fallback -- and a repository with a
+ * merge queue has to run a required check on `merge_group` too, or nothing can
+ * merge. Pushes give no branch, but `payload.before` is the commit the branch
+ * was at, which is the right comparison for a push -- so `on: push` gets the
+ * new-versus-pre-existing split too, without anyone having to configure it.
+ * Undefined simply means no split; only ratchet mode treats that as fatal.
  */
 function detectBaseRef(source) {
-    if (source.pullRequestBase)
-        return source.pullRequestBase;
-    if (source.environment)
-        return source.environment;
-    // All-zeros means the branch did not exist before this push.
-    const before = source.pushBefore;
-    if (before && !/^0+$/.test(before))
-        return before;
-    return undefined;
+    const pullRequestBranch = inputs_text(source.pullRequestBase) ?? inputs_text(source.environment);
+    if (pullRequestBranch) {
+        const mergeParent = commitId(source.pullRequestBaseSha);
+        return { branch: pullRequestBranch, ...(mergeParent ? { mergeParent } : {}) };
+    }
+    const mergeGroupBranch = inputs_text(source.mergeGroupBase)?.replace(/^refs\/heads\//, '');
+    const mergeGroupCommit = commitId(source.mergeGroupBaseSha);
+    if (mergeGroupBranch || mergeGroupCommit) {
+        return {
+            ...(mergeGroupBranch ? { branch: mergeGroupBranch } : {}),
+            ...(mergeGroupCommit ? { commit: mergeGroupCommit } : {}),
+        };
+    }
+    const before = commitId(source.pushBefore);
+    return before ? { commit: before } : undefined;
+}
+function inputs_text(value) {
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
+/** A commit id from the payload. All zeros means "none": a branch that did not exist before. */
+function commitId(value) {
+    const id = inputs_text(value);
+    return id && /^[0-9a-f]{4,64}$/i.test(id) && !/^0+$/.test(id) ? id : undefined;
 }
 
 ;// CONCATENATED MODULE: external "node:child_process"
 const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
-;// CONCATENATED MODULE: external "node:path"
-const external_node_path_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:path");
 // EXTERNAL MODULE: ./node_modules/fast-glob/out/index.js
 var out = __nccwpck_require__(5648);
 var out_default = /*#__PURE__*/__nccwpck_require__.n(out);
@@ -62406,51 +69214,337 @@ var out_default = /*#__PURE__*/__nccwpck_require__.n(out);
 
 
 
-function workingTreeFiles(cwd, config) {
+
+
+function workingTreeFiles(cwd, config, options = {}) {
+    const links = new Map();
     return {
         label: 'the working tree',
-        list: () => out_default().sync(config.paths, {
-            cwd,
-            dot: true,
-            onlyFiles: true,
-            followSymbolicLinks: false,
-            ignore: config.ignoreFiles,
-        }),
-        read: (path) => {
+        list: () => {
+            const found = out_default().sync(pathGlobs(config).include, {
+                cwd,
+                dot: true,
+                // Directories and symlinks are told apart below rather than dropped
+                // here: a symlinked catalog is still a catalog the app ships.
+                onlyFiles: false,
+                followSymbolicLinks: false,
+                objectMode: true,
+                // Only vendored directories are pruned during the walk. Everything the
+                // user excludes is left to the path filter in scan(), which is also
+                // what filters the base branch's list, so both sides agree by
+                // construction rather than by two matchers happening to concur.
+                ignore: [...ALWAYS_IGNORED],
+            });
+            const repository = workingTreeRoot(cwd);
+            const files = new Set();
+            links.clear();
+            for (const entry of found) {
+                // fast-glob echoes a pattern's leading `./` onto what it returns. The
+                // patterns have it stripped already; this keeps the promise above even
+                // so, because paths from git never have one, and a catalog's path is
+                // its identity when the two sides are compared.
+                const path = external_node_path_namespaceObject.posix.normalize(entry.path);
+                if (!repository.contains(path)) {
+                    throw new ConfigError(`"paths" matched ${path}, which is outside the repository. ` +
+                        'Globs must only match files inside the checkout.');
+                }
+                if (entry.dirent.isSymbolicLink()) {
+                    const target = repository.resolveLink(path, options.onNotice);
+                    if (target === undefined)
+                        continue;
+                    links.set(path, target);
+                }
+                else if (!entry.dirent.isFile()) {
+                    continue;
+                }
+                files.add(path);
+            }
+            return [...files];
+        },
+        read: (path) => (0,external_node_fs_namespaceObject.readFileSync)((0,external_node_path_namespaceObject.join)(cwd, path)),
+        linkTarget: (path) => links.get(path),
+    };
+}
+function workingTreeRoot(cwd) {
+    const root = (0,external_node_fs_namespaceObject.realpathSync)(cwd);
+    const realDirectories = new Map();
+    const realDirectory = (directory) => {
+        let real = realDirectories.get(directory);
+        if (real === undefined) {
+            real = (0,external_node_fs_namespaceObject.realpathSync)((0,external_node_path_namespaceObject.join)(root, directory));
+            realDirectories.set(directory, real);
+        }
+        return real;
+    };
+    return {
+        /**
+         * Whether a path the walk returned is really inside the repository.
+         *
+         * Checked on the paths, not on the globs. Brace expansion can spell `..`
+         * without ever writing the segment, and a glob that starts in a committed
+         * symlink to a directory elsewhere walks straight out of the checkout --
+         * the walk only declines to follow links it meets on the way down.
+         */
+        contains: (path) => path !== '..' &&
+            !path.startsWith('../') &&
+            !external_node_path_namespaceObject.posix.isAbsolute(path) &&
+            isWithin(root, realDirectory(external_node_path_namespaceObject.posix.dirname(path))),
+        /**
+         * Where a symlink leads, repo-relative, when that is a regular file inside
+         * the repository -- the same rule `followLink` applies to the base.
+         */
+        resolveLink: (path, onNotice) => {
+            let real;
             try {
-                return (0,external_node_fs_namespaceObject.readFileSync)((0,external_node_path_namespaceObject.join)(cwd, path));
+                real = (0,external_node_fs_namespaceObject.realpathSync)((0,external_node_path_namespaceObject.join)(root, path));
             }
             catch {
+                onNotice?.(`${path} is a symlink to a file that does not exist; skipping it`);
                 return undefined;
             }
+            // Never read through a link out of the checkout: on a pull request it
+            // could point at anything on the runner.
+            if (!isWithin(root, real)) {
+                onNotice?.(`${path} is a symlink to a file outside the repository; skipping it`);
+                return undefined;
+            }
+            // A link to a directory is a directory, which is not a catalog.
+            if (!(0,external_node_fs_namespaceObject.statSync)(real).isFile())
+                return undefined;
+            return (0,external_node_path_namespaceObject.relative)(root, real).split(external_node_path_namespaceObject.sep).join('/');
         },
     };
 }
-function gitRevisionFiles(revision, cwd) {
+function isWithin(root, real) {
+    const fromRoot = (0,external_node_path_namespaceObject.relative)(root, real);
+    if (fromRoot === '')
+        return true;
+    return fromRoot !== '..' && !fromRoot.startsWith(`..${external_node_path_namespaceObject.sep}`) && !(0,external_node_path_namespaceObject.isAbsolute)(fromRoot);
+}
+const LFS_POINTER = Buffer.from('version https://git-lfs.github.com/spec/');
+/** Whether a file is a Git LFS pointer rather than the content it stands for. */
+function isLfsPointer(content) {
+    return content.subarray(0, LFS_POINTER.length).equals(LFS_POINTER);
+}
+/**
+ * Paths a sparse checkout keeps out of the working tree, or undefined when the
+ * checkout is not sparse.
+ *
+ * The working tree only has what the checkout put there, while `git ls-tree`
+ * lists the whole repository. Without this, every catalog outside the cone was
+ * on the base side only: its issues were credited as "fixed by this change",
+ * and its languages became targets for the catalogs that were checked out.
+ *
+ * Only skip-worktree entries count. A path missing from the index altogether
+ * is a file this change deleted, and its issues really are fixed.
+ */
+function sparseCheckoutExclusions(cwd) {
+    if (git(['config', '--bool', 'core.sparseCheckout'], cwd) !== 'true')
+        return undefined;
+    let out;
+    try {
+        out = (0,external_node_child_process_namespaceObject.execFileSync)('git', ['ls-files', '-t', '-z'], {
+            cwd,
+            encoding: 'utf8',
+            maxBuffer: Infinity,
+            stdio: ['ignore', 'pipe', 'ignore'],
+        });
+    }
+    catch {
+        return undefined;
+    }
+    const excluded = new Set();
+    for (const record of out.split('\0')) {
+        // `S <path>`: in the index, deliberately not in the working tree.
+        if (record.startsWith('S '))
+            excluded.add(record.slice(2));
+    }
+    return excluded;
+}
+function gitRevisionFiles(revision, cwd, options = {}) {
+    let index;
+    const files = () => (index ??= indexRevision(revision, cwd, options));
     return {
         label: revision,
-        list: () => {
-            const out = (0,external_node_child_process_namespaceObject.execFileSync)('git', ['ls-tree', '-r', '--name-only', '-z', revision], {
-                cwd,
-                encoding: 'utf8',
-                maxBuffer: 256 * 1024 * 1024,
-            });
-            return out.split('\0').filter((line) => line.length > 0);
-        },
+        list: () => [...files().keys()],
         read: (path) => {
+            const file = files().get(path) ?? { dir: cwd, revision, path };
+            let content;
             try {
-                return (0,external_node_child_process_namespaceObject.execFileSync)('git', ['show', `${revision}:${path}`], {
-                    cwd,
-                    maxBuffer: 128 * 1024 * 1024,
-                    stdio: ['ignore', 'pipe', 'ignore'],
+                // --filters applies the smudge filter (Git LFS) and line-ending
+                // conversion, exactly as checking the file out would. `git show` gave
+                // the raw blob: for an LFS-tracked catalog that is the pointer, which
+                // failed every pull request as "invalid JSON". `./` resolves the path
+                // from `cwd`, as ls-tree lists it, rather than from the repository
+                // root. No size cap: the working tree has none either.
+                content = (0,external_node_child_process_namespaceObject.execFileSync)('git', ['cat-file', '--filters', `${file.revision}:./${file.path}`], {
+                    cwd: file.dir,
+                    maxBuffer: Infinity,
+                    stdio: ['ignore', 'pipe', 'pipe'],
                 });
             }
-            catch {
-                // Absent at this revision -- a file this change added.
+            catch (error) {
+                throw new CatalogParseError(path, `could not read this file at ${revision}: ${gitFailure(error)}`);
+            }
+            if (isLfsPointer(content)) {
+                options.onNotice?.(`${path} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
+                    'so there is nothing to compare it against: every issue in it is reported as new');
                 return undefined;
             }
+            return content;
         },
+        linkTarget: (path) => files().get(path)?.target,
     };
+}
+const SYMLINK_MODE = '120000';
+const MAX_LINK_HOPS = 8;
+const MAX_SUBMODULE_DEPTH = 8;
+/**
+ * Every file at a revision, keyed by the path the working tree would have.
+ *
+ * `git ls-tree` lists a submodule as one entry, a commit, and none of its
+ * files -- while the working tree walk goes straight into a checked-out
+ * submodule and finds them. So every catalog in a submodule had no base
+ * counterpart, every issue in it read as new, and ratchet blocked unrelated
+ * pull requests on a vendored backlog. A checked-out submodule is therefore
+ * listed at the commit the base records for it, recursively.
+ */
+function indexRevision(revision, cwd, options) {
+    const files = new Map();
+    const visit = (dir, commit, prefix, depth) => {
+        let tree;
+        try {
+            tree = listTree(commit, dir);
+        }
+        catch (error) {
+            // Without a listing there is no base at all, which is the same as one
+            // that could not be resolved: a notice in full mode, fatal in ratchet.
+            // Inside a submodule, it is only that submodule that has no base.
+            if (prefix === '') {
+                throw new BaseRefError(`could not list the files at ${revision}: ${gitFailure(error)}`);
+            }
+            options.onNotice?.(`submodule ${prefix.slice(0, -1)}: could not list its files at ${abbreviate(commit)} ` +
+                `(${gitFailure(error)}), so its catalogs are compared as if they were new`);
+            return;
+        }
+        for (const [path, entry] of tree) {
+            const listed = prefix + path;
+            if (options.exclude?.(listed))
+                continue;
+            if (entry.type === 'commit') {
+                if (depth >= MAX_SUBMODULE_DEPTH)
+                    continue;
+                const checkout = submoduleAt(dir, path, entry.object, listed, options);
+                if (checkout !== undefined)
+                    visit(checkout, entry.object, `${listed}/`, depth + 1);
+                continue;
+            }
+            if (entry.type !== 'blob')
+                continue;
+            if (entry.mode !== SYMLINK_MODE) {
+                files.set(listed, { dir, revision: commit, path });
+                continue;
+            }
+            const target = followLink(path, tree, dir);
+            if (target !== undefined) {
+                files.set(listed, { dir, revision: commit, path: target, target: prefix + target });
+            }
+        }
+    };
+    visit(cwd, revision, '', 0);
+    return files;
+}
+/**
+ * The checkout of a submodule, when it can be read at the commit the base
+ * records for it.
+ *
+ * An uninitialised submodule is an empty directory in the working tree too, so
+ * there is nothing to compare on either side. A commit this clone does not
+ * have -- actions/checkout fetches submodules at depth 1 -- is fetched when
+ * allowed. If it still cannot be had, the submodule is left out of the base:
+ * its catalogs then count as new and stay gated, which is the safe direction.
+ * Assuming they were unchanged would let a pull request that bumps the
+ * submodule to a worse commit through unnoticed.
+ */
+function submoduleAt(dir, path, commit, listed, options) {
+    const checkout = (0,external_node_path_namespaceObject.join)(dir, path);
+    if (!(0,external_node_fs_namespaceObject.existsSync)((0,external_node_path_namespaceObject.join)(checkout, '.git')))
+        return undefined;
+    if (!hasCommit(checkout, commit) && options.allowFetch)
+        fetchCommit(checkout, commit);
+    if (hasCommit(checkout, commit))
+        return checkout;
+    options.onNotice?.(`submodule ${listed}: commit ${abbreviate(commit)}, which the base records for it, is not in this ` +
+        'clone, so its catalogs are compared as if they were new. Fetch the submodule with its history ' +
+        '(fetch-depth: 0) for an exact comparison.');
+    return undefined;
+}
+function hasCommit(cwd, commit) {
+    return git(['cat-file', '-e', `${commit}^{commit}`], cwd) !== undefined;
+}
+/**
+ * Fetch one commit by its id. In a shallow clone, just that commit; a full
+ * clone negotiates against what it has, transfers only what is missing, and
+ * stays a full clone.
+ */
+function fetchCommit(cwd, commit) {
+    if (!COMMIT_ID.test(commit))
+        return;
+    git(['fetch', '--no-tags', '--quiet', ...(isShallow(cwd) ? ['--depth=1'] : []), 'origin', commit], cwd);
+}
+/** A full or abbreviated commit id, SHA-1 or SHA-256. Never an option or a refspec. */
+const COMMIT_ID = /^[0-9a-f]{4,64}$/i;
+/** Every entry of a revision's tree, by path relative to `cwd`. */
+function listTree(revision, cwd) {
+    const out = (0,external_node_child_process_namespaceObject.execFileSync)('git', ['ls-tree', '-r', '-z', revision], {
+        cwd,
+        encoding: 'utf8',
+        maxBuffer: Infinity,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const tree = new Map();
+    for (const record of out.split('\0')) {
+        // `<mode> SP <type> SP <object> TAB <path>`
+        const tab = record.indexOf('\t');
+        if (tab === -1)
+            continue;
+        const [mode = '', type = '', object = ''] = record.slice(0, tab).split(' ');
+        tree.set(record.slice(tab + 1), { mode, type, object });
+    }
+    return tree;
+}
+/**
+ * Where a symlink in a tree leads, when that is a regular file in the same
+ * tree. The base is never checked out, so its links are followed through the
+ * tree itself, under the rule the working tree uses on disk: a link that
+ * leaves the repository, dangles, or names a directory is not a catalog. Its
+ * blob is the target, as text -- which `git show` used to hand to the parser.
+ */
+function followLink(path, tree, cwd) {
+    let current = path;
+    for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+        const entry = tree.get(current);
+        if (entry?.type !== 'blob')
+            return undefined;
+        if (entry.mode !== SYMLINK_MODE)
+            return current;
+        const target = git(['cat-file', 'blob', entry.object], cwd);
+        if (!target || external_node_path_namespaceObject.posix.isAbsolute(target))
+            return undefined;
+        current = external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(external_node_path_namespaceObject.posix.dirname(current), target));
+        if (current === '..' || current.startsWith('../'))
+            return undefined;
+    }
+    return undefined;
+}
+/** The useful part of a failed git command: its last line of stderr. */
+function gitFailure(error) {
+    const { stderr, code, message } = error;
+    const lines = String(stderr ?? '')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    return lines[lines.length - 1] ?? (typeof code === 'string' ? code : String(message));
 }
 /** The base branch could not be resolved. Only fatal in `mode: ratchet`. */
 class BaseRefError extends Error {
@@ -62482,34 +69576,313 @@ function git(args, cwd) {
 /**
  * Resolve the revision to compare against.
  *
- * Prefers the merge base over the base tip: comparing against the tip
- * attributes everything that landed on the base branch since you branched to
- * your change, in both directions, which is exactly the unfair complaint this
- * comparison exists to avoid.
+ * A commit the event names is the comparison as it stands. A push compares
+ * against the commit it replaced -- after a force-push, a merge base would
+ * attribute the whole rewritten branch to the push -- and a merge group
+ * against the commit it was built on.
+ *
+ * A branch is compared through its merge base rather than its tip: comparing
+ * against the tip attributes everything that landed on the base branch since
+ * you branched to your change, in both directions, which is exactly the unfair
+ * complaint this comparison exists to avoid.
  */
 function resolveBaseRevision(options) {
-    const { cwd, baseRef, allowFetch = false, onNotice } = options;
-    if (!baseRef)
-        return { problem: 'no base branch to compare against' };
-    const candidates = [`origin/${baseRef}`, baseRef, `refs/remotes/origin/${baseRef}`];
+    const { cwd, base, allowFetch = false, onNotice } = options;
+    if (base.commit) {
+        const commit = loadCommit(cwd, base.commit, allowFetch, onNotice);
+        if (commit)
+            return { revision: commit };
+        if (!base.branch) {
+            // Not a branch, so neither "base branch" nor the fetch-depth hint fits:
+            // a commit a force-push replaced is on no branch any more, and no
+            // checkout depth brings it back.
+            return {
+                problem: `could not load commit ${abbreviate(base.commit)} to compare against. On a push this ` +
+                    'is the commit the branch was at before; after a force-push it may no longer exist.',
+            };
+        }
+        onNotice?.(`could not load commit ${abbreviate(base.commit)}; comparing against the base branch ` +
+            `"${base.branch}" instead`);
+    }
+    // The default checkout of a pull request is the merge commit GitHub built
+    // on the base tip the event names, and that tip *is* the comparison. It is
+    // exact in a depth-1 clone, where no merge base can be found, and still
+    // right on a re-run after the base branch has moved on -- where comparing
+    // against the current tip blamed the base's own changes on this pull
+    // request, and credited it with the base's regressions as fixes.
+    if (base.mergeParent && firstParentOfMerge(cwd) === base.mergeParent.toLowerCase()) {
+        const commit = loadCommit(cwd, base.mergeParent, allowFetch, onNotice);
+        if (commit)
+            return { revision: commit };
+    }
+    if (!base.branch)
+        return { problem: 'no base to compare against' };
+    return resolveBranch(cwd, base.branch, allowFetch, onNotice, options.onWarning ?? onNotice);
+}
+/**
+ * HEAD's first parent, when HEAD is a merge commit. Read from the raw commit,
+ * because in a shallow clone the parents are grafted away and `HEAD^1` does
+ * not resolve at all.
+ */
+function firstParentOfMerge(cwd) {
+    const raw = git(['cat-file', 'commit', 'HEAD'], cwd);
+    if (!raw)
+        return undefined;
+    const parents = [];
+    for (const line of raw.split('\n')) {
+        if (line === '')
+            break;
+        if (line.startsWith('parent '))
+            parents.push(line.slice('parent '.length).trim().toLowerCase());
+    }
+    return parents.length >= 2 ? parents[0] : undefined;
+}
+/** A commit by its id, fetching just that commit when the clone lacks it. */
+function loadCommit(cwd, commit, allowFetch, onNotice) {
+    if (!COMMIT_ID.test(commit))
+        return undefined;
+    const verify = () => git(['rev-parse', '--verify', '--quiet', `${commit}^{commit}`], cwd) || undefined;
+    let resolved = verify();
+    if (!resolved && allowFetch) {
+        onNotice?.(`commit ${abbreviate(commit)} is not in this clone; fetching it`);
+        fetchCommit(cwd, commit);
+        resolved = verify();
+    }
+    return resolved;
+}
+function abbreviate(commit) {
+    return commit.slice(0, 12);
+}
+/** How far to deepen a shallow clone, step by step, looking for a merge base. */
+const DEEPEN_STEPS = [50, 250, 1000];
+function resolveBranch(cwd, branch, allowFetch, onNotice, onWarning) {
+    // Branch names cannot start with a dash; one that does would reach git as
+    // an option.
+    if (branch.startsWith('-'))
+        return { problem: `"${branch}" is not a branch name` };
+    const candidates = [`origin/${branch}`, branch, `refs/remotes/origin/${branch}`];
     const verify = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], cwd) !== undefined;
+    const refspec = `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
+    const shallow = isShallow(cwd);
     let resolved = candidates.find(verify);
     if (!resolved && allowFetch) {
-        onNotice?.(`base ref "${baseRef}" is not in this clone; fetching it`);
-        git(['fetch', '--no-tags', '--quiet', 'origin', `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`], cwd);
+        onNotice?.(`base branch "${branch}" is not in this clone; fetching it`);
+        // In a shallow clone HEAD's own history stops at the graft, so the base
+        // branch's entire history would still not reach a merge base -- it was a
+        // full clone's worth of download for nothing. Fetch a slice, and deepen
+        // both sides together below when that is not enough. A full clone
+        // negotiates against what it has and only transfers what is missing.
+        const depth = shallow ? [`--depth=${DEEPEN_STEPS[0]}`] : [];
+        git(['fetch', '--no-tags', '--quiet', ...depth, 'origin', refspec], cwd);
         resolved = candidates.find(verify);
     }
     if (!resolved) {
-        return { problem: `could not resolve the base branch "${baseRef}".\n\n${FETCH_DEPTH_HINT}` };
+        return { problem: `could not resolve the base branch "${branch}".\n\n${FETCH_DEPTH_HINT}` };
     }
-    const mergeBase = git(['merge-base', resolved, 'HEAD'], cwd);
+    let mergeBase = git(['merge-base', resolved, 'HEAD'], cwd);
+    if (!mergeBase && shallow && allowFetch)
+        mergeBase = deepenToMergeBase(cwd, resolved, refspec);
     if (mergeBase)
         return { revision: mergeBase };
-    // Shallow clones often have the branch tip but not enough history to find a
-    // merge base. Comparing against the tip is still far better than nothing.
-    onNotice?.(`no merge base between ${resolved} and HEAD (likely a shallow clone); ` +
-        `comparing against ${resolved} directly. Set fetch-depth: 0 for an exact comparison.`);
+    // Comparing against the tip is still far better than nothing, but it is not
+    // what the report claims, so say so where people look -- not in the log.
+    onWarning?.(`no merge base between ${resolved} and HEAD (likely a shallow clone), so this compares ` +
+        `against the tip of ${resolved}: changes that landed there since this branch forked may ` +
+        'be attributed to it, either way. Set fetch-depth: 0 for an exact comparison.');
     return { revision: resolved };
+}
+function isShallow(cwd) {
+    return git(['rev-parse', '--is-shallow-repository'], cwd) === 'true';
+}
+/**
+ * Deepen a shallow clone a bounded step at a time until HEAD and the base
+ * branch meet. Both sides: the merge base is as far back as the older fork.
+ */
+function deepenToMergeBase(cwd, base, refspec) {
+    const head = git(['rev-parse', 'HEAD'], cwd);
+    if (!head)
+        return undefined;
+    for (const step of DEEPEN_STEPS) {
+        const fetched = git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', head, refspec], cwd);
+        if (fetched === undefined)
+            return undefined;
+        const mergeBase = git(['merge-base', base, 'HEAD'], cwd);
+        if (mergeBase)
+            return mergeBase;
+        if (!isShallow(cwd))
+            return undefined;
+    }
+    return undefined;
+}
+
+;// CONCATENATED MODULE: ./src/core/cldr-plurals.ts
+/**
+ * CLDR cardinal plural categories, as a static table.
+ *
+ * A translation that only supplies `one` and `other` is grammatically wrong in
+ * Polish (which needs `few` and `many`) and redundant in Japanese (which needs
+ * only `other`). Xcode's String Catalog editor shows exactly these categories
+ * per language, so this table is what makes our plural check agree with what a
+ * developer sees in Xcode.
+ *
+ * Deliberately hand-maintained rather than pulled from a package: it is ~60
+ * lines of data that changes roughly never, and a CLDR dependency would be
+ * megabytes in the ncc bundle for this one lookup. A language missing from it
+ * is not checked at all, so it covers every language Apple's Foundation
+ * offers that CLDR has plural data for, and a test holds every row to the
+ * runtime's own CLDR (Intl.PluralRules).
+ */
+/** Every language shares `other`; the sets below list the full requirement. */
+const CATEGORY_SETS = [
+    {
+        categories: ['other'],
+        languages: [
+            'bm', 'bo', 'dz', 'id', 'ig', 'ii', 'ja', 'jbo', 'jv', 'jw', 'kde', 'kea',
+            'km', 'ko', 'lkt', 'lo', 'ms', 'my', 'nqo', 'osa', 'root', 'sah', 'ses',
+            'sg', 'su', 'th', 'to', 'vi', 'wo', 'yo', 'yue', 'zh',
+        ],
+    },
+    {
+        categories: ['one', 'other'],
+        languages: [
+            'af', 'ak', 'am', 'an', 'as', 'asa', 'ast', 'az', 'bem', 'bez', 'bg',
+            'bho', 'bn', 'brx', 'ce', 'ceb', 'cgg', 'chr', 'ckb', 'csw', 'da', 'de',
+            'doi', 'dv', 'ee', 'el', 'en', 'eo', 'et', 'eu', 'fa', 'ff', 'fi', 'fil',
+            'fo', 'fur', 'fy', 'gl', 'gsw', 'gu', 'ha', 'haw', 'hi', 'hu', 'hy',
+            'ia', 'io', 'is', 'jgo', 'jmc', 'ka', 'kab', 'kaj', 'kcg', 'kk', 'kkj',
+            'kl', 'kn', 'ks', 'ksb', 'ku', 'ky', 'lb', 'lg', 'lij', 'ln', 'mas',
+            'mg', 'mgo', 'mk', 'ml', 'mn', 'mr', 'nah', 'nb', 'nd', 'ne', 'nl',
+            'nn', 'nnh', 'no', 'nr', 'nso', 'ny', 'nyn', 'om', 'or', 'os', 'pa',
+            'pap', 'pcm', 'ps', 'rm', 'rof', 'rwk', 'saq', 'sc', 'sd', 'sdh', 'seh',
+            'si', 'sn', 'so', 'sq', 'ss', 'ssy', 'st', 'sv', 'sw', 'syr', 'ta', 'te',
+            'teo', 'ti', 'tig', 'tk', 'tl', 'tn', 'tr', 'ts', 'tzm', 'ug', 'ur', 'uz',
+            've', 'vo', 'vun', 'wa', 'wae', 'xh', 'xog', 'yi', 'zu',
+        ],
+    },
+    {
+        // CLDR added `many` for the Romance languages to cover compact forms such
+        // as "1 million". Xcode surfaces it, so we do too -- as a warning.
+        categories: ['one', 'many', 'other'],
+        languages: ['ca', 'es', 'fr', 'it', 'pt', 'scn', 'vec'],
+    },
+    {
+        categories: ['one', 'two', 'other'],
+        languages: ['he', 'iu', 'iw', 'naq', 'sat', 'se', 'sma', 'smi', 'smj', 'smn', 'sms'],
+    },
+    {
+        categories: ['zero', 'one', 'other'],
+        languages: ['blo', 'ksh', 'lag', 'lv', 'prg'],
+    },
+    {
+        categories: ['one', 'few', 'other'],
+        languages: ['bs', 'hr', 'mo', 'ro', 'sh', 'shi', 'sr'],
+    },
+    {
+        categories: ['one', 'few', 'many', 'other'],
+        languages: ['be', 'cs', 'lt', 'pl', 'ru', 'sk', 'uk'],
+    },
+    {
+        categories: ['one', 'two', 'few', 'other'],
+        languages: ['dsb', 'gd', 'hsb', 'sl'],
+    },
+    {
+        categories: ['one', 'two', 'few', 'many', 'other'],
+        languages: ['br', 'ga', 'gv', 'mt'],
+    },
+    {
+        categories: ['zero', 'one', 'two', 'few', 'many', 'other'],
+        languages: ['ar', 'ars', 'cy', 'kw'],
+    },
+];
+const TABLE = new Map();
+for (const { categories, languages } of CATEGORY_SETS) {
+    for (const language of languages)
+        TABLE.set(language, categories);
+}
+/** Every base language the table covers, so a test can hold it to CLDR. */
+function tabulatedLanguages() {
+    return [...TABLE.keys()].sort();
+}
+/**
+ * Overrides for locales whose plural rules differ from their base language.
+ * Empty today -- every region variant Xcode emits (`pt-BR`, `pt-PT`, `zh-Hans`,
+ * `es-419`, `en-GB`, `fr-CA`) shares its base language's categories -- but the
+ * hook is here so a future divergence is a one-line change.
+ */
+const LOCALE_OVERRIDES = new Map();
+/** `pt-BR` -> `pt`, `zh_Hans` -> `zh`. */
+function baseLanguage(locale) {
+    return (locale.split(/[-_]/)[0] ?? locale).toLowerCase();
+}
+function requiredPluralCategories(locale) {
+    const normalized = locale.replace(/_/g, '-');
+    const override = LOCALE_OVERRIDES.get(normalized) ?? LOCALE_OVERRIDES.get(normalized.toLowerCase());
+    if (override)
+        return { categories: override, known: true };
+    const categories = TABLE.get(baseLanguage(locale));
+    if (categories)
+        return { categories, known: true };
+    return { categories: ['one', 'other'], known: false };
+}
+/**
+ * Categories required but not supplied. `other` is always required; extra
+ * categories beyond the requirement are harmless and never reported.
+ */
+function missingPluralCategories(locale, supplied) {
+    const { categories, known } = requiredPluralCategories(locale);
+    const have = new Set(supplied);
+    return { missing: categories.filter((category) => !have.has(category)), known };
+}
+/**
+ * The whole numbers below 200 that Foundation shows with a plural group's
+ * `category` branch in `locale`, or undefined for a locale we have no plural
+ * rules for.
+ *
+ * Whether a branch may leave the number out depends on this, not on the
+ * category's name. German `one` is only ever 1, so "Eine Nachricht" is right;
+ * Russian `one` is also 21 and 31, and French `one` is 0 too, so those
+ * branches must show the number. The categories come from the table above,
+ * but which numbers fall in each comes from the runtime's own CLDR rules
+ * (Intl.PluralRules): the sets are too irregular to keep by hand -- Slovenian
+ * `one` is 1 and 101, and `pt-PT` differs from `pt` here, though not in its
+ * categories.
+ *
+ * As Foundation does, a number whose category the group has no branch for is
+ * shown with `other`, and 0 is shown with `zero` whenever the group has one,
+ * in any language.
+ */
+function integersShownWith(locale, category, branches) {
+    const rules = pluralRules(locale);
+    if (!rules)
+        return undefined;
+    const shown = [];
+    for (let n = 0; n < 200; n++) {
+        const selected = n === 0 && branches.has('zero') ? 'zero' : rules.select(n);
+        if ((branches.has(selected) ? selected : 'other') === category)
+            shown.push(n);
+    }
+    return shown;
+}
+const RULES = new Map();
+function pluralRules(locale) {
+    // Only the languages the table knows, so this never answers for one the
+    // plural-coverage check would call unknown.
+    if (!requiredPluralCategories(locale).known)
+        return undefined;
+    const tag = locale.replace(/_/g, '-');
+    if (!RULES.has(tag)) {
+        let rules;
+        try {
+            // supportedLocalesOf throws on a tag that is not BCP 47, like `Base`.
+            if (Intl.PluralRules.supportedLocalesOf([tag]).length > 0)
+                rules = new Intl.PluralRules(tag);
+        }
+        catch {
+            rules = undefined;
+        }
+        RULES.set(tag, rules);
+    }
+    return RULES.get(tag);
 }
 
 ;// CONCATENATED MODULE: ./src/core/parse/format-specifiers.ts
@@ -62525,6 +69898,7 @@ function resolveBaseRevision(options) {
  *
  *     %[argnum$][flags][width][.precision][length]conversion
  *     %%                  literal percent
+ *     %<anything else>    printed as text, reads no argument (malformed)
  *     %[argnum$]#@name@   String Catalog substitution reference
  *     %arg                the substituted argument, inside a substitution branch
  *
@@ -62532,9 +69906,19 @@ function resolveBaseRevision(options) {
  * and `@` a valid conversion, so `%1$#@files@` would otherwise scan as "object
  * at position 1" when it actually stands in for whatever `formatSpecifier` the
  * substitution declares -- usually `lld`.
+ *
+ * Foundation is looser than C99 about the middle part: it takes flags, width,
+ * precision and length in any order. It is also stricter about the end: a
+ * conversion it does not know is printed as text without reading an argument,
+ * which shifts every sequential specifier after it. The tokeniser follows the
+ * runtime, not the standard, because the runtime is what crashes.
  */
 const FLAGS = "-+ #0'";
 const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't', 'Z'];
+/**
+ * Every conversion Foundation reads an argument for. Any other character after
+ * a `%` is printed as text and reads nothing -- see `MalformedSpecifier`.
+ */
 const TYPE_CLASSES = {
     '@': 'object',
     s: 'string',
@@ -62559,6 +69943,8 @@ const TYPE_CLASSES = {
     c: 'char',
     C: 'char',
     p: 'pointer',
+    // Pascal string: rare, but Foundation reads a pointer argument for it.
+    P: 'pointer',
     n: 'count',
 };
 const WIDTHS = {
@@ -62574,8 +69960,30 @@ const WIDTHS = {
     Z: 'size',
 };
 const isDigit = (c) => c !== undefined && c >= '0' && c <= '9';
-function parseFormatSpecifiers(value) {
-    const out = [];
+/**
+ * C makes `l` a no-op on a/e/f/g, and Swift extracts every interpolated Double
+ * as `%lf`, so a translator's `%.2f` would otherwise draw a width warning on
+ * every price in the app. `L` (long double) really is a different size and
+ * keeps its width.
+ */
+function widthOf(typeClass, length) {
+    if (length === undefined)
+        return 'default';
+    if (typeClass === 'float' && length === 'l')
+        return 'default';
+    return WIDTHS[length] ?? 'default';
+}
+/**
+ * Tokenise a string the way Foundation's formatter does.
+ *
+ * Between the `%` and the conversion, Foundation takes flags, width, precision
+ * and length in any order -- `%ll d` and `%ll-5d` both format an Int64 -- so
+ * this does too, rather than holding translations to C99's order and calling
+ * strings that work malformed.
+ */
+function scanFormatSpecifiers(value, options = {}) {
+    const specifiers = [];
+    const malformed = [];
     let implicit = 0;
     let i = 0;
     while (i < value.length) {
@@ -62595,7 +70003,7 @@ function parseFormatSpecifiers(value) {
         // %arg -- String Catalog placeholder for the substituted argument itself.
         if (value.startsWith('arg', i) && !/[A-Za-z0-9]/.test(value[i + 3] ?? '')) {
             i += 3;
-            out.push({
+            specifiers.push({
                 kind: 'argument',
                 raw: value.slice(start, i),
                 position: ++implicit,
@@ -62619,7 +70027,7 @@ function parseFormatSpecifiers(value) {
             if (close !== -1) {
                 const name = value.slice(i + 2, close);
                 i = close + 1;
-                out.push({
+                specifiers.push({
                     kind: 'substitution',
                     raw: value.slice(start, i),
                     position: position ?? ++implicit,
@@ -62630,62 +70038,139 @@ function parseFormatSpecifiers(value) {
                 continue;
             }
         }
-        let consumesExtraArgs = false;
-        while (i < value.length && FLAGS.includes(value[i]))
+        // A `*` reads an int argument of its own, ahead of the value; `*n$` names
+        // which one. Positions are handed out once the conversion is known.
+        const stars = [];
+        const readStar = (role) => {
             i++;
-        if (value[i] === '*') {
-            consumesExtraArgs = true;
-            i++;
-        }
-        else {
-            while (isDigit(value[i]))
-                i++;
-        }
-        if (value[i] === '.') {
-            i++;
-            if (value[i] === '*') {
-                consumesExtraArgs = true;
-                i++;
+            let end = i;
+            while (isDigit(value[end]))
+                end++;
+            if (end > i && value[end] === '$') {
+                stars.push({ role, explicit: Number(value.slice(i, end)) });
+                i = end + 1;
             }
             else {
-                while (isDigit(value[i]))
-                    i++;
+                stars.push({ role, explicit: undefined });
             }
-        }
+        };
+        let flags = '';
         let length;
-        for (const modifier of LENGTH_MODIFIERS) {
-            if (value.startsWith(modifier, i)) {
-                length = modifier;
+        let conversion;
+        while (i < value.length) {
+            const c = value[i];
+            if (FLAGS.includes(c)) {
+                flags += c;
+                i++;
+            }
+            else if (isDigit(c)) {
+                let end = i;
+                while (isDigit(value[end]))
+                    end++;
+                // Width or precision -- unless a `$` follows, which names the
+                // argument wherever it appears, as it does in Foundation.
+                if (value[end] === '$') {
+                    position = Number(value.slice(i, end));
+                    end++;
+                }
+                i = end;
+            }
+            else if (c === '*') {
+                readStar('width');
+            }
+            else if (c === '.') {
+                i++;
+                if (value[i] === '*')
+                    readStar('precision');
+            }
+            else {
+                const modifier = LENGTH_MODIFIERS.find((m) => value.startsWith(m, i));
+                if (modifier === undefined) {
+                    conversion = c;
+                    i++;
+                    break;
+                }
+                // Foundation adds up split modifiers: `%l l d` reads a long long.
+                length =
+                    length === modifier && (modifier === 'l' || modifier === 'h')
+                        ? modifier + modifier
+                        : modifier;
                 i += modifier.length;
-                break;
             }
         }
-        const conversion = value[i];
         if (conversion === undefined)
             break;
-        i++;
-        out.push({
+        const typeClass = TYPE_CLASSES[conversion];
+        if (typeClass === undefined) {
+            // Printed as text, reading nothing -- not even for a `*` -- so the
+            // sequential count does not move.
+            malformed.push({
+                raw: value.slice(start, i),
+                offset: start,
+                position: position ?? implicit + 1,
+            });
+            continue;
+        }
+        // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
+        // Neither Swift nor Xcode ever writes that flag, so in a string nothing
+        // formats it is prose: skip just the `%` and read on from there.
+        if (options.literalPercents && position === undefined && flags.includes(' ')) {
+            i = start + 1;
+            continue;
+        }
+        // C reads width, then precision, then the value -- so the stars take the
+        // implicit positions before the conversion does.
+        const resolvedStars = stars.map(({ role, explicit }) => ({
+            role,
+            position: explicit ?? ++implicit,
+        }));
+        specifiers.push({
             kind: 'conversion',
             raw: value.slice(start, i),
             position: position ?? ++implicit,
             explicitPosition: position !== undefined,
             offset: start,
             conversion,
+            ...(flags === '' ? {} : { flags }),
             ...(length === undefined ? {} : { length }),
-            typeClass: TYPE_CLASSES[conversion] ?? 'unknown',
-            width: length === undefined ? 'default' : (WIDTHS[length] ?? 'default'),
-            ...(consumesExtraArgs ? { consumesExtraArgs } : {}),
+            typeClass,
+            width: widthOf(typeClass, length),
+            ...(resolvedStars.length > 0 ? { consumesExtraArgs: true, stars: resolvedStars } : {}),
         });
     }
-    return out;
+    return { specifiers, malformed };
+}
+/** Every specifier in `value` that reads an argument. */
+function parseFormatSpecifiers(value, options = {}) {
+    return scanFormatSpecifiers(value, options).specifiers;
+}
+/**
+ * Whether `value` looks like a string that is formatted with arguments, as
+ * opposed to prose with a percent sign in it.
+ *
+ * Xcode only formats a string it extracted with an interpolation, and in one
+ * of those it writes every literal `%` as `%%` -- so `Up to 50% off` is
+ * shown exactly as typed and its `% o` reads nothing. A string with `%%` is
+ * written to be formatted, and so is one with any specifier other than a
+ * sequential one with the space flag. `%1$ d` is still a specifier: nobody
+ * types `1$` into prose.
+ *
+ * Known gap: with no space, `100%complete` and `50%off` still read as `%c`
+ * and `%o`, because `%d` with no space before the next word is a real
+ * specifier too.
+ */
+function isFormatString(value) {
+    return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0;
 }
 /**
  * Resolve a substitution reference to the conversion it actually stands for, so
  * `%1$#@files@` declared as `lld` compares equal to a plain `%1$lld`.
  */
-function format_specifiers_resolve(specifier, substitutions) {
-    if (specifier.kind === 'substitution') {
-        const declared = substitutions?.[specifier.substitutionName ?? '']?.formatSpecifier;
+function format_specifiers_resolve(specifier, substitutions, argument) {
+    if (specifier.kind === 'substitution' || specifier.kind === 'argument') {
+        const declared = specifier.kind === 'argument'
+            ? argument
+            : substitutions?.[specifier.substitutionName ?? '']?.formatSpecifier;
         if (declared) {
             const parsed = parseFormatSpecifiers(`%${declared}`)[0];
             if (parsed) {
@@ -62697,10 +70182,7 @@ function format_specifiers_resolve(specifier, substitutions) {
                 };
             }
         }
-        // Undeclared substitution: we know it is *an* argument but not its type.
-        return { specifier, typeClass: 'unknown', width: 'default', display: specifier.raw };
-    }
-    if (specifier.kind === 'argument') {
+        // Undeclared: we know it is *an* argument but not its type.
         return { specifier, typeClass: 'unknown', width: 'default', display: specifier.raw };
     }
     return {
@@ -62710,13 +70192,84 @@ function format_specifiers_resolve(specifier, substitutions) {
         display: specifier.raw,
     };
 }
-function byPosition(specifiers, substitutions) {
+/**
+ * Every occurrence of every position, in reading order. A repeated position is
+ * legal (`%1$@ ... %1$@`), and each occurrence reads the argument again -- so
+ * a wrong type on any one of them crashes, not just on the last.
+ */
+function byPosition(specifiers, substitutions, argument) {
     const map = new Map();
+    const add = (position, resolved) => {
+        const existing = map.get(position);
+        if (existing)
+            existing.push(resolved);
+        else
+            map.set(position, [resolved]);
+    };
     for (const specifier of specifiers) {
-        // Last one wins; a repeated position is legal (`%1$@ ... %1$@`).
-        map.set(specifier.position, format_specifiers_resolve(specifier, substitutions));
+        // A `*` is a C `int`, whatever the conversion it pads.
+        for (const star of specifier.stars ?? []) {
+            add(star.position, {
+                specifier,
+                typeClass: 'integer',
+                width: 'default',
+                display: `the * ${star.role} of ${specifier.raw}`,
+            });
+        }
+        add(specifier.position, format_specifiers_resolve(specifier, substitutions, argument));
     }
     return map;
+}
+/**
+ * The one type the source reads at a position, or undefined when there is
+ * nothing to stand behind: every occurrence is unresolved, or the source
+ * itself uses two types there. The second is a bug in the source string, and
+ * this check runs once per language -- reporting it here would blame every
+ * translation for it.
+ */
+function expectationFor(occurrences) {
+    const known = occurrences.filter((o) => o.typeClass !== 'unknown');
+    const [reference] = known;
+    if (!reference)
+        return undefined;
+    if (known.some((o) => o.typeClass !== reference.typeClass))
+        return undefined;
+    // Same type but two widths in the source: still check the type, but there
+    // is no single width to hold the translation to.
+    return { reference, widthKnown: known.every((o) => o.width === reference.width) };
+}
+/** One entry per distinct spelling, so `%1$@ ... %1$@` is one problem, not two. */
+function distinctByDisplay(occurrences) {
+    const seen = new Set();
+    return occurrences.filter((o) => {
+        if (seen.has(o.display))
+            return false;
+        seen.add(o.display);
+        return true;
+    });
+}
+/**
+ * A malformed `%` in a translation that gets formatted. In one that does not,
+ * the `%` shows as typed; and a slip the source makes too is the source's
+ * problem.
+ */
+function malformedIn(source, target) {
+    const inSource = new Set(source.malformed.map((m) => m.raw));
+    const seen = new Set();
+    const out = [];
+    for (const token of target.malformed) {
+        if (inSource.has(token.raw) || seen.has(token.raw))
+            continue;
+        seen.add(token.raw);
+        out.push({
+            kind: 'malformed',
+            severity: 'error',
+            position: token.position,
+            found: token.raw,
+            message: `found ${token.raw}, which is not a format specifier: it prints as text and reads no argument`,
+        });
+    }
+    return out;
 }
 /**
  * Compare the specifiers of a source string against a translation.
@@ -62725,13 +70278,22 @@ function byPosition(specifiers, substitutions) {
  * specifiers -- so this compares the index-to-type mapping, never the sequence.
  */
 function compareFormatSpecifiers(source, target, options = {}) {
-    const sourceMap = byPosition(parseFormatSpecifiers(source), options.sourceSubstitutions);
-    const targetMap = byPosition(parseFormatSpecifiers(target), options.targetSubstitutions);
+    // Whether a `%` is prose depends on whether anything formats the string,
+    // which the source decides: a translator's unescaped `% d` in a formatted
+    // string reads an argument that was never passed.
+    const formatted = options.formatted ?? isFormatString(source);
+    const scanOptions = { literalPercents: !formatted };
+    const sourceScan = scanFormatSpecifiers(source, scanOptions);
+    const targetScan = scanFormatSpecifiers(target, scanOptions);
+    const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options;
+    const sourceMap = byPosition(sourceScan.specifiers, sourceSubstitutions, sourceArgument);
+    const targetMap = byPosition(targetScan.specifiers, targetSubstitutions, targetArgument);
+    // Reported first because it explains the shifted positions that follow.
+    const mismatches = formatted ? malformedIn(sourceScan, targetScan) : [];
     const positions = [...new Set([...sourceMap.keys(), ...targetMap.keys()])].sort((a, b) => a - b);
-    const mismatches = [];
     for (const position of positions) {
-        const expected = sourceMap.get(position);
-        const found = targetMap.get(position);
+        const expected = sourceMap.get(position)?.[0];
+        const found = targetMap.get(position)?.[0];
         if (expected && !found) {
             mismatches.push({
                 kind: 'missing',
@@ -62752,30 +70314,35 @@ function compareFormatSpecifiers(source, target, options = {}) {
             });
             continue;
         }
-        if (!expected || !found)
+        const expectation = expectationFor(sourceMap.get(position) ?? []);
+        if (!expectation)
             continue;
-        // An unknown type on either side means we could not resolve it; do not
-        // invent a mismatch we cannot stand behind.
-        const comparable = expected.typeClass !== 'unknown' && found.typeClass !== 'unknown';
-        if (comparable && expected.typeClass !== found.typeClass) {
+        const { reference, widthKnown } = expectation;
+        // An unknown type in the translation is an unresolved substitution or
+        // `%arg`; do not invent a mismatch we cannot stand behind.
+        const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown');
+        const wrongType = distinctByDisplay(comparable.filter((o) => o.typeClass !== reference.typeClass));
+        for (const occurrence of wrongType) {
             mismatches.push({
                 kind: 'type',
                 severity: 'error',
                 position,
-                expected: expected.display,
-                found: found.display,
-                message: `expected ${expected.display} at position ${position}, found ${found.display}`,
+                expected: reference.display,
+                found: occurrence.display,
+                message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
             });
-            continue;
         }
-        if (comparable && expected.width !== found.width) {
+        // A crash at this position outranks a width change at the same one.
+        if (wrongType.length > 0 || !widthKnown)
+            continue;
+        for (const occurrence of distinctByDisplay(comparable.filter((o) => o.width !== reference.width))) {
             mismatches.push({
                 kind: 'width',
                 severity: 'warn',
                 position,
-                expected: expected.display,
-                found: found.display,
-                message: `expected ${expected.display} at position ${position}, found ${found.display} (same type, different width)`,
+                expected: reference.display,
+                found: occurrence.display,
+                message: `expected ${reference.display} at position ${position}, found ${occurrence.display} (same type, different width)`,
             });
         }
     }
@@ -62802,6 +70369,17 @@ function collectLeaves(node) {
 function walk(node, path, out) {
     if (node.unit)
         out.push({ path, unit: node.unit, loc: node.loc });
+    if (node.set) {
+        // Every phrase sits at the node's own path. An index would make a
+        // language with fewer phrases than the source look half-translated, and
+        // each language legitimately has its own number. An empty list is one
+        // empty leaf, so it is reported rather than vanishing.
+        const { state, values } = node.set;
+        if (values.length === 0)
+            out.push({ path, unit: { state, value: '' }, loc: node.loc });
+        for (const { value, loc } of values)
+            out.push({ path, unit: { state, value }, loc });
+    }
     for (const group of node.variations ?? []) {
         for (const [branch, child] of Object.entries(group.branches)) {
             walk(child, [...path, { kind: group.kind, branch }], out);
@@ -62811,6 +70389,18 @@ function walk(node, path, out) {
 /** Stable, human-readable name for a leaf: `""` at the root, else `plural.one`. */
 function leafPathLabel(path) {
     return path.map((s) => `${s.kind}.${s.branch}`).join(' / ');
+}
+/**
+ * A leaf's name, led by its substitution's when it is a branch of one:
+ * `files / plural.one`. A string with `files` and `folders` substitutions has
+ * a `plural.one` in each, and a report that said only that could not tell
+ * the reviewer which argument's plural is broken.
+ */
+function leafLabel(leaf) {
+    const label = leafPathLabel(leaf.path);
+    if (leaf.substitution === undefined)
+        return label;
+    return label === '' ? leaf.substitution : `${leaf.substitution} / ${label}`;
 }
 function leafShape(node) {
     return new Set(collectLeaves(node).map((l) => leafPathLabel(l.path)));
@@ -62837,61 +70427,70 @@ function findVariationGroups(node, kind) {
 
 
 
+
+
 function assessCatalog(catalog, options) {
     const { sourceLanguage, ignoresKey } = options;
+    const sourceLocale = sourceLanguage === BASE ? options.developmentLanguage : sourceLanguage;
     const targets = options.targets.filter((language) => language !== sourceLanguage).sort();
     const entries = [];
     for (const entry of catalog.entries) {
         if (!entry.shouldTranslate || ignoresKey(entry.key))
             continue;
-        const source = sourceReference(entry, sourceLanguage);
+        const source = sourceReference(entry, sourceLanguage, catalog.format);
+        const sourceEmpty = localizationLeaves(entry, sourceLanguage).find((leaf) => leaf.unit.value === '');
         entries.push({
             entry,
             source,
-            pairs: targets.map((language) => assessPair(entry, language, source.leaves)),
+            pairs: targets.map((language) => assessPair(entry, language, source)),
+            ...(sourceEmpty ? { sourceEmpty } : {}),
         });
     }
-    return { catalog, sourceLanguage, targets, entries };
+    return { catalog, sourceLanguage, sourceLocale, targets, entries };
 }
-/** Every concrete string in a localization, substitution branches included. */
+/**
+ * Every concrete string in a localization, substitution branches included,
+ * each tagged with the substitution it is in.
+ */
 function localizationLeaves(entry, language) {
     const localization = entry.localizations[language];
     if (!localization)
         return [];
-    return [
-        ...collectLeaves(localization),
-        ...Object.values(localization.substitutions ?? {}).flatMap((s) => collectLeaves(s)),
-    ];
+    return [...collectLeaves(localization), ...substitutionLeaves(localization.substitutions)];
 }
-function assessPair(entry, language, sourceLeaves) {
+function substitutionLeaves(substitutions) {
+    return Object.entries(substitutions ?? {}).flatMap(([substitution, node]) => collectLeaves(node).map((leaf) => ({ ...leaf, substitution })));
+}
+function assessPair(entry, language, source) {
     const localization = entry.localizations[language];
-    if (!localization) {
-        return { language, stateClass: 'missing', loc: entry.loc, complete: false, leaves: [] };
-    }
+    if (!localization)
+        return missingPair(language, entry.loc);
     const direct = collectLeaves(localization);
     const all = localizationLeaves(entry, language);
-    if (all.length === 0) {
-        return { language, stateClass: 'missing', loc: localization.loc, complete: false, leaves: [] };
-    }
-    // Every branch the source defines must exist in the target. A German string
-    // that covers `device.iphone` but not `device.ipad` is half-translated.
-    const present = new Set(direct.map((leaf) => leafPathLabel(leaf.path)));
-    const absent = sourceLeaves
-        .map((leaf) => leafPathLabel(leaf.path))
-        .filter((label) => label !== '' && !present.has(label));
-    if (absent.length > 0) {
-        return {
-            language,
-            stateClass: 'missing',
-            detail: `missing ${absent.join(', ')}`,
-            loc: localization.loc,
-            complete: false,
-            leaves: all,
-        };
-    }
+    if (all.length === 0)
+        return missingPair(language, localization.loc);
+    const substitutionSources = matchSubstitutions(source, direct, localization.substitutions);
     const candidates = [];
+    // The branches it does have are still read: with `missing` switched off,
+    // one of them marked new is what there is to report.
+    const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined);
+    const absent = [
+        ...absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language),
+        ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+    ];
+    // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
+    // forms and nothing to put them in: Foundation throws when it is looked up.
+    const noFormat = direct.length === 0 && sourceRoot.length > 0;
+    const gaps = [
+        ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
+        ...(noFormat ? ['no format string for its substitutions'] : []),
+        ...undefinedSubstitutions(direct, localization.substitutions).map(({ name }) => `%#@${name}@ names no substitution`),
+    ];
+    if (gaps.length > 0) {
+        candidates.push({ class: 'missing', loc: localization.loc, detail: gaps.join('; ') });
+    }
     for (const leaf of all) {
-        const where = leaf.path.length > 0 ? leafPathLabel(leaf.path) : undefined;
+        const where = leafLabel(leaf) || undefined;
         if (leaf.unit.value === '') {
             candidates.push({ class: 'empty', loc: leaf.loc, ...(where ? { detail: where } : {}) });
         }
@@ -62905,41 +70504,273 @@ function assessPair(entry, language, sourceLeaves) {
             candidates.push({ class: 'stale', loc: leaf.loc, ...(where ? { detail: where } : {}) });
         }
     }
-    const winner = STATE_PRECEDENCE.map((cls) => candidates.find((c) => c.class === cls)).find((c) => c !== undefined);
+    // The first place each class occurs, in precedence order.
+    const stateCandidates = STATE_PRECEDENCE.map((cls) => candidates.find((c) => c.class === cls)).filter((c) => c !== undefined);
+    const [winner] = stateCandidates;
+    // Whatever the config reports, so coverage never depends on it.
     // `needs_review` has a real value in it, so it still counts as translated --
     // the same call Xcode's own completion percentage makes.
-    const complete = winner === undefined || (winner.class !== 'empty' && winner.class !== 'new');
+    const complete = !stateCandidates.some((c) => c.class === 'missing' || c.class === 'empty' || c.class === 'new');
+    const pair = { stateCandidates, complete, leaves: all, substitutionSources };
     if (!winner)
-        return { language, loc: localization.loc, complete, leaves: all };
+        return { language, loc: localization.loc, ...pair };
     return {
         language,
         stateClass: winner.class,
         ...(winner.detail === undefined ? {} : { detail: winner.detail }),
         loc: winner.loc,
-        complete,
-        leaves: all,
+        ...pair,
     };
 }
 /**
- * Pick the source string a given target leaf should be compared against.
+ * Pair each of a translation's substitutions with the source substitution it
+ * translates.
  *
- * Polish `few` has no English counterpart, but every branch of a plural group
- * carries the same arguments, so falling back to the source's `other` branch is
- * both safe and necessary to check expanded plurals at all.
+ * By name, which is what Xcode writes in every language. A stringsdict
+ * variable is the translator's to name, though, and one renamed is still the
+ * same argument: matched by where the two format strings reference them.
  */
-function referenceLeafFor(sourceLeaves, targetPath) {
+function matchSubstitutions(source, targetRoot, substitutions) {
+    const sources = source.substitutions ?? {};
+    const matched = new Map();
+    const renamed = [];
+    for (const name of Object.keys(substitutions ?? {})) {
+        if (Object.hasOwn(sources, name))
+            matched.set(name, name);
+        else
+            renamed.push(name);
+    }
+    if (renamed.length === 0)
+        return matched;
+    const taken = new Set(matched.values());
+    const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined);
+    const sourcePositions = [...referencedPositions(sourceRoot)].filter(([name]) => Object.hasOwn(sources, name) && !taken.has(name));
+    const targetPositions = referencedPositions(targetRoot);
+    for (const name of renamed) {
+        const position = targetPositions.get(name);
+        const counterparts = sourcePositions.filter(([, at]) => at === position);
+        const [only] = counterparts;
+        if (counterparts.length !== 1 || !only || taken.has(only[0]))
+            continue;
+        matched.set(name, only[0]);
+        taken.add(only[0]);
+    }
+    return matched;
+}
+/** The argument each `%#@name@` in these strings stands at, by name; the first wins. */
+function referencedPositions(leaves) {
+    const positions = new Map();
+    for (const leaf of leaves) {
+        for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+            const name = specifier.substitutionName;
+            if (specifier.kind === 'substitution' && name !== undefined && !positions.has(name)) {
+                positions.set(name, specifier.position);
+            }
+        }
+    }
+    return positions;
+}
+/**
+ * The branches a translation lacks, by label.
+ *
+ * Every branch the source defines must exist in the target: a German string
+ * that covers `device.iphone` but not `device.ipad` is half-translated. Plural
+ * branches are the exception, because their names are grammar, and each
+ * language has its own. Japanese has only `other`, so the `one` an English
+ * source needs is no gap in it -- and Xcode writes a Japanese plural with
+ * `other` alone. Holding every language to the source's categories called
+ * that `missing` and counted it untranslated. So a plural branch is required
+ * when the target's language uses its category (CLDR), and for a language we
+ * have no data for, whenever the source has it. The categories a language
+ * needs beyond the source's are the plural-coverage check's to report.
+ *
+ * Width breakpoints are per language too: Xcode migrates each language's
+ * stringsdict widths as they are, and the runtime picks the variant nearest
+ * the width it has, so German at {1, 50} against English at {1, 20} is
+ * complete. Width steps are left out of the comparison; every leaf under them
+ * is still checked for its state and its specifiers.
+ *
+ * Two things hold whatever the language. A plural group needs `other`, which
+ * Foundation falls back to and shows "(null)" without. And a language whose
+ * only category is `other` may not vary by plural at all: its plain string
+ * is its `other` form.
+ */
+function absentBranches(sourceLeaves, targetPaths, target, language) {
+    const { categories, known } = requiredPluralCategories(language);
+    const uses = (category) => category === 'other' || !known || categories.includes(category);
+    const onlyOther = known && categories.length === 1;
+    const present = new Set(targetPaths.map(shapeLabel));
+    const has = (path) => present.has(shapeLabel(path)) ||
+        (onlyOther &&
+            present.has(shapeLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))));
+    const absent = new Set();
+    for (const { path } of sourceLeaves) {
+        if (shapeLabel(path) === '')
+            continue;
+        if (path.some((step) => step.kind === 'plural' && !uses(step.branch)))
+            continue;
+        if (!has(path))
+            absent.add(shapeLabel(path));
+    }
+    for (const found of findVariationGroups(target, 'plural')) {
+        if ('other' in found.group.branches)
+            continue;
+        absent.add(shapeLabel([...found.path, { kind: 'plural', branch: 'other' }]));
+    }
+    return [...absent];
+}
+/**
+ * The branches a translation's substitutions lack, by label.
+ *
+ * The same rule as for the localization's own branches, for each substitution
+ * the source's format string uses, against the one translating it. Branch for
+ * branch, a German `files` with `one` alone shows "(null)" for 5 files just as
+ * a plural on the localization would, and it was only a plural-coverage
+ * warning -- with no warning at all in a language we have no plural data for.
+ *
+ * A translation whose format string does not use the substitution at all said
+ * it another way; that is a plain string, as far as this goes.
+ */
+function absentSubstitutionBranches(source, localization, direct, substitutionSources, language) {
+    const translating = new Map();
+    for (const [target, from] of substitutionSources)
+        translating.set(from, target);
+    const referenced = new Set(referencedSubstitutions(direct, localization.substitutions).map(({ name }) => name));
+    const absent = [];
+    const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined);
+    for (const { name: from } of referencedSubstitutions(sourceRoot, source.substitutions)) {
+        const name = translating.get(from);
+        // Referenced but not defined: reported as such, not branch by branch.
+        if (name === undefined && referenced.has(from))
+            continue;
+        const node = name === undefined ? undefined : localization.substitutions?.[name];
+        const paths = node ? collectLeaves(node).map((leaf) => leaf.path) : [[]];
+        const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from);
+        for (const label of absentBranches(sourceLeaves, paths, node, language)) {
+            absent.push(`${name ?? from} / ${label}`);
+        }
+    }
+    return absent;
+}
+/**
+ * Every substitution these strings reference, as the name it is filed under:
+ * a stringsdict device branch files its plurals as `name (device.iphone)`.
+ * A reference in a string whose own node varies by plural is to that plural
+ * -- a stringsdict device branch with one plural reads as exactly that.
+ */
+function referencedSubstitutions(leaves, substitutions) {
+    const seen = new Map();
+    for (const leaf of leaves) {
+        const depth = leaf.path.length;
+        const label = leafPathLabel(leaf.path);
+        const variesByPlural = leaves.some((other) => other.path.length > depth &&
+            other.path[depth]?.kind === 'plural' &&
+            leafPathLabel(other.path.slice(0, depth)) === label);
+        for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+            const name = specifier.substitutionName;
+            if (specifier.kind !== 'substitution' || name === undefined)
+                continue;
+            const table = substitutions ?? {};
+            const scoped = `${name} (${label})`;
+            const filed = depth > 0 && Object.hasOwn(table, scoped) ? scoped : name;
+            const node = Object.hasOwn(table, filed) ? table[filed] : undefined;
+            const defined = variesByPlural || (node !== undefined && collectLeaves(node).length > 0);
+            const first = seen.get(filed);
+            seen.set(filed, {
+                name: filed,
+                reference: name,
+                leaf: first?.leaf ?? leaf,
+                defined: (first?.defined ?? false) || defined,
+            });
+        }
+    }
+    return [...seen.values()];
+}
+/**
+ * `%#@name@` references with nothing behind them. Foundation shows the token
+ * as typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
+ * stringsdict variable whose branches it cannot read is the same.
+ */
+function undefinedSubstitutions(direct, substitutions) {
+    return referencedSubstitutions(direct, substitutions).filter(({ defined }) => !defined);
+}
+/** A leaf's label with its width steps left out, which every language sets for itself. */
+function shapeLabel(path) {
+    return leafPathLabel(path.filter((step) => step.kind !== 'width'));
+}
+/** A pair with no string at all in the language. */
+function missingPair(language, loc) {
+    return {
+        language,
+        stateClass: 'missing',
+        loc,
+        stateCandidates: [{ class: 'missing', loc }],
+        complete: false,
+        leaves: [],
+        substitutionSources: new Map(),
+    };
+}
+/**
+ * Pick the source string a given target leaf says the same thing as: the
+ * same branch where the source has it. Polish `few` has no English
+ * counterpart, so it falls back to the source's `other` branch. The format
+ * check holds every plural branch to `other` instead; see
+ * specifierReferenceFor.
+ *
+ * A branch of a substitution is held to the branches of the source
+ * substitution it translates -- `sourceSubstitution`, or by default the one of
+ * the same name -- and never to the format string or another substitution:
+ * `%arg Ordner` reads one argument, and compared with
+ * `%1$#@files@ in %2$#@folders@` it was "missing" the second. With no such
+ * source substitution there is nothing to compare it with.
+ */
+function referenceLeafFor(sourceLeaves, target, sourceSubstitution) {
+    const { path: targetPath, substitution } = Array.isArray(target)
+        ? { path: target, substitution: undefined }
+        : target;
+    const name = substitution === undefined ? undefined : (sourceSubstitution ?? substitution);
+    const pool = sourceLeaves.filter((leaf) => leaf.substitution === name);
     const label = leafPathLabel(targetPath);
-    const exact = sourceLeaves.find((leaf) => leafPathLabel(leaf.path) === label);
+    const exact = pool.find((leaf) => leafPathLabel(leaf.path) === label);
     if (exact)
         return exact;
+    // German at width 50 is the same string as English at width 20, on the same
+    // device and plural branch -- not whatever the source lists first.
+    const shape = shapeLabel(targetPath);
+    const sameShape = pool.find((leaf) => shapeLabel(leaf.path) === shape);
+    if (sameShape)
+        return sameShape;
     const last = targetPath[targetPath.length - 1];
     if (last?.kind === 'plural') {
         const sibling = leafPathLabel([...targetPath.slice(0, -1), { kind: 'plural', branch: 'other' }]);
-        const match = sourceLeaves.find((leaf) => leafPathLabel(leaf.path) === sibling);
+        const match = pool.find((leaf) => leafPathLabel(leaf.path) === sibling);
         if (match)
             return match;
     }
-    return sourceLeaves[0];
+    return pool[0];
+}
+/**
+ * Pick the source string a target leaf's format specifiers are held to.
+ *
+ * As referenceLeafFor, except that a plural branch is held to the source's
+ * `other` form, whatever its own category. Categories cover different numbers
+ * in each language -- English `one` is 1, Russian `one` is 1, 21 and 31 -- so
+ * "One message" leaves the number out where the Russian `one` must show it,
+ * and comparing the two branches by name blamed the correct Russian string
+ * for a %lld "the source does not have". `other` carries every argument. The
+ * same goes for a translation that does not vary by plural where the source
+ * does: Japanese has only that form.
+ */
+function specifierReferenceFor(sourceLeaves, target, sourceSubstitution) {
+    const name = target.substitution === undefined ? undefined : (sourceSubstitution ?? target.substitution);
+    const structure = (path) => leafPathLabel(path.filter((step) => step.kind !== 'plural' && step.kind !== 'width'));
+    const wanted = structure(target.path);
+    const same = sourceLeaves.filter((leaf) => leaf.substitution === name && structure(leaf.path) === wanted);
+    const plural = same.filter((leaf) => leaf.path.some((step) => step.kind === 'plural'));
+    if (plural.length === 0)
+        return referenceLeafFor(sourceLeaves, target, sourceSubstitution);
+    const other = plural.find((leaf) => leaf.path.every((step) => step.kind !== 'plural' || step.branch === 'other'));
+    return other ?? referenceLeafFor(sourceLeaves, target, sourceSubstitution);
 }
 /**
  * Work out the source string for an entry.
@@ -62949,22 +70780,30 @@ function referenceLeafFor(sourceLeaves, targetPath) {
  * in that case and wrong for semantic keys like `payment_cvv_hint`, where the
  * key is an identifier -- comparing specifiers against it would invent a
  * mismatch for every translation that legitimately interpolates a value. So we
- * only trust the key when it actually looks like a format string.
+ * only trust the key when it is a format string or plainly text.
  */
-function sourceReference(entry, sourceLanguage) {
+function sourceReference(entry, sourceLanguage, format) {
     const localization = entry.localizations[sourceLanguage];
     if (localization) {
         const leaves = collectLeaves(localization);
         if (leaves.length > 0) {
             return {
-                leaves,
+                // With the substitutions' branches: two plurals that share the root
+                // `%#@count@` say different things in their branches.
+                leaves: [...leaves, ...substitutionLeaves(localization.substitutions)],
                 substitutions: localization.substitutions,
                 reliable: true,
                 explicit: true,
             };
         }
     }
-    if (parseFormatSpecifiers(entry.key).length > 0) {
+    // Read the way the format check reads a string: `Up to 50% off` is prose,
+    // not a source with a `% o` in it. And a key that is the source text
+    // itself -- `Text("Delete this photo?")` -- is a source with no arguments:
+    // a translation that adds a %@ to it shows "%@ löschen?". Not trusting it
+    // left every translation of every such key unchecked.
+    const text = format === 'xcstrings' && !keyIsAnIdentifier(entry, format);
+    if (text || isFormatString(entry.key)) {
         return {
             leaves: [{ path: [], unit: { state: 'translated', value: entry.key }, loc: entry.loc }],
             substitutions: undefined,
@@ -62974,119 +70813,957 @@ function sourceReference(entry, sourceLanguage) {
     }
     return { leaves: [], substitutions: undefined, reliable: false, explicit: false };
 }
-
-;// CONCATENATED MODULE: ./src/core/coverage.ts
 /**
- * Translated share per language, and the gate that compares it to a threshold.
+ * Whether the key is an identifier rather than the source string itself.
  *
- * Two rules run this file, and both exist because of the same failure: a
- * percentage that says 100 when the catalog is not complete.
+ * The orphan-key check and the source reference both go by this, so they
+ * never disagree about which keys are text.
  *
- * 1. The percentage rounds *down*. 2999 of 3000 strings is 99.9666...%, and
- *    rounding that to the nearest tenth gives 100.0 -- a number no reader can
- *    distinguish from a finished translation.
- * 2. The gate never looks at the percentage at all. It compares the counts, so
- *    `threshold: 100` means "every string", not "a figure that rounds to 100".
+ * `payment_cvv_hint` is an identifier and needs an English string somewhere.
+ * `"You have %lld unread"` is the English string, and asking for another copy
+ * of it would be nonsense.
+ *
+ * Xcode's extraction state says most of it. With none, Xcode pulled the key
+ * out of code -- `Text("Cancel")` -- so the key is the text unless it is
+ * unmistakably an identifier: `Cancel`, `Done` and `Settings…` are words,
+ * and treating every key without a space as an identifier flagged each
+ * one-word button in a catalog, and pushed real warnings out of the ten
+ * annotations GitHub shows. `manual` and `migrated` keys are looked up by
+ * name, so any key without a space is one. `extracted_with_value` keys
+ * carry their own text, and `stale` ones are reported as stale.
  */
-function computeCoverage(assessments) {
-    const tally = new Map();
-    for (const assessment of assessments) {
-        for (const language of assessment.targets) {
-            if (!tally.has(language))
-                tally.set(language, { translatable: 0, translated: 0 });
+function keyIsAnIdentifier(entry, format) {
+    if (format !== 'xcstrings')
+        return true;
+    if (/\s/.test(entry.key))
+        return false;
+    // A key that is a format string is the text.
+    if (isFormatString(entry.key))
+        return false;
+    switch (entry.extractionState) {
+        case 'manual':
+        case 'migrated':
+            return true;
+        case undefined:
+            return IDENTIFIER.test(entry.key);
+        default:
+            return false;
+    }
+}
+/**
+ * `profile_title`, `settings.title`, `welcomeMessage`. Not `Wi-Fi`, `macOS`,
+ * `iPhone` or `Done.`, which are text.
+ */
+const IDENTIFIER = /^(?:[A-Za-z0-9]+(?:[._][A-Za-z0-9]+)+|[a-z]{2,}(?:[A-Z][a-z0-9]+)+)$/;
+
+;// CONCATENATED MODULE: ./src/core/parse/line-index.ts
+/**
+ * Maps byte offsets back to 1-based line/column.
+ *
+ * `JSON.parse` throws positions away, so the parsers keep the raw text around
+ * and resolve offsets through this. Annotations that all point at line 1 are
+ * useless, and this is what stops that happening.
+ */
+class LineIndex {
+    /** Offset at which each line starts. `starts[0]` is always 0. */
+    starts;
+    constructor(text) {
+        const starts = [0];
+        for (let i = 0; i < text.length; i++) {
+            if (text.charCodeAt(i) === 10 /* \n */)
+                starts.push(i + 1);
         }
-        for (const { pairs } of assessment.entries) {
-            for (const pair of pairs) {
-                const counts = tally.get(pair.language);
-                if (!counts)
+        this.starts = starts;
+    }
+    /** Resolve an offset. Offsets past the end clamp to the last line. */
+    locate(offset) {
+        const starts = this.starts;
+        let lo = 0;
+        let hi = starts.length - 1;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (starts[mid] <= offset)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        return { line: lo + 1, column: Math.max(1, offset - starts[lo] + 1) };
+    }
+    get lineCount() {
+        return this.starts.length;
+    }
+}
+/** Strip a UTF-8 BOM, which Node does not remove and JSON parsers choke on. */
+function stripBom(text) {
+    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+;// CONCATENATED MODULE: ./src/core/parse/strings.ts
+
+
+
+
+
+const PLURAL_CATEGORIES = new Set(['zero', 'one', 'two', 'few', 'many', 'other']);
+/**
+ * Decode a legacy strings file.
+ *
+ * Xcode wrote `.strings` as UTF-16 for years and plenty of files still are, so
+ * reading everything as UTF-8 would turn half a repo into mojibake. BOMs cover
+ * most of them; the heuristic covers BOM-less UTF-16, which also exists.
+ */
+function decodeTextFile(buffer) {
+    if (buffer.length >= 2) {
+        if (buffer[0] === 0xff && buffer[1] === 0xfe) {
+            return buffer.subarray(2).toString('utf16le');
+        }
+        if (buffer[0] === 0xfe && buffer[1] === 0xff) {
+            return Buffer.from(buffer.subarray(2)).swap16().toString('utf16le');
+        }
+    }
+    if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+        return buffer.subarray(3).toString('utf8');
+    }
+    // BOM-less UTF-16: ASCII text leaves a NUL in every other byte. Which half
+    // holds the NULs tells us the endianness.
+    const sample = buffer.subarray(0, Math.min(buffer.length, 256));
+    let evenNulls = 0;
+    let oddNulls = 0;
+    for (let i = 0; i < sample.length; i++) {
+        if (sample[i] === 0x00)
+            (i % 2 === 0 ? evenNulls++ : oddNulls++);
+    }
+    const nulls = evenNulls + oddNulls;
+    if (sample.length >= 4 && nulls > sample.length / 4) {
+        const even = buffer.length % 2 === 0 ? buffer : buffer.subarray(0, buffer.length - 1);
+        return oddNulls >= evenNulls
+            ? even.toString('utf16le')
+            : Buffer.from(even).swap16().toString('utf16le');
+    }
+    return stripBom(buffer.toString('utf8'));
+}
+/**
+ * Parse a legacy `"key" = "value";` table.
+ *
+ * The grammar is CoreFoundation's old-style plist, because that is what loads
+ * the table at runtime: both comment styles, single- or double-quoted strings,
+ * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
+ * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
+ * any of them differently would lint a value the device never shows.
+ *
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
+ */
+function parseStringsFile(filePath, buffer) {
+    try {
+        return readStringsTable(filePath, buffer);
+    }
+    catch (error) {
+        throw asCatalogParseError(filePath, error);
+    }
+}
+function readStringsTable(filePath, buffer) {
+    rejectBinaryPlist(filePath, buffer);
+    const text = decodeTextFile(buffer);
+    const index = new LineIndex(text);
+    const at = (offset) => {
+        const { line, column } = index.locate(offset);
+        return { file: filePath, line, column };
+    };
+    const fail = (offset, message) => {
+        const { line, column } = index.locate(offset);
+        throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column);
+    };
+    // CF loads an XML property list as a strings table just as happily, and
+    // plutil writes one on request.
+    if (/^\s*<(?:\?xml|!DOCTYPE|!--|plist)/.test(text)) {
+        return xmlStringsEntries(filePath, parsePlist(text, at, fail));
+    }
+    const entries = [];
+    let i = 0;
+    let pendingComment;
+    const skipTrivia = () => {
+        for (;;) {
+            while (i < text.length && /\s/.test(text[i]))
+                i++;
+            if (text[i] === '/' && text[i + 1] === '/') {
+                const start = i + 2;
+                while (i < text.length && text[i] !== '\n')
+                    i++;
+                pendingComment = text.slice(start, i).trim() || pendingComment;
+                continue;
+            }
+            if (text[i] === '/' && text[i + 1] === '*') {
+                const start = i + 2;
+                const end = text.indexOf('*/', start);
+                if (end === -1)
+                    fail(i, 'unterminated block comment');
+                pendingComment = text.slice(start, end).trim() || pendingComment;
+                i = end + 2;
+                continue;
+            }
+            return;
+        }
+    };
+    const readQuoted = () => {
+        const quote = text[i];
+        i++; // opening quote
+        let out = '';
+        while (i < text.length) {
+            const ch = text[i];
+            if (ch === quote) {
+                i++;
+                return out;
+            }
+            if (ch === '\\') {
+                i++;
+                out += readEscape(text, () => i, (next) => (i = next), fail);
+                continue;
+            }
+            out += ch;
+            i++;
+        }
+        return fail(i, 'unterminated string');
+    };
+    // Old-style plists allow bare words as keys and values. The character set is
+    // CF's: `/` and `:` are in (so `http://x.y/z` is one word, not a comment),
+    // `@` is out (CF rejects the whole file on it).
+    const readBare = () => {
+        const start = i;
+        while (i < text.length && /[A-Za-z0-9_$/:.-]/.test(text[i]))
+            i++;
+        if (i === start)
+            fail(i, `unexpected character ${JSON.stringify(text[i] ?? '<eof>')}`);
+        return text.slice(start, i);
+    };
+    const readToken = () => (text[i] === '"' || text[i] === "'" ? readQuoted() : readBare());
+    for (;;) {
+        skipTrivia();
+        if (i >= text.length)
+            break;
+        const keyOffset = i;
+        const key = readToken();
+        let valueEnd = i;
+        skipTrivia();
+        let value;
+        if (text[i] === '=') {
+            i++;
+            skipTrivia();
+            value = readToken();
+            valueEnd = i;
+            skipTrivia();
+        }
+        else {
+            // `"key";` -- the value is the key.
+            value = key;
+        }
+        // The terminator is required on every entry, the last one included.
+        // CoreFoundation rejects the whole file without it, so every string in the
+        // table -- not just this one -- goes missing at runtime. At end of file,
+        // point at the entry that is missing it rather than past the last line.
+        if (text[i] === ';')
+            i++;
+        else
+            fail(i < text.length ? i : valueEnd, `expected ";" after the value for "${key}"`);
+        entries.push({
+            key,
+            value,
+            loc: at(keyOffset),
+            ...(pendingComment === undefined ? {} : { comment: pendingComment }),
+        });
+        pendingComment = undefined;
+    }
+    return entries;
+}
+/** The entries of a strings table written as an XML property list. */
+function xmlStringsEntries(filePath, root) {
+    if (!root || root.type !== 'dict') {
+        throw new CatalogParseError(filePath, 'expected a <plist> containing a <dict>');
+    }
+    return root.entries.map(({ key, loc, value }) => {
+        if (value.type === 'string')
+            return { key, value: value.value, loc };
+        // The device cannot use it as a string, so neither can we guess one.
+        throw new CatalogParseError(filePath, `the value for "${key}" is not a <string> at line ${value.loc.line}`, value.loc.line, value.loc.column);
+    });
+}
+/**
+ * Refuse a compiled binary plist up front.
+ *
+ * Xcode compiles `.strings` and `.stringsdict` to this for iOS, so one in the
+ * repository is a build product -- usually inside a vendored SDK -- and never
+ * something to lint. Read as text, it fell into the UTF-16 heuristic and failed
+ * with a line of mojibake that did not say what the file was.
+ */
+function rejectBinaryPlist(filePath, buffer) {
+    if (buffer.subarray(0, 6).toString('latin1') === 'bplist') {
+        throw new CatalogParseError(filePath, 'compiled binary property list (an Xcode build product, not a source file); ' +
+            'exclude it with ignore.files');
+    }
+}
+const SIMPLE_ESCAPES = new Map([
+    ['a', '\x07'],
+    ['b', '\b'],
+    ['f', '\f'],
+    ['n', '\n'],
+    ['r', '\r'],
+    ['t', '\t'],
+    ['v', '\v'],
+]);
+/**
+ * NeXTSTEP Latin, bytes 0x80-0xFD. CF decodes an octal escape as one byte in
+ * this encoding, so `\351` is `Ø`, not `é`. 0xFE and 0xFF are unassigned and
+ * CF rejects the file. Taken from `plutil`'s own decoding of every byte.
+ */
+// prettier-ignore
+const NEXTSTEP_HIGH = [
+    0x00a0, 0x00c0, 0x00c1, 0x00c2, 0x00c3, 0x00c4, 0x00c5, 0x00c7,
+    0x00c8, 0x00c9, 0x00ca, 0x00cb, 0x00cc, 0x00cd, 0x00ce, 0x00cf,
+    0x00d0, 0x00d1, 0x00d2, 0x00d3, 0x00d4, 0x00d5, 0x00d6, 0x00d9,
+    0x00da, 0x00db, 0x00dc, 0x00dd, 0x00de, 0x00b5, 0x00d7, 0x00f7,
+    0x00a9, 0x00a1, 0x00a2, 0x00a3, 0x2044, 0x00a5, 0x0192, 0x00a7,
+    0x00a4, 0x2019, 0x201c, 0x00ab, 0x2039, 0x203a, 0xfb01, 0xfb02,
+    0x00ae, 0x2013, 0x2020, 0x2021, 0x00b7, 0x00a6, 0x00b6, 0x2022,
+    0x201a, 0x201e, 0x201d, 0x00bb, 0x2026, 0x2030, 0x00ac, 0x00bf,
+    0x00b9, 0x02cb, 0x00b4, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9,
+    0x00a8, 0x00b2, 0x02da, 0x00b8, 0x00b3, 0x02dd, 0x02db, 0x02c7,
+    0x2014, 0x00b1, 0x00bc, 0x00bd, 0x00be, 0x00e0, 0x00e1, 0x00e2,
+    0x00e3, 0x00e4, 0x00e5, 0x00e7, 0x00e8, 0x00e9, 0x00ea, 0x00eb,
+    0x00ec, 0x00c6, 0x00ed, 0x00aa, 0x00ee, 0x00ef, 0x00f0, 0x00f1,
+    0x0141, 0x00d8, 0x0152, 0x00ba, 0x00f2, 0x00f3, 0x00f4, 0x00f5,
+    0x00f6, 0x00e6, 0x00f9, 0x00fa, 0x00fb, 0x0131, 0x00fc, 0x00fd,
+    0x0142, 0x00f8, 0x0153, 0x00df, 0x00fe, 0x00ff,
+];
+/**
+ * One escape, read the way CoreFoundation reads it.
+ *
+ * The differences from C or Swift matter because the result is what the format
+ * and empty checks see: `\045@` is `%@` on the device, and CF has no
+ * lowercase-u escape at all, so a backslash before `u0025@` just yields the
+ * literal text `u0025@` and the placeholder is gone.
+ */
+function readEscape(text, get, set, fail) {
+    const i = get();
+    const ch = text[i];
+    if (ch === undefined)
+        return fail(i, 'unterminated escape sequence');
+    // Up to three octal digits make one byte (wrapping, as CF's uint8_t does).
+    if (ch >= '0' && ch <= '7') {
+        let end = i + 1;
+        while (end < i + 3 && /[0-7]/.test(text[end] ?? ''))
+            end++;
+        const byte = parseInt(text.slice(i, end), 8) & 0xff;
+        if (byte < 0x80) {
+            set(end);
+            return String.fromCharCode(byte);
+        }
+        const mapped = NEXTSTEP_HIGH[byte - 0x80];
+        if (mapped === undefined) {
+            return fail(i - 1, `\\${text.slice(i, end)} is not a character CoreFoundation can read`);
+        }
+        set(end);
+        return String.fromCharCode(mapped);
+    }
+    // One to four hex digits; CF stops at the first non-hex character.
+    if (ch === 'U') {
+        let end = i + 1;
+        while (end < i + 5 && /[0-9a-fA-F]/.test(text[end] ?? ''))
+            end++;
+        if (end === i + 1)
+            return fail(i - 1, '\\U is not followed by a hex digit');
+        set(end);
+        return String.fromCharCode(parseInt(text.slice(i + 1, end), 16));
+    }
+    // Everything else, a quote, backslash or newline included, is itself.
+    set(i + 1);
+    return SIMPLE_ESCAPES.get(ch) ?? ch;
+}
+/**
+ * Parse the plural structure out of a `.stringsdict`.
+ *
+ * This is a targeted reader, not a general plist implementation: it understands
+ * `dict`, `array` and `string`, which is everything a stringsdict uses, and it
+ * exists so plural coverage works for projects that never migrated. The result
+ * maps onto the same `Localization` shape as a String Catalog, so every
+ * downstream check applies unchanged.
+ *
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
+ */
+function parseStringsdictFile(filePath, buffer) {
+    try {
+        return readStringsdict(filePath, buffer);
+    }
+    catch (error) {
+        throw asCatalogParseError(filePath, error);
+    }
+}
+function readStringsdict(filePath, buffer) {
+    rejectBinaryPlist(filePath, buffer);
+    const text = decodeTextFile(buffer);
+    const index = new LineIndex(text);
+    const at = (offset) => {
+        const { line, column } = index.locate(offset);
+        return { file: filePath, line, column };
+    };
+    const fail = (offset, message) => {
+        const { line, column } = index.locate(offset);
+        throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column);
+    };
+    const root = parsePlist(text, at, fail);
+    if (!root || root.type !== 'dict') {
+        throw new CatalogParseError(filePath, 'expected a <plist> containing a <dict>');
+    }
+    const out = [];
+    for (const entry of root.entries) {
+        if (entry.value.type !== 'dict')
+            continue;
+        out.push({ key: entry.key, loc: entry.loc, localization: toLocalization(entry.value, entry.loc) });
+    }
+    return out;
+}
+/** The two stringsdict rule types that vary a string by something other than a number. */
+const RULE_KINDS = new Map([
+    ['NSStringDeviceSpecificRuleType', 'device'],
+    ['NSStringVariableWidthRuleType', 'width'],
+]);
+function toLocalization(dict, loc) {
+    const substitutions = dictionary();
+    const localization = readRuleDict(dict, loc, [], substitutions);
+    if (Object.keys(substitutions).length > 0)
+        localization.substitutions = substitutions;
+    return localization;
+}
+/**
+ * One stringsdict rule dictionary: a format string, the plural substitutions
+ * it names, and device or width rules.
+ *
+ * Device and width rules become `device` and `width` variation groups, the
+ * same model a String Catalog uses, so every source branch is required of the
+ * target. Before, they produced no strings at all, and a fully translated key
+ * read as `missing` in every language. A rule's branch is either a string or,
+ * as Apple documents for device -> plural, a rule dictionary of its own.
+ *
+ * @param path where this dictionary sits, `[]` at the top of an entry
+ * @param substitutions the entry's table, which plural substitutions go into
+ */
+function readRuleDict(dict, loc, path, substitutions) {
+    const node = { loc };
+    const groups = [];
+    const plurals = [];
+    for (const entry of dict.entries) {
+        const { key, value } = entry;
+        if (key === 'NSStringLocalizedFormatKey') {
+            if (value.type === 'string')
+                node.unit = { state: 'translated', value: value.value };
+            continue;
+        }
+        if (value.type !== 'dict')
+            continue;
+        const kind = RULE_KINDS.get(key);
+        if (kind) {
+            // Every branch the file has, not an allowlist of device names: one this
+            // reader did not know would otherwise vanish without a word.
+            const branches = dictionary();
+            for (const child of value.entries) {
+                if (child.key.startsWith('NSString'))
                     continue;
-                counts.translatable++;
-                if (pair.complete)
-                    counts.translated++;
+                if (child.value.type === 'string') {
+                    const unit = { state: 'translated', value: child.value.value };
+                    branches[child.key] = { unit, loc: child.loc };
+                }
+                else if (child.value.type === 'dict') {
+                    const step = { kind, branch: child.key };
+                    branches[child.key] = readRuleDict(child.value, child.loc, [...path, step], substitutions);
+                }
+            }
+            if (Object.keys(branches).length > 0)
+                groups.push({ kind, branches });
+            continue;
+        }
+        const branches = dictionary();
+        for (const child of value.entries) {
+            if (!PLURAL_CATEGORIES.has(child.key) || child.value.type !== 'string')
+                continue;
+            branches[child.key] = {
+                unit: { state: 'translated', value: child.value.value },
+                loc: child.loc,
+            };
+        }
+        if (Object.keys(branches).length === 0)
+            continue;
+        const valueType = value.entries.find((e) => e.key === 'NSStringFormatValueTypeKey');
+        plurals.push([
+            key,
+            {
+                loc: entry.loc,
+                variations: [{ kind: 'plural', branches }],
+                ...(valueType?.value.type === 'string' ? { formatSpecifier: valueType.value.value } : {}),
+            },
+        ]);
+    }
+    const [only] = plurals;
+    if (path.length > 0 && plurals.length === 1 && only) {
+        // Inside a device or width branch, the one plural is how that branch
+        // varies -- `device.iphone / plural.one`, exactly as a String Catalog
+        // writes it -- so each device's forms are checked against the same
+        // device's source forms.
+        groups.push(...(only[1].variations ?? []));
+    }
+    else {
+        for (const [name, substitution] of plurals) {
+            // Several branches routinely define the same name (xcstringstool
+            // writes the substitutions out again under each device), so a nested
+            // one is filed under its branch rather than replacing the last.
+            substitutions[path.length > 0 ? `${name} (${leafPathLabel(path)})` : name] = substitution;
+        }
+    }
+    if (groups.length > 0)
+        node.variations = groups;
+    return node;
+}
+function parsePlist(text, at, fail) {
+    let i = 0;
+    // Once a search for `]` has come back empty, every later one would too.
+    // Remembering that keeps a file of many `<![` declarations linear instead of
+    // rescanning to the end of the file for each one.
+    let noCloseBracketFrom = Infinity;
+    const skipTrivia = () => {
+        for (;;) {
+            while (i < text.length && /\s/.test(text[i]))
+                i++;
+            if (text.startsWith('<!--', i)) {
+                const end = text.indexOf('-->', i + 4);
+                i = end === -1 ? text.length : end + 3;
+                continue;
+            }
+            if (text.startsWith('<?', i)) {
+                const end = text.indexOf('?>', i + 2);
+                i = end === -1 ? text.length : end + 2;
+                continue;
+            }
+            if (text.startsWith('<!', i)) {
+                // DOCTYPE, possibly with an internal subset in brackets. The `[` only
+                // counts inside this declaration, so look for it no further than its
+                // `>` -- an unbounded search runs to the end of the file every time.
+                const close = text.indexOf('>', i);
+                const end = close === -1 ? text.length : close;
+                let bracket = -1;
+                for (let j = i + 2; j < end; j++) {
+                    if (text[j] === '[') {
+                        bracket = j;
+                        break;
+                    }
+                }
+                if (bracket !== -1 && close !== -1) {
+                    let endSubset = -1;
+                    if (bracket < noCloseBracketFrom) {
+                        endSubset = text.indexOf(']', bracket);
+                        if (endSubset === -1)
+                            noCloseBracketFrom = bracket;
+                    }
+                    const after = text.indexOf('>', endSubset === -1 ? bracket : endSubset);
+                    i = after === -1 ? text.length : after + 1;
+                }
+                else {
+                    i = close === -1 ? text.length : close + 1;
+                }
+                continue;
+            }
+            return;
+        }
+    };
+    const readTag = () => {
+        skipTrivia();
+        if (i >= text.length || text[i] !== '<')
+            return undefined;
+        const offset = i;
+        const end = text.indexOf('>', i);
+        if (end === -1)
+            fail(i, 'unterminated tag');
+        const inner = text.slice(i + 1, end).trim();
+        i = end + 1;
+        const closing = inner.startsWith('/');
+        const selfClosing = inner.endsWith('/');
+        const name = inner.replace(/^\//, '').replace(/\/$/, '').trim().split(/\s/)[0] ?? '';
+        return { name, selfClosing, closing, offset };
+    };
+    // Character data up to `</name>`. A CDATA section is copied verbatim -- no
+    // entity decoding, and a `</string>` inside it does not end the value --
+    // because that is how CF reads it: `<![CDATA[]]>` is "", not the markup.
+    const readTextUntilClose = (name, offset) => {
+        let out = '';
+        for (;;) {
+            const close = text.indexOf(`</${name}`, i);
+            if (close === -1)
+                return fail(offset, `unterminated <${name}>`);
+            // Only up to the close tag, so each value is scanned once.
+            const cdata = text.slice(i, close).indexOf('<![CDATA[');
+            if (cdata === -1) {
+                out += decodeXmlEntities(text.slice(i, close), i, fail);
+                const end = text.indexOf('>', close);
+                i = end === -1 ? text.length : end + 1;
+                return out;
+            }
+            const start = i + cdata;
+            const end = text.indexOf(']]>', start);
+            if (end === -1)
+                return fail(start, 'unterminated CDATA section');
+            out += decodeXmlEntities(text.slice(i, start), i, fail);
+            out += text.slice(start + '<![CDATA['.length, end);
+            i = end + ']]>'.length;
+        }
+    };
+    const parseValue = (tag) => {
+        const loc = at(tag.offset);
+        if (tag.selfClosing) {
+            // The empty value, not an unknown one: plutil and Xcode write an empty
+            // dictionary as `<dict/>`, and CF reads `<string/>` as "". Anything else
+            // turns a table with no entries yet into an unreadable file, and an
+            // empty translation into no translation at all.
+            switch (tag.name) {
+                case 'dict':
+                    return { type: 'dict', entries: [], loc };
+                case 'array':
+                    return { type: 'array', items: [], loc };
+                case 'string':
+                    return { type: 'string', value: '', loc };
+                default:
+                    return { type: 'other', loc };
             }
         }
-    }
-    const coverage = {};
-    for (const [language, counts] of tally) {
-        coverage[language] = {
-            language,
-            translatable: counts.translatable,
-            translated: counts.translated,
-            percent: percentOf(counts.translated, counts.translatable),
-        };
-    }
-    return coverage;
-}
-/** 0-100 to one decimal, rounded down. 100 only when nothing is outstanding. */
-function percentOf(translated, translatable) {
-    if (translatable === 0)
-        return 100;
-    if (translated >= translatable)
-        return 100;
-    return Math.floor((translated / translatable) * 1000) / 10;
-}
-/** Languages that do not reach the threshold. */
-function belowThreshold(coverage, threshold, options = {}) {
-    const sourceLanguages = new Set(options.sourceLanguages ?? []);
-    const languages = options.required ?? Object.keys(coverage);
-    const shortfalls = [];
-    for (const language of languages) {
-        const entry = coverage[language];
-        if (!entry) {
-            // Never assessed. Either it is the source language -- in which case there
-            // is nothing to translate and nothing to report -- or the user named a
-            // language no catalog has, which is worth saying out loud.
-            if (sourceLanguages.has(language))
-                continue;
-            shortfalls.push({ language, percent: 0, threshold, translatable: 0, translated: 0 });
-            continue;
+        switch (tag.name) {
+            case 'dict': {
+                const entries = [];
+                for (;;) {
+                    const next = readTag();
+                    if (!next)
+                        fail(tag.offset, 'unterminated <dict>');
+                    if (next.closing && next.name === 'dict')
+                        break;
+                    if (next.name !== 'key')
+                        fail(next.offset, `expected <key>, found <${next.name}>`);
+                    // `<key/>` is the empty key. Reading on to the next `</key>` would
+                    // swallow the entry after it.
+                    const key = next.selfClosing ? '' : readTextUntilClose('key', next.offset);
+                    const valueTag = readTag();
+                    if (!valueTag)
+                        fail(next.offset, `<key>${key}</key> has no value`);
+                    entries.push({ key, loc: at(next.offset), value: parseValue(valueTag) });
+                }
+                return { type: 'dict', entries, loc };
+            }
+            case 'array': {
+                const items = [];
+                for (;;) {
+                    const next = readTag();
+                    if (!next)
+                        fail(tag.offset, 'unterminated <array>');
+                    if (next.closing && next.name === 'array')
+                        break;
+                    items.push(parseValue(next));
+                }
+                return { type: 'array', items, loc };
+            }
+            case 'string':
+                return { type: 'string', value: readTextUntilClose('string', tag.offset), loc };
+            default:
+                readTextUntilClose(tag.name, tag.offset);
+                return { type: 'other', loc };
         }
-        // Counts, not the rounded percentage. See the note at the top of the file.
-        const meets = entry.translatable === 0 || (entry.translated / entry.translatable) * 100 >= threshold;
-        if (meets)
+    };
+    let tag = readTag();
+    while (tag && tag.name !== 'plist')
+        tag = readTag();
+    if (!tag)
+        return undefined;
+    const inner = readTag();
+    if (!inner)
+        return undefined;
+    return parseValue(inner);
+}
+const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+/**
+ * Decode the entities in one run of character data, the way CoreFoundation
+ * does.
+ *
+ * Anything CF refuses -- an unknown name, a bare `&`, `&#1f;`, `&#X41;`, a
+ * surrogate or a code point past U+10FFFF -- makes it reject the whole file,
+ * so here it is a parse error at that spot. Handing such a number to
+ * `String.fromCodePoint` instead used to throw a RangeError that ended the
+ * run with a stack trace and no file name.
+ *
+ * @param offset where `raw` starts in the file, so the error has a line
+ */
+function decodeXmlEntities(raw, offset, fail) {
+    const decode = (match, name, decimal, hex, at) => {
+        if (name !== undefined)
+            return XML_ENTITIES[name];
+        if (decimal !== undefined || hex !== undefined) {
+            // CF reads `&#;` and `&#x;` as NUL, so no digits is zero here too.
+            const code = decimal !== undefined ? parseInt(decimal || '0', 10) : parseInt(hex || '0', 16);
+            if (code <= 0x10ffff && (code < 0xd800 || code > 0xdfff))
+                return String.fromCodePoint(code);
+        }
+        const bad = match === '&' ? (/^&[^\s&<;]*;?/.exec(raw.slice(at))?.[0] ?? match) : match;
+        return fail(offset + at, bad === '&' ? 'unescaped "&" (write &amp;)' : `invalid character reference ${bad}`);
+    };
+    return raw.replace(/&(?:(amp|lt|gt|quot|apos)|#([0-9]*)|#x([0-9a-fA-F]*));|&/g, decode);
+}
+/**
+ * A map keyed by names from the files. With no prototype, a language or branch
+ * called `toString` or `constructor` is just a name rather than a lookup that
+ * finds an Object.prototype method where there is no translation.
+ */
+function dictionary() {
+    return Object.create(null);
+}
+/** Pull the language and table out of `.../de.lproj/Localizable.strings`. */
+function legacyFileInfo(path) {
+    const normalized = path.split('\\').join('/');
+    const folder = (0,external_node_path_namespaceObject.basename)((0,external_node_path_namespaceObject.dirname)(normalized));
+    if (!folder.endsWith('.lproj'))
+        return undefined;
+    const file = (0,external_node_path_namespaceObject.basename)(normalized);
+    const extension = file.endsWith('.stringsdict') ? 'stringsdict' : file.endsWith('.strings') ? 'strings' : undefined;
+    if (!extension)
+        return undefined;
+    const written = folder.slice(0, -'.lproj'.length);
+    return {
+        baseDir: external_node_path_namespaceObject.posix.dirname(external_node_path_namespaceObject.posix.dirname(normalized)),
+        language: canonicalLanguage(written),
+        folder: written,
+        table: file.slice(0, -(extension.length + 1)),
+        extension,
+    };
+}
+/**
+ * Which language a legacy table is translated from.
+ *
+ * The configured source language when the table has a file for it; else
+ * Base.lproj, which holds the development language's strings by definition;
+ * else the development language -- whether or not the table has a file for
+ * it.
+ *
+ * Never a translation. Tables with no development-language file are common:
+ * a storyboard's strings live in Base.lproj/Main.storyboard, and InfoPlist's
+ * in Info.plist, neither of them a table. Taking the alphabetically first
+ * language as the source in that case exempted it from every check -- a
+ * German storyboard missing a button passed, because German was "the
+ * source", even with `required: [de]`. With a source the table has no file
+ * for, every language it does have is a target, against every key any of
+ * them declares.
+ */
+function legacySourceLanguage(languages, options = {}) {
+    const configured = options.sourceLanguage === BASE ? undefined : options.sourceLanguage;
+    if (configured !== undefined && languages.includes(configured))
+        return configured;
+    if (languages.includes(BASE))
+        return BASE;
+    return options.developmentLanguage ?? configured ?? 'en';
+}
+/**
+ * Group `.lproj` files into one catalog per table.
+ *
+ * `Localizable.strings` and `Localizable.stringsdict` are the same table -- the
+ * stringsdict supplies plural forms for keys the strings file declares -- so
+ * they merge rather than becoming two catalogs that each look half-empty.
+ */
+function assembleLegacyCatalogs(files, options = {}) {
+    const tables = new Map();
+    const shadowed = shadowedFiles(files);
+    for (const file of files) {
+        const info = legacyFileInfo(file.path);
+        if (!info)
             continue;
-        shortfalls.push({
-            language,
-            percent: entry.percent,
-            threshold,
-            translatable: entry.translatable,
-            translated: entry.translated,
-        });
+        const readInstead = shadowed.get(file.path);
+        if (readInstead !== undefined) {
+            options.onWarning?.(`${file.path} is not checked: ${readInstead} is the same table in the same language ` +
+                `(${info.language}), and an app reads only one of them`);
+        }
+        const id = `${info.baseDir}\u0000${info.table}`;
+        let table = tables.get(id);
+        if (!table) {
+            table = {
+                baseDir: info.baseDir,
+                table: info.table,
+                languages: new Set(),
+                keys: new Map(),
+                declared: new Map(),
+                anchors: new Map(),
+                order: [],
+                duplicateKeys: [],
+            };
+            tables.set(id, table);
+        }
+        table.languages.add(info.language);
+        const record = (key, localization, loc) => {
+            // Still parsed, so a broken copy is reported, but not one of its
+            // strings is what the app shows.
+            if (readInstead !== undefined)
+                return;
+            let byLanguage = table.keys.get(key);
+            if (!byLanguage) {
+                byLanguage = new Map();
+                table.keys.set(key, byLanguage);
+                table.order.push(key);
+            }
+            // Only a redeclaration *within the same file* is a duplicate. A key that
+            // appears in both `Localizable.strings` and `Localizable.stringsdict` is
+            // the documented way to give a key plural forms, not a mistake.
+            const previous = byLanguage.get(info.language);
+            if (previous && previous.loc.file === loc.file) {
+                table.duplicateKeys.push({ key, loc, firstLoc: previous.loc, language: info.language });
+            }
+            byLanguage.set(info.language, localization);
+            const where = table.declared.get(key) ?? new Map();
+            where.set(info.language, loc);
+            table.declared.set(key, where);
+            if (!table.anchors.has(key))
+                table.anchors.set(key, loc);
+        };
+        try {
+            if (info.extension === 'strings') {
+                for (const entry of parseStringsFile(file.path, file.buffer)) {
+                    record(entry.key, { unit: { state: 'translated', value: entry.value }, loc: entry.loc }, entry.loc);
+                }
+            }
+            else {
+                for (const entry of parseStringsdictFile(file.path, file.buffer)) {
+                    // A stringsdict entry supersedes the flat string for the same key: it
+                    // is the richer, plural-aware definition of the same table entry.
+                    // One this reader got nothing out of -- a rule type it does not know
+                    // -- must not throw a working flat translation away, though.
+                    const { unit, variations, substitutions } = entry.localization;
+                    const empty = !unit && !variations && !substitutions;
+                    if (empty && table.keys.get(entry.key)?.has(info.language))
+                        continue;
+                    record(entry.key, entry.localization, entry.loc);
+                }
+            }
+        }
+        catch (error) {
+            if (!options.onError || !(error instanceof CatalogParseError))
+                throw error;
+            options.onError(error);
+        }
     }
-    return shortfalls.sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language));
+    return [...tables.values()]
+        .map((table) => {
+        const languages = [...table.languages].sort();
+        const sourceLanguage = legacySourceLanguage(languages, options);
+        const entries = table.order.map((key) => ({
+            key,
+            shouldTranslate: true,
+            localizations: Object.assign(dictionary(), Object.fromEntries(table.keys.get(key) ?? [])),
+            // The source file's line, where the key is defined, rather than the
+            // first file read: de.lproj sorts before en.lproj, and "no fr
+            // translation" belongs on the English line, not on a German one.
+            loc: table.declared.get(key)?.get(sourceLanguage) ??
+                table.anchors.get(key) ?? { file: table.baseDir, line: 1 },
+        }));
+        return {
+            // Synthetic: a legacy table spans one file per language, so the catalog
+            // identity is the table, while every issue still points at a real file.
+            path: external_node_path_namespaceObject.posix.join(table.baseDir, `${table.table}.strings`),
+            format: 'strings',
+            sourceLanguage,
+            entries,
+            languages,
+            duplicateKeys: table.duplicateKeys,
+        };
+    })
+        .sort((a, b) => a.path.localeCompare(b.path));
+}
+/**
+ * Files of a table that another file stands in front of, each with that file.
+ *
+ * Two folders can spell one language -- `English.lproj` and `en.lproj`,
+ * `pt_BR.lproj` and `pt-BR.lproj` -- and a table can have a file in each. A
+ * bundle loads one file per table, language and kind, looking in `en.lproj`
+ * before `English.lproj`. Merging the two key by key checked strings the app
+ * never shows, and a key in only the other file passed as translated; so the
+ * file in the canonically spelled folder is read, the first by path when
+ * none is, and the other is reported.
+ */
+function shadowedFiles(files) {
+    const groups = new Map();
+    for (const { path } of files) {
+        const info = legacyFileInfo(path);
+        if (!info)
+            continue;
+        const id = [info.baseDir, info.table, info.language, info.extension].join('\u0000');
+        const group = groups.get(id) ?? [];
+        group.push({ path, canonical: info.folder === info.language });
+        groups.set(id, group);
+    }
+    const shadowed = new Map();
+    for (const group of groups.values()) {
+        const [read, ...rest] = group.sort((a, b) => Number(b.canonical) - Number(a.canonical) || a.path.localeCompare(b.path));
+        for (const { path } of rest)
+            if (read)
+                shadowed.set(path, read.path);
+    }
+    return shadowed;
 }
 
 ;// CONCATENATED MODULE: ./src/core/rules/duplicates.ts
 
+
+
 /**
  * The same key declared twice in one file.
  *
- * Both formats resolve this silently -- JSON is last-wins and so is a legacy
- * table -- which is precisely what makes it worth reporting. Whatever the first
- * declaration said has already been discarded, and nothing in Xcode will tell
- * you. It usually happens on a bad merge, and the string that lost is normally
- * the one somebody just translated.
+ * Both formats resolve this silently -- a String Catalog keeps the first
+ * declaration, a legacy table the last -- which is precisely what makes it
+ * worth reporting. Whatever the other declaration said has already been
+ * discarded, and nothing in Xcode will tell you. It usually happens on a bad
+ * merge, and the string that lost is normally the one somebody just translated.
  */
 const duplicateKeyRule = {
     name: 'duplicate-keys',
     classes: ['duplicateKey'],
     run({ assessment, ignoresKey, report }) {
+        const repetitions = new Map();
         for (const duplicate of assessment.catalog.duplicateKeys) {
             if (ignoresKey(duplicate.key))
                 continue;
             const where = duplicate.language ? `${duplicate.language}: ` : '';
+            const what = duplicate.path === undefined ? '' : ` (${duplicate.path})`;
+            const discarded = duplicate.kept === 'first' ? duplicate.loc : duplicate.firstLoc;
             report({
                 class: 'duplicateKey',
                 key: duplicate.key,
                 ...(duplicate.language === undefined ? {} : { language: duplicate.language }),
                 loc: duplicate.loc,
-                message: `${where}"${duplicate.key}" is declared more than once; ` +
-                    `the declaration on line ${duplicate.firstLoc.line} is silently discarded`,
+                message: `${where}"${duplicate.key}"${what} is declared more than once; ` +
+                    `the declaration on line ${discarded.line} is silently discarded`,
                 detail: `first declared at ${duplicate.firstLoc.file}:${duplicate.firstLoc.line}`,
+                fingerprint: fingerprint(duplicate, repetitions),
             });
         }
     },
 };
+/**
+ * Which duplicate this is, for the ratchet: what was repeated, and which
+ * repetition of it.
+ *
+ * Every duplicate on one key and language is the same class, so without this
+ * a second name repeated under one key -- `state` beside an old repeated
+ * `value` -- could take the old one's match, and the comment called the old
+ * one this change's doing. The path names what was repeated (the key itself
+ * when there is none, which the issue's identity already holds), the file type
+ * tells a key repeated in a table's `.strings` from one repeated in its
+ * `.stringsdict`, and the ordinal tells the third declaration of a name from
+ * the second. Counted per name rather than per key, so repeating some other
+ * name above it does not renumber an old duplicate. Never a line number:
+ * Xcode reflows the file.
+ */
+function fingerprint(duplicate, repetitions) {
+    const what = [duplicate.path ?? null, external_node_path_namespaceObject.posix.extname(duplicate.loc.file)];
+    const name = JSON.stringify([duplicate.key, duplicate.language ?? null, ...what]);
+    const ordinal = repetitions.get(name) ?? 0;
+    repetitions.set(name, ordinal + 1);
+    return JSON.stringify([...what, ordinal]);
+}
 /**
  * Two different keys with the same source string.
  *
@@ -63129,25 +71806,55 @@ const duplicateValueRule = {
  *
  * Path-qualified so a plural is only equal to a plural that says the same thing
  * in every branch, and sorted so branch order cannot make two identical
- * entries look different. Undefined when there is nothing worth comparing.
+ * entries look different. A substitution's branches are named after it:
+ * "%arg photos in %arg albums" and "%arg albums in %arg photos" have the same
+ * branch texts, and only which substitution says which tells them apart.
+ * Undefined when there is nothing worth comparing.
  */
 function valueSignature(leaves) {
     const parts = leaves
         .filter((leaf) => leaf.unit.value !== '')
-        .map((leaf) => [leafPathLabel(leaf.path), leaf.unit.value])
-        .sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? ''));
+        .map((leaf) => [leafLabel(leaf), leaf.unit.value])
+        .sort(([a, x], [b, y]) => a.localeCompare(b) || x.localeCompare(y));
     // JSON-encoded so no branch label can run into the value beside it and make
     // two different entries collide on one signature.
     return parts.length === 0 ? undefined : JSON.stringify(parts);
 }
 const MAX_PREVIEW = 60;
 function preview(leaves) {
-    const value = leaves.find((leaf) => leaf.unit.value !== '')?.unit.value ?? '';
+    const first = leaves.find((leaf) => leaf.unit.value !== '');
+    const value = first === undefined
+        ? ''
+        : first.substitution === undefined
+            ? expandSubstitutions(first.unit.value, leaves)
+            : first.unit.value;
     const single = value.replace(/\s+/g, ' ').trim();
     return single.length > MAX_PREVIEW ? `"${single.slice(0, MAX_PREVIEW - 1)}…"` : `"${single}"`;
 }
+/**
+ * A format string with each `%#@name@` replaced by that substitution's
+ * `other` form. A plural's format string is often nothing but `%#@count@`,
+ * and quoting that told the reader nothing about which text was repeated.
+ */
+function expandSubstitutions(format, leaves) {
+    let expanded = '';
+    let at = 0;
+    for (const specifier of parseFormatSpecifiers(format)) {
+        if (specifier.kind !== 'substitution')
+            continue;
+        const other = leaves.find((leaf) => leaf.substitution === specifier.substitutionName &&
+            leaf.unit.value !== '' &&
+            leaf.path.every((step) => step.kind !== 'plural' || step.branch === 'other'));
+        if (other === undefined)
+            continue;
+        expanded += format.slice(at, specifier.offset) + other.unit.value;
+        at = specifier.offset + specifier.raw.length;
+    }
+    return expanded + format.slice(at);
+}
 
 ;// CONCATENATED MODULE: ./src/core/rules/format-specifiers.ts
+
 
 
 
@@ -63168,27 +71875,183 @@ const formatSpecifierRule = {
             // rather than a sentence.
             if (!source.reliable)
                 continue;
+            // Every branch is formatted with the entry's arguments, even one that
+            // names none of them, so whether a `%` is prose is decided per entry:
+            // `100 % sicher` in a plural `one` branch still reads an argument.
+            const formatted = source.leaves.some((leaf) => isFormatString(leaf.unit.value));
+            // An empty source string is the source's own problem, reported as such
+            // by the state rule. Compared against it, a correct German string read
+            // as "found %lld, which the source does not have".
+            const references = source.leaves.filter((leaf) => leaf.unit.value !== '');
+            // A `%#@name@` in the source language's own format string with no
+            // substitution behind it shows as typed to the people using the app in
+            // that language, and xcstringstool refuses the catalog. Only a
+            // translation that copied it was reported. Reported once, under the
+            // source: a translation that copied it is still reported for its own
+            // gap, which fixing the source does not fill.
+            if (source.explicit) {
+                const root = source.leaves.filter((leaf) => leaf.substitution === undefined);
+                for (const { name, reference, leaf } of undefinedSubstitutions(root, source.substitutions)) {
+                    const label = leafLabel(leaf);
+                    const where = label === '' ? '' : ` [${label}]`;
+                    report({
+                        class: 'formatSpecifier',
+                        key: entry.key,
+                        language: assessment.sourceLanguage,
+                        loc: leaf.loc,
+                        message: `${assessment.sourceLanguage}${where}: %#@${reference}@ names no substitution`,
+                        detail: `source: ${leaf.unit.value}`,
+                        fingerprint: JSON.stringify([name, 'undefinedSubstitution']),
+                    });
+                }
+            }
+            // The source language's own strings, held to the key where the key is
+            // the argument list the code passes. Comparing translations with them
+            // alone took an English `%@ messages` for the contract: English, which
+            // crashes, went unreported, a correct German `%lld` was blamed, and a
+            // German copy of the English mistake passed.
+            const broken = new Set();
+            if (keyIsTheContract(assessment.catalog.format, entry, source.explicit)) {
+                for (const leaf of references) {
+                    if (leaf.substitution !== undefined)
+                        continue;
+                    // A plural branch may say the count in words, and an unused last
+                    // argument reads nothing wrong; everything else is a break.
+                    const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
+                        targetSubstitutions: source.substitutions,
+                        formatted: true,
+                    }).filter((mismatch) => mismatch.kind !== 'missing');
+                    if (mismatches.some((mismatch) => mismatch.kind !== 'width'))
+                        broken.add(leaf);
+                    const label = leafLabel(leaf);
+                    const where = label === '' ? '' : ` [${label}]`;
+                    for (const mismatch of mismatches) {
+                        report({
+                            class: 'formatSpecifier',
+                            key: entry.key,
+                            language: assessment.sourceLanguage,
+                            loc: leaf.loc,
+                            message: `${assessment.sourceLanguage}${where}: ${mismatch.message}`,
+                            detail: `key: ${entry.key}`,
+                            fingerprint: JSON.stringify([label, mismatch.position, mismatch.kind]),
+                            ...(mismatch.severity === 'warn' ? { forceWarn: true } : {}),
+                        });
+                    }
+                }
+            }
             for (const pair of pairs) {
                 const substitutions = entry.localizations[pair.language]?.substitutions;
+                const compare = (leaf) => {
+                    if (leaf.substitution === undefined) {
+                        const reference = specifierReferenceFor(references, leaf);
+                        if (!reference)
+                            return undefined;
+                        // Held to the key instead of a source string that breaks it.
+                        if (broken.has(reference)) {
+                            const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
+                                targetSubstitutions: substitutions,
+                                formatted: true,
+                            });
+                            return { reference: entry.key, mismatches, detail: `key: ${entry.key}` };
+                        }
+                        const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
+                            sourceSubstitutions: source.substitutions,
+                            targetSubstitutions: substitutions,
+                            formatted,
+                        });
+                        return {
+                            reference: reference.unit.value,
+                            mismatches,
+                            detail: `source: ${reference.unit.value}`,
+                        };
+                    }
+                    // A branch reads its substitution's own argument as `%arg` (or, in
+                    // a stringsdict, as a bare `%d`), so it is held to the source
+                    // substitution it translates -- branch against branch, each `%arg`
+                    // read as its own substitution declares.
+                    const declared = substitutions?.[leaf.substitution]?.formatSpecifier;
+                    const counterpart = pair.substitutionSources.get(leaf.substitution);
+                    const reference = counterpart === undefined
+                        ? undefined
+                        : specifierReferenceFor(references, leaf, counterpart);
+                    if (reference && counterpart !== undefined) {
+                        const argument = source.substitutions?.[counterpart]?.formatSpecifier;
+                        const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
+                            sourceSubstitutions: source.substitutions,
+                            targetSubstitutions: substitutions,
+                            formatted: true,
+                            sourceArgument: argument,
+                            targetArgument: declared,
+                        });
+                        return {
+                            reference: reference.unit.value,
+                            argument,
+                            mismatches,
+                            detail: `source: ${reference.unit.value}`,
+                        };
+                    }
+                    // No source branches to go by -- the key is the source string --
+                    // but the substitution says what its argument is, and the format
+                    // string is held to the source through it. A branch may leave the
+                    // argument out, but must not read it as something else.
+                    if (declared === undefined)
+                        return undefined;
+                    const mismatches = compareFormatSpecifiers('%arg', leaf.unit.value, {
+                        formatted: true,
+                        sourceArgument: declared,
+                        targetArgument: declared,
+                    }).filter((m) => m.kind !== 'missing' && m.kind !== 'extra');
+                    return {
+                        reference: '%arg',
+                        argument: declared,
+                        mismatches,
+                        detail: `${leaf.substitution} reads %${declared}`,
+                    };
+                };
+                // xcstringstool compiles `%arg` to `%<argNum>$...`, so a substitution
+                // that names another argument than the source's reads the wrong one:
+                // "Anna hat -50681411 Fotos hochgeladen". Nothing in the strings
+                // themselves shows it.
+                for (const [name, from] of pair.substitutionSources) {
+                    const translation = substitutions?.[name];
+                    const expected = source.substitutions?.[from]?.argNum;
+                    if (translation?.argNum === undefined || expected === undefined)
+                        continue;
+                    if (translation.argNum === expected)
+                        continue;
+                    report({
+                        class: 'formatSpecifier',
+                        key: entry.key,
+                        language: pair.language,
+                        loc: translation.loc,
+                        message: `${pair.language} [${name}]: the substitution reads argument ` +
+                            `${translation.argNum}, but the source's reads argument ${expected}`,
+                        detail: `argNum ${translation.argNum}; source argNum ${expected}`,
+                        fingerprint: JSON.stringify([name, expected, 'argNum']),
+                    });
+                }
                 for (const leaf of pair.leaves) {
                     if (leaf.unit.value === '')
                         continue;
-                    const reference = referenceLeafFor(source.leaves, leaf.path);
-                    if (!reference)
+                    const comparison = compare(leaf);
+                    if (!comparison)
                         continue;
-                    const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
-                        sourceSubstitutions: source.substitutions,
-                        targetSubstitutions: substitutions,
-                    });
+                    const label = leafLabel(leaf);
+                    const where = label === '' ? '' : ` [${label}]`;
+                    const mismatches = withoutWordedCounts(comparison, leaf, pair.leaves, pair.language);
                     for (const mismatch of mismatches) {
-                        const where = leaf.path.length > 0 ? ` [${leafPathLabel(leaf.path)}]` : '';
                         report({
                             class: 'formatSpecifier',
                             key: entry.key,
                             language: pair.language,
                             loc: leaf.loc,
                             message: `${pair.language}${where}: ${mismatch.message}`,
-                            detail: `source: ${reference.unit.value}`,
+                            detail: comparison.detail,
+                            // Which branch, which argument, what kind of break -- so a crash
+                            // on plural.other is not mistaken for the width warning already
+                            // on plural.one. The spelling found is left out on purpose: `%@`
+                            // becoming `%s` at the same argument is the same break.
+                            fingerprint: JSON.stringify([label, mismatch.position, mismatch.kind]),
                             // A width change is a bug but not a crash, so it never escalates
                             // past a warning even when formatSpecifiers is set to error.
                             ...(mismatch.severity === 'warn' ? { forceWarn: true } : {}),
@@ -63199,8 +72062,76 @@ const formatSpecifierRule = {
         }
     },
 };
+/**
+ * A plural branch's mismatches, less a count it says in words.
+ *
+ * Every branch is held to the source's `other`, which shows the count. A
+ * branch whose category is only ever one number may leave it out -- German
+ * `one` is "Eine Nachricht", Arabic `two` needs no 2 -- and nothing reads the
+ * wrong argument when the last one is unused. One that covers several numbers
+ * must show it: a Russian `one` without the %lld reads "Одно сообщение" for 21
+ * too. In a language we have no plural rules for, which numbers fall where is
+ * a guess, so it is reported but does not block.
+ */
+function withoutWordedCounts(comparison, leaf, leaves, language) {
+    let at = -1;
+    leaf.path.forEach((step, index) => {
+        if (step.kind === 'plural')
+            at = index;
+    });
+    const category = leaf.path[at]?.branch;
+    if (category === undefined || category === 'other')
+        return comparison.mismatches;
+    // The group this branch is in: Foundation shows a number whose branch is
+    // absent with `other`, and 0 with a `zero` branch when there is one.
+    const prefix = leafPathLabel(leaf.path.slice(0, at));
+    const branches = new Set();
+    for (const other of leaves) {
+        const step = other.path[at];
+        if (other.substitution !== leaf.substitution || step?.kind !== 'plural')
+            continue;
+        if (leafPathLabel(other.path.slice(0, at)) === prefix)
+            branches.add(step.branch);
+    }
+    const shown = integersShownWith(language, category, branches);
+    return comparison.mismatches.flatMap((mismatch) => {
+        if (mismatch.kind !== 'missing' || !readsTheCount(comparison, mismatch.position)) {
+            return [mismatch];
+        }
+        if (shown === undefined)
+            return [{ ...mismatch, severity: 'warn' }];
+        if (shown.length <= 1)
+            return [];
+        const numbers = `${shown.slice(0, 3).join(', ')}${shown.length > 3 ? ', …' : ''}`;
+        const message = `${mismatch.message} (${language} uses ${category} for ${numbers})`;
+        return [{ ...mismatch, message }];
+    });
+}
+/** Whether the reference reads a whole number at that position: the count. */
+function readsTheCount(comparison, position) {
+    return parseFormatSpecifiers(comparison.reference).some((specifier) => specifier.position === position &&
+        (specifier.kind === 'argument'
+            ? comparison.argument === undefined ||
+                parseFormatSpecifiers(`%${comparison.argument}`)[0]?.typeClass === 'integer'
+            : specifier.typeClass === 'integer'));
+}
+/**
+ * Whether the key is the list of arguments the code passes: a format string
+ * Xcode extracted from code, `Text("\(count) messages")` -> `%lld messages`.
+ * A key someone wrote (`manual`), one Xcode took a default value for
+ * (`extracted_with_value`), one migrated from a `.strings` table, one no
+ * longer in code, and every legacy key are names that say nothing about the
+ * arguments.
+ */
+function keyIsTheContract(format, entry, explicit) {
+    return (explicit &&
+        format === 'xcstrings' &&
+        entry.extractionState === undefined &&
+        isFormatString(entry.key));
+}
 
 ;// CONCATENATED MODULE: ./src/core/rules/identical-to-source.ts
+
 
 
 /**
@@ -63230,12 +72161,15 @@ const identicalToSourceRule = {
                 if (pair.stateClass === 'missing')
                     continue;
                 for (const leaf of pair.leaves) {
-                    if (leaf.unit.value === '')
+                    if (leaf.unit.value === '' || !hasWords(leaf.unit.value))
                         continue;
-                    const reference = referenceLeafFor(source.leaves, leaf.path);
+                    // A substitution's branch against the same branch of the source's,
+                    // so an English `%arg files` pasted into German is found.
+                    const reference = referenceLeafFor(source.leaves, leaf);
                     if (!reference || reference.unit.value !== leaf.unit.value)
                         continue;
-                    const where = leaf.path.length > 0 ? ` [${leafPathLabel(leaf.path)}]` : '';
+                    const label = leafLabel(leaf);
+                    const where = label === '' ? '' : ` [${label}]`;
                     report({
                         class: 'identicalToSource',
                         key: entry.key,
@@ -63249,8 +72183,19 @@ const identicalToSourceRule = {
         }
     },
 };
+/**
+ * Whether anything is left to translate once the specifiers are taken out. A
+ * format string that is nothing but `%#@files@` is the same in every
+ * language, and is no more a pasted placeholder than `%@` is.
+ */
+function hasWords(value) {
+    const words = parseFormatSpecifiers(value).reduce((rest, s) => rest.replace(s.raw, ''), value);
+    return /\p{L}/u.test(words);
+}
 
 ;// CONCATENATED MODULE: ./src/core/rules/orphan-keys.ts
+
+
 /**
  * A key that exists only in translations.
  *
@@ -63274,6 +72219,11 @@ const orphanKeyRule = {
     classes: ['orphanKey'],
     run({ assessment, report }) {
         const { sourceLanguage, catalog } = assessment;
+        // A legacy table with no file in its source language -- storyboard and
+        // InfoPlist strings, whose source is the .storyboard or Info.plist --
+        // gives no evidence either way: every key in it lacks a source string.
+        if (catalog.format !== 'xcstrings' && !catalog.languages.includes(sourceLanguage))
+            return;
         for (const { entry, source } of assessment.entries) {
             if (source.explicit)
                 continue;
@@ -63281,7 +72231,7 @@ const orphanKeyRule = {
             // it, and saying it twice in different words helps nobody.
             if (entry.extractionState === 'stale')
                 continue;
-            if (!looksLikeAnIdentifier(entry, catalog.format))
+            if (!keyIsAnIdentifier(entry, catalog.format))
                 continue;
             const translated = translatedLanguages(entry, sourceLanguage);
             if (translated.length === 0)
@@ -63292,141 +72242,22 @@ const orphanKeyRule = {
                 loc: entry.loc,
                 message: `"${entry.key}" has no ${sourceLanguage} source string, ` +
                     `but is translated into ${translated.join(', ')}`,
-                detail: 'the source string was probably renamed or deleted',
+                // Xcode found an auto-extracted key in code at its last sync, or it
+                // would have marked it stale; what is wrong is that the key, not a
+                // sentence, is what the source language shows.
+                detail: catalog.format === 'xcstrings' && entry.extractionState === undefined
+                    ? `the key itself is what ${sourceLanguage} shows`
+                    : 'the source string was probably renamed or deleted',
             });
         }
     },
 };
 function translatedLanguages(entry, sourceLanguage) {
     return Object.keys(entry.localizations)
-        .filter((language) => language !== sourceLanguage)
+        // Base.lproj is never a translation, even when a configured source
+        // language with a file of its own stands in for it.
+        .filter((language) => language !== sourceLanguage && language !== BASE)
         .sort();
-}
-/**
- * Whether the key is an identifier rather than the source string itself.
- *
- * `payment_cvv_hint` is an identifier and needs an English string somewhere.
- * `"You have %lld unread"` is the English string, and asking for another copy
- * of it would be nonsense.
- */
-function looksLikeAnIdentifier(entry, format) {
-    if (format !== 'xcstrings')
-        return true;
-    // Xcode writes this state when it pulled the key straight out of source code
-    // with the key as its value, which settles the question outright.
-    if (entry.extractionState === 'extracted_with_value')
-        return false;
-    return !/\s/.test(entry.key);
-}
-
-;// CONCATENATED MODULE: ./src/core/cldr-plurals.ts
-/**
- * CLDR cardinal plural categories, as a static table.
- *
- * A translation that only supplies `one` and `other` is grammatically wrong in
- * Polish (which needs `few` and `many`) and redundant in Japanese (which needs
- * only `other`). Xcode's String Catalog editor shows exactly these categories
- * per language, so this table is what makes our plural check agree with what a
- * developer sees in Xcode.
- *
- * Deliberately hand-maintained rather than pulled from a package: it is ~60
- * lines of data that changes roughly never, and a CLDR dependency would be
- * megabytes in the ncc bundle for this one lookup.
- */
-/** Every language shares `other`; the sets below list the full requirement. */
-const CATEGORY_SETS = [
-    {
-        categories: ['other'],
-        languages: [
-            'bo', 'dz', 'id', 'ig', 'ii', 'ja', 'jbo', 'jv', 'jw', 'kde', 'kea', 'km',
-            'ko', 'lkt', 'lo', 'ms', 'my', 'nqo', 'root', 'sah', 'ses', 'sg', 'su',
-            'th', 'to', 'vi', 'wo', 'yo', 'yue', 'zh',
-        ],
-    },
-    {
-        categories: ['one', 'other'],
-        languages: [
-            'af', 'am', 'an', 'as', 'ast', 'az', 'bg', 'bn', 'brx', 'ce', 'chr',
-            'ckb', 'da', 'de', 'dv', 'ee', 'el', 'en', 'eo', 'et', 'eu', 'fa', 'fi',
-            'fil', 'fo', 'fur', 'fy', 'gsw', 'gu', 'ha', 'haw', 'hi', 'hu', 'hy',
-            'ia', 'io', 'is', 'jgo', 'jmc', 'ka', 'kaj', 'kcg', 'kk', 'kkj', 'kl',
-            'kn', 'ks', 'ksb', 'ku', 'ky', 'lb', 'lg', 'mas', 'mgo', 'ml', 'mn',
-            'mr', 'nah', 'nb', 'nd', 'ne', 'nl', 'nn', 'nnh', 'no', 'nr', 'ny',
-            'nyn', 'om', 'or', 'os', 'pa', 'pap', 'ps', 'rm', 'rof', 'rwk', 'saq',
-            'sd', 'sdh', 'seh', 'sn', 'so', 'sq', 'ss', 'ssy', 'st', 'sv', 'sw',
-            'syr', 'ta', 'te', 'teo', 'tig', 'tk', 'tn', 'tr', 'ts', 'ug', 'ur',
-            'uz', 've', 'vo', 'vun', 'wae', 'xh', 'xog', 'yi', 'zu',
-        ],
-    },
-    {
-        // CLDR added `many` for the Romance languages to cover compact forms such
-        // as "1 million". Xcode surfaces it, so we do too -- as a warning.
-        categories: ['one', 'many', 'other'],
-        languages: ['ca', 'es', 'fr', 'it', 'pt'],
-    },
-    {
-        categories: ['one', 'two', 'other'],
-        languages: ['he', 'iw'],
-    },
-    {
-        categories: ['zero', 'one', 'other'],
-        languages: ['lv', 'prg'],
-    },
-    {
-        categories: ['one', 'few', 'other'],
-        languages: ['bs', 'hr', 'mo', 'ro', 'sh', 'sr'],
-    },
-    {
-        categories: ['one', 'few', 'many', 'other'],
-        languages: ['be', 'cs', 'lt', 'pl', 'ru', 'sk', 'uk'],
-    },
-    {
-        categories: ['one', 'two', 'few', 'other'],
-        languages: ['dsb', 'gd', 'hsb', 'sl'],
-    },
-    {
-        categories: ['one', 'two', 'few', 'many', 'other'],
-        languages: ['br', 'ga', 'mt'],
-    },
-    {
-        categories: ['zero', 'one', 'two', 'few', 'many', 'other'],
-        languages: ['ar', 'ars', 'cy', 'kw'],
-    },
-];
-const TABLE = new Map();
-for (const { categories, languages } of CATEGORY_SETS) {
-    for (const language of languages)
-        TABLE.set(language, categories);
-}
-/**
- * Overrides for locales whose plural rules differ from their base language.
- * Empty today -- every region variant Xcode emits (`pt-BR`, `pt-PT`, `zh-Hans`,
- * `es-419`, `en-GB`, `fr-CA`) shares its base language's categories -- but the
- * hook is here so a future divergence is a one-line change.
- */
-const LOCALE_OVERRIDES = new Map();
-/** `pt-BR` -> `pt`, `zh_Hans` -> `zh`. */
-function baseLanguage(locale) {
-    return (locale.split(/[-_]/)[0] ?? locale).toLowerCase();
-}
-function requiredPluralCategories(locale) {
-    const normalized = locale.replace(/_/g, '-');
-    const override = LOCALE_OVERRIDES.get(normalized) ?? LOCALE_OVERRIDES.get(normalized.toLowerCase());
-    if (override)
-        return { categories: override, known: true };
-    const categories = TABLE.get(baseLanguage(locale));
-    if (categories)
-        return { categories, known: true };
-    return { categories: ['one', 'other'], known: false };
-}
-/**
- * Categories required but not supplied. `other` is always required; extra
- * categories beyond the requirement are harmless and never reported.
- */
-function missingPluralCategories(locale, supplied) {
-    const { categories, known } = requiredPluralCategories(locale);
-    const have = new Set(supplied);
-    return { missing: categories.filter((category) => !have.has(category)), known };
 }
 
 ;// CONCATENATED MODULE: ./src/core/rules/plural-coverage.ts
@@ -63452,20 +72283,32 @@ const pluralCoverageRule = {
                     continue;
                 for (const found of pluralGroups(localization)) {
                     const supplied = Object.keys(found.group.branches);
-                    const { missing, known } = missingPluralCategories(language, supplied);
+                    // Base.lproj is the development language's grammar under another
+                    // name; CLDR has no `Base`, and an unknown locale is never checked.
+                    const locale = language === assessment.sourceLanguage ? assessment.sourceLocale : language;
+                    const { missing, known } = missingPluralCategories(locale, supplied);
                     // Never report against a locale we have no CLDR data for: the
                     // one/other fallback is a guess, and a guessed complaint is worse
                     // than silence.
                     if (!known || missing.length === 0)
                         continue;
-                    const where = found.path.length > 0 ? ` [${leafPathLabel(found.path)}]` : '';
+                    const label = leafPathLabel(found.path);
+                    // Named after the substitution it is in: a string with `files` and
+                    // `folders` has a plural group in each, and two identical lines in
+                    // the comment could not say which argument is short.
+                    const named = leafLabel(found);
+                    const where = named === '' ? '' : ` [${named}]`;
                     report({
                         class: 'pluralCoverage',
                         key: entry.key,
                         language,
                         loc: found.loc,
                         message: `${language}${where} is missing the ${missing.join(', ')} plural ${missing.length === 1 ? 'category' : 'categories'}`,
-                        detail: `has ${supplied.sort().join(', ')}`,
+                        detail: `has ${supplied.sort().join(', ')}${locale === language ? '' : ` (${language} is ${locale})`}`,
+                        // Which group: a string with two pluralising arguments has one per
+                        // substitution, and the second one breaking is a new problem even
+                        // when the first was already short a category.
+                        fingerprint: JSON.stringify([found.substitution ?? null, label]),
                     });
                 }
             }
@@ -63473,7 +72316,8 @@ const pluralCoverageRule = {
     },
 };
 /**
- * Plural groups on the localization itself and inside every substitution.
+ * Plural groups on the localization itself and inside every substitution,
+ * each with the name of the substitution it is in.
  *
  * A String Catalog puts the plural branches of a multi-argument string in the
  * substitution table rather than on the localization, so a walk that skipped
@@ -63483,11 +72327,12 @@ const pluralCoverageRule = {
 function pluralGroups(localization) {
     return [
         ...findVariationGroups(localization, 'plural'),
-        ...Object.values(localization.substitutions ?? {}).flatMap((s) => findVariationGroups(s, 'plural')),
+        ...Object.entries(localization.substitutions ?? {}).flatMap(([substitution, node]) => findVariationGroups(node, 'plural').map((found) => ({ ...found, substitution }))),
     ];
 }
 
 ;// CONCATENATED MODULE: ./src/core/rules/state.ts
+
 
 /**
  * The five mutually exclusive translation states, plus Xcode's own verdict that
@@ -63500,8 +72345,8 @@ function pluralGroups(localization) {
 const stateRule = {
     name: 'state',
     classes: STATE_ISSUE_CLASSES,
-    run({ assessment, report }) {
-        for (const { entry, pairs } of assessment.entries) {
+    run({ assessment, config, report }) {
+        for (const { entry, pairs, sourceEmpty } of assessment.entries) {
             // Xcode telling us the key is gone from source is a fact about the key,
             // not about any one language. Fanning it out across 30 locales would bury
             // everything else in the report.
@@ -63513,16 +72358,34 @@ const stateRule = {
                     message: `"${entry.key}" is no longer referenced in source (extractionState: stale)`,
                 });
             }
+            // An empty source string ships as "" too -- to the people using the
+            // app in the source language -- and with a semantic key nothing else
+            // stands in for it. Only emptiness: a source unit marked `new` is how
+            // Xcode writes every extracted_with_value key, and its value ships fine.
+            if (sourceEmpty && entry.extractionState !== 'stale') {
+                const where = leafLabel(sourceEmpty) || undefined;
+                report({
+                    class: 'empty',
+                    key: entry.key,
+                    language: assessment.sourceLanguage,
+                    loc: sourceEmpty.loc,
+                    message: `${assessment.sourceLanguage} source string is empty${where ? ` (${where})` : ''}`,
+                    ...(where === undefined ? {} : { detail: where }),
+                });
+            }
             for (const pair of pairs) {
-                if (!pair.stateClass)
+                // Still one issue per pair, but the most important class the config
+                // has switched on: with `empty` off, a {new, ""} string is `new`.
+                const shown = pair.stateCandidates.find((candidate) => config.severity[candidate.class] !== 'off');
+                if (!shown)
                     continue;
                 report({
-                    class: pair.stateClass,
+                    class: shown.class,
                     key: entry.key,
                     language: pair.language,
-                    loc: pair.loc,
-                    message: stateMessage(pair.stateClass, pair.language, pair.detail),
-                    ...(pair.detail === undefined ? {} : { detail: pair.detail }),
+                    loc: shown.loc,
+                    message: stateMessage(shown.class, pair.language, shown.detail),
+                    ...(shown.detail === undefined ? {} : { detail: shown.detail }),
                 });
             }
         }
@@ -63573,6 +72436,8 @@ const ALL_RULES = [
 
 
 
+
+
 /**
  * Check every catalog, against every language, with every enabled rule.
  *
@@ -63582,24 +72447,57 @@ const ALL_RULES = [
  */
 function analyze(catalogs, config, options = {}) {
     const { ignoresKey, ignoresFile } = createIgnoreMatchers(config);
-    const inScope = catalogs.filter((catalog) => !ignoresFile(catalog.path));
-    // Default is every language found anywhere, not per-catalog: a module that is
-    // simply absent from one locale is exactly the gap worth surfacing.
+    // Only a String Catalog's path is a file. A legacy table's is made up --
+    // `<dir>/<table>.strings`, even for a table of .stringsdict files alone --
+    // and scan() has already applied ignore.files to its real files. Matching
+    // the made-up path again dropped every plural table whose name a `.strings`
+    // glob happened to fit, with nothing said.
+    const inScope = catalogs.filter((catalog) => catalog.format !== 'xcstrings' || !ignoresFile(catalog.path));
+    // Every language found anywhere, not per-catalog: a module that is simply
+    // absent from one locale is exactly the gap worth surfacing. Plus every
+    // required language, so one no catalog has yet is missing everywhere. Never
+    // Base, which is the development language under another name.
+    //
+    // `required` adds languages and decides which ones gate; it never takes
+    // one away. It used to be the whole list, so a %lld read as %@ in Japanese
+    // -- a crash in a language the app still ships -- went unreported under
+    // `required: [de]`, and the comment called every language fully translated.
     const discovered = new Set();
     for (const catalog of inScope)
         for (const language of catalog.languages)
             discovered.add(language);
-    const candidates = (config.required ?? options.languages ?? [...discovered]).slice().sort();
+    const candidates = [
+        ...new Set([...(options.languages ?? discovered), ...(config.required ?? [])]),
+    ]
+        .filter((language) => language !== BASE)
+        .sort();
+    // Worked out from every catalog given, as scan() worked it out for the
+    // legacy tables it assembled, so the two agree.
+    const development = developmentLanguage(catalogs, config.sourceLanguage);
     const rules = (options.rules ?? ALL_RULES).filter((rule) => rule.classes.some((issueClass) => config.severity[issueClass] !== 'off'));
     const issues = [];
     const assessments = [];
     const sourceLanguages = new Set();
     for (const catalog of inScope) {
-        const sourceLanguage = config.sourceLanguage ?? catalog.sourceLanguage;
+        const sourceLanguage = sourceLanguageOf(catalog, config, development);
         sourceLanguages.add(sourceLanguage);
+        // A table translated from Base.lproj has its development-language strings
+        // there, so with no file of its own for that language it is not missing
+        // one: Xcode's default split, Base.lproj/Localizable.strings next to
+        // en.lproj/InfoPlist.strings, read "no en translation" on every key. With
+        // an en.lproj file of its own, that file is a localization like any other.
+        const developedInBase = sourceLanguage === BASE && !catalog.languages.includes(development);
+        if (developedInBase)
+            sourceLanguages.add(development);
         const assessment = assessCatalog(catalog, {
             sourceLanguage,
-            targets: candidates,
+            developmentLanguage: development,
+            targets: candidates.filter((language) => 
+            // A language whose file of this table the user ignored is not
+            // checked in it, even when `required` names it: the ignore is
+            // about this file.
+            !catalog.excludedLanguages?.includes(language) &&
+                !(developedInBase && language === development)),
             ignoresKey,
         });
         assessments.push(assessment);
@@ -63608,10 +72506,17 @@ function analyze(catalogs, config, options = {}) {
             if (configured === 'off')
                 return;
             const { forceWarn, ...rest } = pending;
+            // A translation outside `required` is checked and reported, but never
+            // blocks: that is what "gate only some languages" asks for. The source
+            // language is the catalog's own business, so it keeps its severity.
+            const ungated = config.required !== undefined &&
+                pending.language !== undefined &&
+                pending.language !== sourceLanguage &&
+                !config.required.includes(pending.language);
             issues.push({
                 ...rest,
                 catalog: catalog.path,
-                severity: forceWarn ? 'warn' : configured,
+                severity: forceWarn || ungated ? 'warn' : configured,
             });
         };
         for (const rule of rules)
@@ -63625,6 +72530,28 @@ function analyze(catalogs, config, options = {}) {
         languages: Object.keys(coverage).sort(),
         sourceLanguages: [...sourceLanguages].sort(),
     };
+}
+/**
+ * The language a catalog is translated from, in this scan.
+ *
+ * A configured `sourceLanguage` overrides what a String Catalog declares. A
+ * legacy table declares nothing, so it is chosen the way scan() assembled it
+ * -- the configured language if the table has a file for it, else Base.lproj,
+ * else the development language -- and redone here so a table assembled
+ * without the config is held to it all the same.
+ */
+function sourceLanguageOf(catalog, config, development) {
+    if (catalog.format !== 'xcstrings') {
+        return legacySourceLanguage(catalog.languages, {
+            sourceLanguage: config.sourceLanguage,
+            developmentLanguage: development,
+        });
+    }
+    // `sourceLanguage: Base` names the folder legacy tables keep their source
+    // in; a String Catalog has none, so it keeps its own.
+    return config.sourceLanguage === undefined || config.sourceLanguage === BASE
+        ? catalog.sourceLanguage
+        : config.sourceLanguage;
 }
 const SEVERITY_ORDER = { error: 0, warn: 1 };
 function sortIssues(issues) {
@@ -63653,49 +72580,106 @@ function sortIssues(issues) {
 /**
  * Identity of an issue for comparison purposes.
  *
- * The five state classes share one identity per (catalog, key, language),
- * because they are mutually exclusive states of the same pair -- a translation
- * that goes from `new` to `empty` is still the same untranslated string and
- * must not register as a fresh regression. Every other class gets its own
- * identity, because a format-specifier break in an already-`needs_review`
- * string is genuinely a new problem.
+ * `missing`, `empty` and `new` share one identity per (catalog, key, language),
+ * because they are mutually exclusive states of the same untranslated string --
+ * a translation that goes from `new` to `empty` is still the same untranslated
+ * string and must not register as a fresh regression. `needsReview` and
+ * `stale` share another: those strings are translated, only flagged, so losing
+ * one is a new gap rather than the same one in a different state.
+ *
+ * Every other class gets its own identity, because a format-specifier break in
+ * an already-`needs_review` string is genuinely a new problem. Within a class,
+ * a rule's `fingerprint` tells apart two issues on the same pair -- a crash in
+ * `plural.other` is not the width warning already on `plural.one`. Never the
+ * message or the location: both carry line numbers, and Xcode reflows the file.
+ *
+ * `catalog` stands in for the issue's own path when a base issue is matched
+ * against a catalog this change moved.
  */
-function issueIdentity(issue) {
-    const group = issue.class === 'missing' ||
-        issue.class === 'empty' ||
-        issue.class === 'new' ||
-        issue.class === 'needsReview' ||
-        issue.class === 'stale'
-        ? 'state'
-        : issue.class;
+function issueIdentity(issue, catalog = issue.catalog) {
     // JSON-encoded so no separator can collide with a path, key or language.
-    return JSON.stringify([issue.catalog, issue.key, issue.language ?? null, group]);
+    return JSON.stringify([
+        catalog,
+        issue.key,
+        issue.language ?? null,
+        identityGroup(issue.class),
+        issue.fingerprint ?? null,
+    ]);
 }
-function compareIssues(head, base, options) {
-    const baseIdentities = new Set(base.issues.map(issueIdentity));
-    const headIdentities = new Set(head.issues.map(issueIdentity));
-    const newIssues = [];
-    const preExisting = [];
-    for (const issue of head.issues) {
-        if (baseIdentities.has(issueIdentity(issue)))
-            preExisting.push(issue);
-        else
-            newIssues.push(issue);
+function identityGroup(issueClass) {
+    switch (issueClass) {
+        case 'missing':
+        case 'empty':
+        case 'new':
+            return 'incomplete';
+        case 'needsReview':
+        case 'stale':
+            return 'flagged';
+        default:
+            return issueClass;
     }
+}
+const SEVERITY_RANK = { warn: 1, error: 2 };
+/**
+ * Split head's issues into new and pre-existing.
+ *
+ * Compared as multisets, not sets: once a pair had one duplicate declaration
+ * or one broken plural branch, a second one used to match the first and pass
+ * as pre-existing. Each base issue now vouches for one head issue at most.
+ *
+ * And only for one at most as severe as itself. A warning on the base does not
+ * make an error on the same identity old news -- that is the change making it
+ * worse, which is exactly what the gate is for. That holds inside the
+ * untranslated group too: with `warnOn: [new]`, a `new` string can ship and an
+ * empty one cannot, so emptying it is the change's doing.
+ */
+function compareIssues(head, base, options) {
+    const unmatched = new Map();
+    for (const issue of base.issues) {
+        const identity = issueIdentity(issue, options.renames?.get(issue.catalog));
+        const pool = unmatched.get(identity);
+        if (pool)
+            pool.push(issue);
+        else
+            unmatched.set(identity, [issue]);
+    }
+    // Errors claim their match first. A warning can be vouched for by a base
+    // error, but an error only by an error, so letting a warning go first could
+    // take the one base issue that would have made the error pre-existing.
+    const bySeverity = [...head.issues].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+    const matched = new Set();
+    for (const issue of bySeverity) {
+        const pool = unmatched.get(issueIdentity(issue));
+        if (!pool)
+            continue;
+        const rank = SEVERITY_RANK[issue.severity];
+        // A base issue of the same severity before a more severe one, so that what
+        // is left over -- and credited as fixed -- is what actually went away.
+        let index = pool.findIndex((candidate) => SEVERITY_RANK[candidate.severity] === rank);
+        if (index === -1) {
+            index = pool.findIndex((candidate) => SEVERITY_RANK[candidate.severity] > rank);
+        }
+        if (index === -1)
+            continue;
+        pool.splice(index, 1);
+        matched.add(issue);
+    }
+    const leftOver = new Set([...unmatched.values()].flat());
     return {
         baseLabel: options.baseLabel,
-        newIssues,
-        preExisting,
-        fixed: base.issues.filter((issue) => !headIdentities.has(issueIdentity(issue))),
-        baseErrors: options.baseErrors ?? [],
+        newIssues: head.issues.filter((issue) => !matched.has(issue)),
+        preExisting: head.issues.filter((issue) => matched.has(issue)),
+        fixed: base.issues.filter((issue) => leftOver.has(issue)),
     };
 }
 /**
- * The union of every language either side knows about.
+ * The union of every language either side knows about: what head is assessed
+ * against, so that removing a language reads as a gap in every key rather than
+ * as the whole locale vanishing from the report.
  *
- * Both sides have to be assessed against the same set, or adding a language
- * makes every one of its keys look like a fresh regression and removing one
- * makes the whole locale look fixed.
+ * Only head. The base is assessed against the languages it has, so a language
+ * a change adds has no backlog there, and every key still untranslated in it
+ * counts as new -- the change is what ships the language half done.
  */
 function unifiedLanguages(...groups) {
     const languages = new Set();
@@ -63709,53 +72693,14 @@ function unifiedLanguages(...groups) {
 
 // EXTERNAL MODULE: ./node_modules/jsonc-parser/lib/umd/main.js
 var main = __nccwpck_require__(9547);
-;// CONCATENATED MODULE: ./src/core/parse/line-index.ts
-/**
- * Maps byte offsets back to 1-based line/column.
- *
- * `JSON.parse` throws positions away, so the parsers keep the raw text around
- * and resolve offsets through this. Annotations that all point at line 1 are
- * useless, and this is what stops that happening.
- */
-class LineIndex {
-    /** Offset at which each line starts. `starts[0]` is always 0. */
-    starts;
-    constructor(text) {
-        const starts = [0];
-        for (let i = 0; i < text.length; i++) {
-            if (text.charCodeAt(i) === 10 /* \n */)
-                starts.push(i + 1);
-        }
-        this.starts = starts;
-    }
-    /** Resolve an offset. Offsets past the end clamp to the last line. */
-    locate(offset) {
-        const starts = this.starts;
-        let lo = 0;
-        let hi = starts.length - 1;
-        while (lo < hi) {
-            const mid = (lo + hi + 1) >> 1;
-            if (starts[mid] <= offset)
-                lo = mid;
-            else
-                hi = mid - 1;
-        }
-        return { line: lo + 1, column: Math.max(1, offset - starts[lo] + 1) };
-    }
-    get lineCount() {
-        return this.starts.length;
-    }
-}
-/** Strip a UTF-8 BOM, which Node does not remove and JSON parsers choke on. */
-function stripBom(text) {
-    return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
-
 ;// CONCATENATED MODULE: ./src/core/parse/xcstrings.ts
 
 
 
-const VARIATION_KINDS = new Set(['plural', 'device']);
+
+// Every kind xcstringstool compiles. It rejects any other with "Invalid
+// combination of variation type", so an unknown kind is never content.
+const VARIATION_KINDS = new Set(['plural', 'device', 'width']);
 /**
  * Parse a `.xcstrings` String Catalog.
  *
@@ -63765,13 +72710,26 @@ const VARIATION_KINDS = new Set(['plural', 'device']);
  *
  * @param filePath repo-relative POSIX path, used verbatim in annotations
  * @param raw      the file's UTF-8 text
+ * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
 function parseXcstrings(filePath, raw) {
+    try {
+        return readCatalog(filePath, raw);
+    }
+    catch (error) {
+        throw asCatalogParseError(filePath, error);
+    }
+}
+function readCatalog(filePath, raw) {
     const text = stripBom(raw);
     const index = new LineIndex(text);
     const at = (offset) => {
         const { line, column } = index.locate(offset);
         return { file: filePath, line, column };
+    };
+    const fail = (offset, message) => {
+        const { line, column } = index.locate(offset);
+        throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column);
     };
     const errors = [];
     const root = (0,main.parseTree)(text, errors, {
@@ -63787,16 +72745,18 @@ function parseXcstrings(filePath, raw) {
     if (!root || root.type !== 'object') {
         throw new CatalogParseError(filePath, 'expected the file to contain a JSON object');
     }
-    const sourceLanguage = stringProp(root, 'sourceLanguage') ?? 'en';
+    const declared = stringProp(root, 'sourceLanguage');
+    const sourceLanguage = declared === undefined ? 'en' : canonicalLanguage(declared);
     const version = stringProp(root, 'version');
     const stringsNode = propValue(root, 'strings');
     if (stringsNode && stringsNode.type !== 'object') {
         throw new CatalogParseError(filePath, '"strings" must be a JSON object', at(stringsNode.offset).line);
     }
-    // Insertion-ordered, and keyed so a redeclaration replaces rather than
-    // appends. JSON is last-wins, so two `"app.title"` blocks are one entry as
-    // far as Xcode is concerned -- appending both would double-count the key in
-    // every coverage figure. The redeclaration is recorded instead.
+    // Insertion-ordered, and keyed so a redeclaration is one entry, not two --
+    // appending both would double-count the key in every coverage figure. Xcode
+    // keeps the *first* declaration (xcstringstool, JSONDecoder and
+    // JSONSerialization all do; only JSON.parse keeps the last), so that is the
+    // one checked, and the redeclaration is recorded as what gets thrown away.
     const byKey = new Map();
     const duplicateKeys = [];
     const languages = new Set();
@@ -63810,9 +72770,12 @@ function parseXcstrings(filePath, raw) {
         }
         const loc = at(prop.keyNode.offset);
         const previous = byKey.get(prop.key);
-        if (previous)
-            duplicateKeys.push({ key: prop.key, loc, firstLoc: previous.loc });
-        byKey.set(prop.key, parseEntry(prop.key, prop.value, loc, at));
+        if (previous) {
+            duplicateKeys.push({ key: prop.key, loc, firstLoc: previous.loc, kept: 'first' });
+            continue;
+        }
+        const reader = { key: prop.key, at, fail, duplicates: duplicateKeys };
+        byKey.set(prop.key, parseEntry(prop.value, loc, reader));
     }
     const entries = [...byKey.values()];
     for (const entry of entries) {
@@ -63830,18 +72793,29 @@ function parseXcstrings(filePath, raw) {
         duplicateKeys,
     };
 }
-function parseEntry(key, node, keyLoc, at) {
+function parseEntry(node, keyLoc, r) {
+    noteRepeats(node, '', r);
     const localizationsNode = propValue(node, 'localizations');
-    const localizations = {};
-    for (const prop of objectProps(localizationsNode)) {
-        if (prop.key === '' || !prop.value || prop.value.type !== 'object')
+    noteRepeats(localizationsNode, 'localizations', r);
+    const localizations = xcstrings_dictionary();
+    for (const prop of uniqueProps(localizationsNode)) {
+        if (prop.key === '')
             continue;
-        localizations[prop.key] = parseLocalization(prop.value, at(prop.keyNode.offset), at);
+        const language = canonicalLanguage(prop.key);
+        // `pt_BR` and `pt-BR` in one entry are one language twice. The block
+        // spelled the way the rest of the catalog spells it is the one read,
+        // whichever comes first, so the answer never depends on key order.
+        if (language !== prop.key && language in localizations)
+            continue;
+        const path = `localizations.${prop.key}`;
+        const value = objectAt(prop, path, r);
+        const inLanguage = { ...r, language };
+        localizations[language] = parseLocalization(value, locOf(prop, r), inLanguage, path);
     }
     const comment = stringProp(node, 'comment');
     const extractionState = stringProp(node, 'extractionState');
     return {
-        key,
+        key: r.key,
         ...(comment === undefined ? {} : { comment }),
         // Xcode omits the field when it is true; only an explicit false opts out.
         shouldTranslate: boolProp(node, 'shouldTranslate') ?? true,
@@ -63850,43 +72824,67 @@ function parseEntry(key, node, keyLoc, at) {
         loc: keyLoc,
     };
 }
-function parseLocalization(node, loc, at) {
-    const base = parseValueNode(node, loc, at);
+function parseLocalization(node, loc, r, path) {
+    const base = parseValueNode(node, loc, r, path);
     const substitutionsNode = propValue(node, 'substitutions');
     if (!substitutionsNode || substitutionsNode.type !== 'object')
         return base;
-    const substitutions = {};
-    for (const prop of objectProps(substitutionsNode)) {
-        if (prop.key === '' || !prop.value || prop.value.type !== 'object')
+    // Substitutions with no format string to put them in: xcstringstool refuses
+    // the catalog ("Missing required key 'stringUnit'"), so the language has no
+    // string here, and its substitution branches must not pass for one.
+    if (!saysSomething(node))
+        return base;
+    noteRepeats(substitutionsNode, `${path}.substitutions`, r);
+    const substitutions = xcstrings_dictionary();
+    for (const prop of uniqueProps(substitutionsNode)) {
+        if (prop.key === '')
             continue;
-        const subLoc = at(prop.keyNode.offset);
-        const argNum = numberProp(prop.value, 'argNum');
-        const formatSpecifier = stringProp(prop.value, 'formatSpecifier');
+        const subPath = `${path}.substitutions.${prop.key}`;
+        const subNode = objectAt(prop, subPath, r);
+        const argNum = numberProp(subNode, 'argNum');
+        const formatSpecifier = stringProp(subNode, 'formatSpecifier');
         substitutions[prop.key] = {
-            ...parseValueNode(prop.value, subLoc, at),
+            ...parseRequiredValueNode(subNode, locOf(prop, r), r, subPath),
             ...(argNum === undefined ? {} : { argNum }),
             ...(formatSpecifier === undefined ? {} : { formatSpecifier }),
         };
     }
     return Object.keys(substitutions).length > 0 ? { ...base, substitutions } : base;
 }
-function parseValueNode(node, loc, at) {
+function parseValueNode(node, loc, r, path) {
     const result = { loc };
+    noteRepeats(node, path, r);
     const unitNode = propValue(node, 'stringUnit');
     if (unitNode && unitNode.type === 'object') {
+        noteRepeats(unitNode, `${path}.stringUnit`, r);
         result.unit = parseStringUnit(unitNode);
-        result.loc = at(unitNode.offset);
+        result.loc = r.at(unitNode.offset);
+    }
+    // App Shortcuts phrases. Without this an AppShortcuts.xcstrings, which the
+    // default glob picks up, read as untranslated in every language.
+    const setNode = propValue(node, 'stringSet');
+    if (setNode && setNode.type === 'object') {
+        noteRepeats(setNode, `${path}.stringSet`, r);
+        result.set = parseStringSet(setNode, r.at);
+        result.loc = r.at(setNode.offset);
     }
     const variationsNode = propValue(node, 'variations');
+    noteRepeats(variationsNode, `${path}.variations`, r);
     const groups = [];
-    for (const prop of objectProps(variationsNode)) {
-        if (!VARIATION_KINDS.has(prop.key) || !prop.value || prop.value.type !== 'object')
+    for (const prop of uniqueProps(variationsNode)) {
+        if (!VARIATION_KINDS.has(prop.key))
             continue;
-        const branches = {};
-        for (const branchProp of objectProps(prop.value)) {
-            if (branchProp.key === '' || !branchProp.value || branchProp.value.type !== 'object')
+        const groupPath = `${path}.variations.${prop.key}`;
+        const groupNode = objectAt(prop, groupPath, r);
+        noteRepeats(groupNode, groupPath, r);
+        const branches = xcstrings_dictionary();
+        for (const branchProp of uniqueProps(groupNode)) {
+            if (branchProp.key === '')
                 continue;
-            branches[branchProp.key] = parseValueNode(branchProp.value, at(branchProp.keyNode.offset), at);
+            const branchPath = `${groupPath}.${branchProp.key}`;
+            const branchNode = objectAt(branchProp, branchPath, r);
+            const branchLoc = locOf(branchProp, r);
+            branches[branchProp.key] = parseRequiredValueNode(branchNode, branchLoc, r, branchPath);
         }
         if (Object.keys(branches).length > 0) {
             groups.push({ kind: prop.key, branches });
@@ -63896,13 +72894,75 @@ function parseValueNode(node, loc, at) {
         result.variations = groups;
     return result;
 }
+/**
+ * A variation branch or a substitution, which has to say something.
+ *
+ * xcstringstool refuses one with neither a `stringUnit` nor `variations`
+ * ("Missing required key 'stringUnit'"). Read as nothing, a Polish
+ * `"few": {}` counted as a supplied plural category and the language read
+ * 100% translated; read as an empty, untranslated string, it is reported
+ * where it is, like a `stringUnit` with no value.
+ */
+function parseRequiredValueNode(node, loc, r, path) {
+    const value = parseValueNode(node, loc, r, path);
+    return saysSomething(node) ? value : { ...value, unit: { state: 'new', value: '' } };
+}
+/** Whether a node has any of the things a string can be made of. */
+function saysSomething(node) {
+    return (propValue(node, 'stringUnit')?.type === 'object' ||
+        propValue(node, 'stringSet')?.type === 'object' ||
+        // Even `"variations": {}` compiles, so its mere presence counts.
+        propValue(node, 'variations') !== undefined);
+}
+/**
+ * The value of a property xcstringstool requires to be an object.
+ *
+ * Skipping one that is not -- `"de": "Hallo"`, `"few": "x"` -- made it
+ * vanish: a language with nothing else in the catalog disappeared from the
+ * run with every gap in it. It is a parse error instead, exactly like an
+ * entry that is not an object.
+ */
+function objectAt(prop, path, r) {
+    if (prop.value?.type === 'object')
+        return prop.value;
+    return r.fail(prop.keyNode.offset, `entry "${r.key}": ${path} must be a JSON object, found ${prop.value?.type ?? 'nothing'}`);
+}
+/** Where a property's name is: what an annotation about its value points at. */
+function locOf(prop, r) {
+    return r.at(prop.keyNode.offset);
+}
 function parseStringUnit(node) {
     return {
-        // Xcode always writes a state; if one is missing, assume the translator
-        // meant it. An empty `value` is caught by the `empty` check regardless.
-        state: stringProp(node, 'state') ?? 'translated',
+        // Xcode always writes a state, and xcstringstool refuses a unit without
+        // one, so a missing state is never a translator's sign-off: read it as
+        // untranslated rather than wave it through. An empty `value` is caught by
+        // the `empty` check regardless.
+        state: stringProp(node, 'state') ?? 'new',
         value: stringProp(node, 'value') ?? '',
     };
+}
+function parseStringSet(node, at) {
+    const valuesNode = propValue(node, 'values');
+    const items = valuesNode?.type === 'array' ? (valuesNode.children ?? []) : [];
+    return {
+        // As for a stringUnit: no state is no sign-off.
+        state: stringProp(node, 'state') ?? 'new',
+        // Anything but a string is not a phrase the device can say; keep it as an
+        // empty one so it is reported rather than silently dropped.
+        values: items.map((item) => ({
+            value: item.type === 'string' && typeof item.value === 'string' ? item.value : '',
+            loc: at(item.offset),
+        })),
+    };
+}
+/**
+ * A map keyed by names from the file. With no prototype, a language or branch
+ * called `toString` or `constructor` is just a name: on a plain object, looking
+ * up a language the entry lacks would find an Object.prototype method instead
+ * of nothing, and the run crashed on it.
+ */
+function xcstrings_dictionary() {
+    return Object.create(null);
 }
 function objectProps(node) {
     if (!node || node.type !== 'object' || !node.children)
@@ -63918,14 +72978,52 @@ function objectProps(node) {
     }
     return out;
 }
+/**
+ * The first property of each name, which is the one Xcode reads.
+ * `noteRepeats` is what reports the rest.
+ */
+function uniqueProps(node) {
+    const seen = new Set();
+    return objectProps(node).filter((prop) => !seen.has(prop.key) && seen.add(prop.key));
+}
 function propValue(node, name) {
-    // Last-wins on duplicate keys, matching JSON.parse.
-    let found;
+    // First-wins on duplicate keys, matching xcstringstool -- not JSON.parse.
+    return objectProps(node).find((prop) => prop.key === name)?.value;
+}
+const NOT_SHIPPED = new Set(['comment', 'isCommentAutoGenerated']);
+/**
+ * Record every name declared twice in one object below an entry: a second
+ * `"de"` block, a second plural `"one"`, a second `"value"`.
+ *
+ * Xcode keeps the first and silently drops the rest, so a merge that left an
+ * empty German block ahead of the translated one ships an empty string while
+ * the linter -- which read the last copy -- said 100%. Only the entry key
+ * itself used to be checked.
+ *
+ * @param path where `node` is, relative to the entry: `''` for the entry
+ */
+function noteRepeats(node, path, r) {
+    const first = new Map();
     for (const prop of objectProps(node)) {
-        if (prop.key === name)
-            found = prop.value;
+        // Comments never ship, so two of them cost nothing worth blocking on.
+        if (NOT_SHIPPED.has(prop.key))
+            continue;
+        const earlier = first.get(prop.key);
+        if (!earlier) {
+            first.set(prop.key, prop);
+            continue;
+        }
+        // A repeated language block belongs to that language.
+        const language = r.language ?? (path === 'localizations' ? canonicalLanguage(prop.key) : undefined);
+        r.duplicates.push({
+            key: r.key,
+            loc: locOf(prop, r),
+            firstLoc: locOf(earlier, r),
+            ...(language === undefined ? {} : { language }),
+            path: path === '' ? prop.key : `${path}.${prop.key}`,
+            kept: 'first',
+        });
     }
-    return found;
 }
 function stringProp(node, name) {
     const value = propValue(node, name);
@@ -63946,490 +73044,19 @@ function numberProp(node, name) {
         : undefined;
 }
 
-;// CONCATENATED MODULE: ./src/core/parse/strings.ts
-
-
-
-const PLURAL_CATEGORIES = new Set(['zero', 'one', 'two', 'few', 'many', 'other']);
-/**
- * Decode a legacy strings file.
- *
- * Xcode wrote `.strings` as UTF-16 for years and plenty of files still are, so
- * reading everything as UTF-8 would turn half a repo into mojibake. BOMs cover
- * most of them; the heuristic covers BOM-less UTF-16, which also exists.
- */
-function decodeTextFile(buffer) {
-    if (buffer.length >= 2) {
-        if (buffer[0] === 0xff && buffer[1] === 0xfe) {
-            return buffer.subarray(2).toString('utf16le');
-        }
-        if (buffer[0] === 0xfe && buffer[1] === 0xff) {
-            return Buffer.from(buffer.subarray(2)).swap16().toString('utf16le');
-        }
-    }
-    if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
-        return buffer.subarray(3).toString('utf8');
-    }
-    // BOM-less UTF-16: ASCII text leaves a NUL in every other byte. Which half
-    // holds the NULs tells us the endianness.
-    const sample = buffer.subarray(0, Math.min(buffer.length, 256));
-    let evenNulls = 0;
-    let oddNulls = 0;
-    for (let i = 0; i < sample.length; i++) {
-        if (sample[i] === 0x00)
-            (i % 2 === 0 ? evenNulls++ : oddNulls++);
-    }
-    const nulls = evenNulls + oddNulls;
-    if (sample.length >= 4 && nulls > sample.length / 4) {
-        const even = buffer.length % 2 === 0 ? buffer : buffer.subarray(0, buffer.length - 1);
-        return oddNulls >= evenNulls
-            ? even.toString('utf16le')
-            : Buffer.from(even).swap16().toString('utf16le');
-    }
-    return stripBom(buffer.toString('utf8'));
-}
-/**
- * Parse a legacy `"key" = "value";` table.
- *
- * Handles both comment styles, escaped quotes, `\U0041` escapes and the
- * shorthand `"key";` form that means key-equals-value.
- */
-function parseStringsFile(filePath, buffer) {
-    const text = decodeTextFile(buffer);
-    const index = new LineIndex(text);
-    const at = (offset) => {
-        const { line, column } = index.locate(offset);
-        return { file: filePath, line, column };
-    };
-    const fail = (offset, message) => {
-        const { line, column } = index.locate(offset);
-        throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column);
-    };
-    const entries = [];
-    let i = 0;
-    let pendingComment;
-    const skipTrivia = () => {
-        for (;;) {
-            while (i < text.length && /\s/.test(text[i]))
-                i++;
-            if (text[i] === '/' && text[i + 1] === '/') {
-                const start = i + 2;
-                while (i < text.length && text[i] !== '\n')
-                    i++;
-                pendingComment = text.slice(start, i).trim() || pendingComment;
-                continue;
-            }
-            if (text[i] === '/' && text[i + 1] === '*') {
-                const start = i + 2;
-                const end = text.indexOf('*/', start);
-                if (end === -1)
-                    fail(i, 'unterminated block comment');
-                pendingComment = text.slice(start, end).trim() || pendingComment;
-                i = end + 2;
-                continue;
-            }
-            return;
-        }
-    };
-    const readQuoted = () => {
-        i++; // opening quote
-        let out = '';
-        while (i < text.length) {
-            const ch = text[i];
-            if (ch === '"') {
-                i++;
-                return out;
-            }
-            if (ch === '\\') {
-                i++;
-                out += readEscape(text, () => i, (next) => (i = next), fail);
-                continue;
-            }
-            out += ch;
-            i++;
-        }
-        return fail(i, 'unterminated string');
-    };
-    // Old-style plists allow bare identifiers as keys.
-    const readBare = () => {
-        const start = i;
-        while (i < text.length && /[A-Za-z0-9_.@$-]/.test(text[i]))
-            i++;
-        if (i === start)
-            fail(i, `unexpected character ${JSON.stringify(text[i] ?? '<eof>')}`);
-        return text.slice(start, i);
-    };
-    for (;;) {
-        skipTrivia();
-        if (i >= text.length)
-            break;
-        const keyOffset = i;
-        const key = text[i] === '"' ? readQuoted() : readBare();
-        skipTrivia();
-        let value;
-        if (text[i] === '=') {
-            i++;
-            skipTrivia();
-            value = text[i] === '"' ? readQuoted() : readBare();
-            skipTrivia();
-        }
-        else {
-            // `"key";` -- the value is the key.
-            value = key;
-        }
-        if (text[i] === ';')
-            i++;
-        else if (i < text.length)
-            fail(i, `expected ";" after the value for "${key}"`);
-        entries.push({
-            key,
-            value,
-            loc: at(keyOffset),
-            ...(pendingComment === undefined ? {} : { comment: pendingComment }),
-        });
-        pendingComment = undefined;
-    }
-    return entries;
-}
-function readEscape(text, get, set, fail) {
-    let i = get();
-    const ch = text[i];
-    if (ch === undefined)
-        fail(i, 'unterminated escape sequence');
-    const simple = {
-        n: '\n',
-        t: '\t',
-        r: '\r',
-        '"': '"',
-        "'": "'",
-        '\\': '\\',
-        '0': '\0',
-    };
-    if (ch in simple) {
-        set(i + 1);
-        return simple[ch];
-    }
-    if (ch === 'U' || ch === 'u') {
-        const hex = text.slice(i + 1, i + 5);
-        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-            set(i + 5);
-            return String.fromCharCode(parseInt(hex, 16));
-        }
-    }
-    set(i + 1);
-    return ch;
-}
-/**
- * Parse the plural structure out of a `.stringsdict`.
- *
- * This is a targeted reader, not a general plist implementation: it understands
- * `dict`, `array` and `string`, which is everything a stringsdict uses, and it
- * exists so plural coverage works for projects that never migrated. The result
- * maps onto the same `Localization` shape as a String Catalog, so every
- * downstream check applies unchanged.
- */
-function parseStringsdictFile(filePath, buffer) {
-    const text = decodeTextFile(buffer);
-    const index = new LineIndex(text);
-    const at = (offset) => {
-        const { line, column } = index.locate(offset);
-        return { file: filePath, line, column };
-    };
-    const fail = (offset, message) => {
-        const { line, column } = index.locate(offset);
-        throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column);
-    };
-    const root = parsePlist(text, at, fail);
-    if (!root || root.type !== 'dict') {
-        throw new CatalogParseError(filePath, 'expected a <plist> containing a <dict>');
-    }
-    const out = [];
-    for (const entry of root.entries) {
-        if (entry.value.type !== 'dict')
-            continue;
-        out.push({ key: entry.key, loc: entry.loc, localization: toLocalization(entry.value, entry.loc) });
-    }
-    return out;
-}
-function toLocalization(dict, loc) {
-    const format = dict.entries.find((e) => e.key === 'NSStringLocalizedFormatKey');
-    const localization = { loc };
-    if (format?.value.type === 'string') {
-        localization.unit = { state: 'translated', value: format.value.value };
-    }
-    const substitutions = {};
-    for (const entry of dict.entries) {
-        if (entry.key === 'NSStringLocalizedFormatKey' || entry.value.type !== 'dict')
-            continue;
-        const branches = {};
-        for (const child of entry.value.entries) {
-            if (!PLURAL_CATEGORIES.has(child.key) || child.value.type !== 'string')
-                continue;
-            branches[child.key] = {
-                unit: { state: 'translated', value: child.value.value },
-                loc: child.loc,
-            };
-        }
-        if (Object.keys(branches).length === 0)
-            continue;
-        const valueType = entry.value.entries.find((e) => e.key === 'NSStringFormatValueTypeKey');
-        substitutions[entry.key] = {
-            loc: entry.loc,
-            variations: [{ kind: 'plural', branches }],
-            ...(valueType?.value.type === 'string' ? { formatSpecifier: valueType.value.value } : {}),
-        };
-    }
-    if (Object.keys(substitutions).length > 0)
-        localization.substitutions = substitutions;
-    return localization;
-}
-function parsePlist(text, at, fail) {
-    let i = 0;
-    const skipTrivia = () => {
-        for (;;) {
-            while (i < text.length && /\s/.test(text[i]))
-                i++;
-            if (text.startsWith('<!--', i)) {
-                const end = text.indexOf('-->', i + 4);
-                i = end === -1 ? text.length : end + 3;
-                continue;
-            }
-            if (text.startsWith('<?', i)) {
-                const end = text.indexOf('?>', i + 2);
-                i = end === -1 ? text.length : end + 2;
-                continue;
-            }
-            if (text.startsWith('<!', i)) {
-                // DOCTYPE, possibly with an internal subset in brackets.
-                const bracket = text.indexOf('[', i);
-                const close = text.indexOf('>', i);
-                if (bracket !== -1 && close !== -1 && bracket < close) {
-                    const endSubset = text.indexOf(']', bracket);
-                    const after = text.indexOf('>', endSubset === -1 ? bracket : endSubset);
-                    i = after === -1 ? text.length : after + 1;
-                }
-                else {
-                    i = close === -1 ? text.length : close + 1;
-                }
-                continue;
-            }
-            return;
-        }
-    };
-    const readTag = () => {
-        skipTrivia();
-        if (i >= text.length || text[i] !== '<')
-            return undefined;
-        const offset = i;
-        const end = text.indexOf('>', i);
-        if (end === -1)
-            fail(i, 'unterminated tag');
-        const inner = text.slice(i + 1, end).trim();
-        i = end + 1;
-        const closing = inner.startsWith('/');
-        const selfClosing = inner.endsWith('/');
-        const name = inner.replace(/^\//, '').replace(/\/$/, '').trim().split(/\s/)[0] ?? '';
-        return { name, selfClosing, closing, offset };
-    };
-    const readTextUntilClose = (name, offset) => {
-        const close = text.indexOf(`</${name}`, i);
-        if (close === -1)
-            fail(offset, `unterminated <${name}>`);
-        const raw = text.slice(i, close);
-        i = (text.indexOf('>', close) === -1 ? text.length : text.indexOf('>', close)) + 1;
-        return decodeXmlEntities(raw);
-    };
-    const parseValue = (tag) => {
-        const loc = at(tag.offset);
-        if (tag.selfClosing)
-            return { type: 'other', loc };
-        switch (tag.name) {
-            case 'dict': {
-                const entries = [];
-                for (;;) {
-                    const next = readTag();
-                    if (!next)
-                        fail(tag.offset, 'unterminated <dict>');
-                    if (next.closing && next.name === 'dict')
-                        break;
-                    if (next.name !== 'key')
-                        fail(next.offset, `expected <key>, found <${next.name}>`);
-                    const key = readTextUntilClose('key', next.offset);
-                    const valueTag = readTag();
-                    if (!valueTag)
-                        fail(next.offset, `<key>${key}</key> has no value`);
-                    entries.push({ key, loc: at(next.offset), value: parseValue(valueTag) });
-                }
-                return { type: 'dict', entries, loc };
-            }
-            case 'array': {
-                const items = [];
-                for (;;) {
-                    const next = readTag();
-                    if (!next)
-                        fail(tag.offset, 'unterminated <array>');
-                    if (next.closing && next.name === 'array')
-                        break;
-                    items.push(parseValue(next));
-                }
-                return { type: 'array', items, loc };
-            }
-            case 'string':
-                return { type: 'string', value: readTextUntilClose('string', tag.offset), loc };
-            default:
-                readTextUntilClose(tag.name, tag.offset);
-                return { type: 'other', loc };
-        }
-    };
-    let tag = readTag();
-    while (tag && tag.name !== 'plist')
-        tag = readTag();
-    if (!tag)
-        return undefined;
-    const inner = readTag();
-    if (!inner)
-        return undefined;
-    return parseValue(inner);
-}
-function decodeXmlEntities(text) {
-    return text.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (match, entity) => {
-        switch (entity) {
-            case 'amp':
-                return '&';
-            case 'lt':
-                return '<';
-            case 'gt':
-                return '>';
-            case 'quot':
-                return '"';
-            case 'apos':
-                return "'";
-            default:
-                if (entity.startsWith('#x') || entity.startsWith('#X')) {
-                    return String.fromCodePoint(parseInt(entity.slice(2), 16));
-                }
-                if (entity.startsWith('#'))
-                    return String.fromCodePoint(parseInt(entity.slice(1), 10));
-                return match;
-        }
-    });
-}
-/** Pull the language and table out of `.../de.lproj/Localizable.strings`. */
-function legacyFileInfo(path) {
-    const normalized = path.split('\\').join('/');
-    const folder = (0,external_node_path_namespaceObject.basename)((0,external_node_path_namespaceObject.dirname)(normalized));
-    if (!folder.endsWith('.lproj'))
-        return undefined;
-    const file = (0,external_node_path_namespaceObject.basename)(normalized);
-    const extension = file.endsWith('.stringsdict') ? 'stringsdict' : file.endsWith('.strings') ? 'strings' : undefined;
-    if (!extension)
-        return undefined;
-    return {
-        baseDir: external_node_path_namespaceObject.posix.dirname(external_node_path_namespaceObject.posix.dirname(normalized)),
-        language: folder.slice(0, -'.lproj'.length),
-        table: file.slice(0, -(extension.length + 1)),
-        extension,
-    };
-}
-/**
- * Group `.lproj` files into one catalog per table.
- *
- * `Localizable.strings` and `Localizable.stringsdict` are the same table -- the
- * stringsdict supplies plural forms for keys the strings file declares -- so
- * they merge rather than becoming two catalogs that each look half-empty.
- */
-function assembleLegacyCatalogs(files, options = {}) {
-    const tables = new Map();
-    for (const file of files) {
-        const info = legacyFileInfo(file.path);
-        if (!info)
-            continue;
-        const id = `${info.baseDir}\u0000${info.table}`;
-        let table = tables.get(id);
-        if (!table) {
-            table = {
-                baseDir: info.baseDir,
-                table: info.table,
-                languages: new Set(),
-                keys: new Map(),
-                anchors: new Map(),
-                order: [],
-                duplicateKeys: [],
-            };
-            tables.set(id, table);
-        }
-        table.languages.add(info.language);
-        const record = (key, localization, loc) => {
-            let byLanguage = table.keys.get(key);
-            if (!byLanguage) {
-                byLanguage = new Map();
-                table.keys.set(key, byLanguage);
-                table.order.push(key);
-            }
-            // Only a redeclaration *within the same file* is a duplicate. A key that
-            // appears in both `Localizable.strings` and `Localizable.stringsdict` is
-            // the documented way to give a key plural forms, not a mistake.
-            const previous = byLanguage.get(info.language);
-            if (previous && previous.loc.file === loc.file) {
-                table.duplicateKeys.push({ key, loc, firstLoc: previous.loc, language: info.language });
-            }
-            byLanguage.set(info.language, localization);
-            if (!table.anchors.has(key))
-                table.anchors.set(key, loc);
-        };
-        try {
-            if (info.extension === 'strings') {
-                for (const entry of parseStringsFile(file.path, file.buffer)) {
-                    record(entry.key, { unit: { state: 'translated', value: entry.value }, loc: entry.loc }, entry.loc);
-                }
-            }
-            else {
-                for (const entry of parseStringsdictFile(file.path, file.buffer)) {
-                    // A stringsdict entry supersedes the flat string for the same key: it
-                    // is the richer, plural-aware definition of the same table entry.
-                    record(entry.key, entry.localization, entry.loc);
-                }
-            }
-        }
-        catch (error) {
-            if (!options.onError || !(error instanceof CatalogParseError))
-                throw error;
-            options.onError(error);
-        }
-    }
-    return [...tables.values()]
-        .map((table) => {
-        const languages = [...table.languages].sort();
-        const sourceLanguage = options.sourceLanguage ??
-            // Base.lproj is the development language by definition, so it is the
-            // source rather than a target that looks perpetually untranslated.
-            (languages.includes('Base') ? 'Base' : languages.includes('en') ? 'en' : (languages[0] ?? 'en'));
-        const entries = table.order.map((key) => ({
-            key,
-            shouldTranslate: true,
-            localizations: Object.fromEntries(table.keys.get(key) ?? []),
-            loc: table.anchors.get(key) ?? { file: table.baseDir, line: 1 },
-        }));
-        return {
-            // Synthetic: a legacy table spans one file per language, so the catalog
-            // identity is the table, while every issue still points at a real file.
-            path: external_node_path_namespaceObject.posix.join(table.baseDir, `${table.table}.strings`),
-            format: 'strings',
-            sourceLanguage,
-            entries,
-            languages,
-            duplicateKeys: table.duplicateKeys,
-        };
-    })
-        .sort((a, b) => a.path.localeCompare(b.path));
-}
-
 ;// CONCATENATED MODULE: ./src/core/scan.ts
 
 
 
 
 
+
+
+const CATALOG_EXTENSIONS = ['.xcstrings', '.strings', '.stringsdict'];
+/** Whether a path has a catalog's extension. Nothing else is ever scanned. */
+function isCatalogPath(path) {
+    return CATALOG_EXTENSIONS.some((extension) => path.endsWith(extension));
+}
 /**
  * Find and parse every catalog at one revision.
  *
@@ -64438,25 +73065,63 @@ function assembleLegacyCatalogs(files, options = {}) {
  * files to look at, because a translation that is missing is missing whether or
  * not this change is what dropped it.
  */
-function scan(source, config) {
-    const matches = createPathMatcher(config);
-    const matched = source.list().filter(matches).sort();
+function scan(source, config, options = {}) {
+    const { includes, excludes } = createPathFilter(config);
+    const matched = [];
+    const ignoredLegacy = [];
+    for (const path of source.list()) {
+        // Only catalog files are ever candidates. A glob broad enough to match
+        // source code must not cost a `git show` per Swift file on the base side,
+        // nor count a README as a scanned catalog.
+        if (!isCatalogPath(path) || !includes(path))
+            continue;
+        if (!excludes(path))
+            matched.push(path);
+        // Never read, but remembered: see `withIgnoredLanguages`.
+        else if (legacyFileInfo(path))
+            ignoredLegacy.push(path);
+    }
+    matched.sort();
     const catalogs = [];
     const errors = [];
     const legacy = [];
+    const matchedSet = new Set(matched);
     for (const path of matched) {
-        const buffer = source.read(path);
-        if (!buffer)
+        // A .strings file outside an .lproj directory has no language to attach it
+        // to, so there is nothing meaningful to check. Skip it without reading it.
+        const isXcstrings = path.endsWith('.xcstrings');
+        if (!isXcstrings && !legacyFileInfo(path))
             continue;
+        // A catalog symlinked into several targets is one catalog: check it once,
+        // at its real path. Not so for a legacy file, whose language comes from
+        // the `.lproj` the link sits in.
+        const target = source.linkTarget?.(path);
+        if (isXcstrings && target !== undefined && matchedSet.has(target))
+            continue;
+        let buffer;
         try {
-            if (path.endsWith('.xcstrings')) {
+            buffer = source.read(path);
+        }
+        catch (error) {
+            // Matched but unreadable is an error, never a skip: a skipped catalog
+            // reports every language in it as fully translated.
+            errors.push(error instanceof CatalogParseError
+                ? error
+                : new CatalogParseError(path, `could not read this file: ${describeError(error)}`));
+            continue;
+        }
+        if (buffer === undefined)
+            continue;
+        if (isLfsPointer(buffer)) {
+            errors.push(new CatalogParseError(path, 'this is a Git LFS pointer, not the catalog it stands for. ' +
+                'Check out with `lfs: true` so the file has its contents.'));
+            continue;
+        }
+        try {
+            if (isXcstrings)
                 catalogs.push(parseXcstrings(path, decodeTextFile(buffer)));
-            }
-            else if (legacyFileInfo(path)) {
+            else
                 legacy.push({ path, buffer });
-            }
-            // A .strings file outside an .lproj directory has no language to attach
-            // it to, so there is nothing meaningful to check. Skip it silently.
         }
         catch (error) {
             if (error instanceof CatalogParseError)
@@ -64465,22 +73130,113 @@ function scan(source, config) {
                 throw error;
         }
     }
-    catalogs.push(...assembleLegacyCatalogs(legacy, {
+    // From the String Catalogs, the only files that declare it; analyze()
+    // works it out from the same ones.
+    const sources = {
         sourceLanguage: config.sourceLanguage,
+        developmentLanguage: developmentLanguage(catalogs, config.sourceLanguage),
+    };
+    const tables = assembleLegacyCatalogs(legacy, {
+        ...sources,
         onError: (error) => errors.push(error),
-    }));
+        onWarning: options.onWarning,
+    });
+    const keptLegacy = matched.filter((path) => !path.endsWith('.xcstrings'));
+    catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, keptLegacy, sources));
     return {
         catalogs: catalogs.sort((a, b) => a.path.localeCompare(b.path)),
         errors,
         matched,
     };
 }
-/** Scan the checkout on disk. */
-function scanWorkingTree(cwd, config) {
-    return scan(workingTreeFiles(cwd, config), config);
+/**
+ * Record ignored legacy files on the tables they belong to.
+ *
+ * A legacy table is one file per language, so ignoring one of those files has
+ * to mean "do not check this table in that language". Simply leaving the file
+ * out meant the opposite: the language was gone from the table but still a
+ * target through every other catalog that has it, so each key in the table
+ * was reported as having no translation -- more noise than before the ignore.
+ *
+ * The language goes on the catalog as `excludedLanguages`, for the analyzer
+ * to skip. A table whose source language has no file left is dropped
+ * altogether: ignoring the file the table is translated from leaves nothing
+ * to hold the translations to.
+ *
+ * What counts is whether a language's files were cut the way the source's
+ * were. Ignoring `**\/Localizable.strings` takes the `.strings` half out of
+ * every language alike, and what is left -- the `.stringsdict` plurals -- is
+ * still a whole table to check. Excluding each language for it dropped the
+ * table and every empty plural in it. A language cut differently, say only
+ * German's `.strings`, is excluded whole, or each flat key would read as
+ * missing in German.
+ *
+ * A kind is cut from a language only when none of its files of that kind is
+ * kept. Two folders can spell one language, and ignoring `English.lproj`
+ * beside an `en.lproj` that has the same table cuts nothing from English --
+ * read as a cut, it set the source apart from every translation and
+ * excluded them all.
+ *
+ * The ignored files are never read, so ignoring a broken one still works.
+ */
+function withIgnoredLanguages(tables, ignored, kept, sources) {
+    /** table path -> language -> which kinds of file were ignored, and which kept. */
+    const byTable = new Map();
+    const note = (path, which) => {
+        const info = legacyFileInfo(path);
+        if (!info)
+            return;
+        // The same synthetic path assembleLegacyCatalogs gives the table.
+        const table = external_node_path_namespaceObject.posix.join(info.baseDir, `${info.table}.strings`);
+        const languages = byTable.get(table) ?? new Map();
+        const files = languages.get(info.language) ?? { ignored: new Set(), kept: new Set() };
+        files[which].add(info.extension);
+        languages.set(info.language, files);
+        byTable.set(table, languages);
+    };
+    for (const path of ignored)
+        note(path, 'ignored');
+    for (const path of kept)
+        note(path, 'kept');
+    const cutFrom = (language) => new Set([...language.ignored].filter((kind) => !language.kept.has(kind)));
+    const result = [];
+    for (const table of tables) {
+        const files = byTable.get(table.path);
+        if (![...(files?.values() ?? [])].some((language) => cutFrom(language).size > 0)) {
+            result.push(table);
+            continue;
+        }
+        const every = [...new Set([...table.languages, ...(files?.keys() ?? [])])].sort();
+        const source = files?.get(legacySourceLanguage(every, sources));
+        // Every file of the source ignored: nothing left to compare against. A
+        // source with no file in the table at all had nothing of it cut.
+        if (source && source.kept.size === 0)
+            continue;
+        const sourceCut = source ? cutFrom(source) : new Set();
+        const cutLikeTheSource = (cut) => cut.size === sourceCut.size && [...cut].every((kind) => sourceCut.has(kind));
+        const excluded = [...(files?.entries() ?? [])]
+            .filter(([, language]) => !cutLikeTheSource(cutFrom(language)))
+            .map(([language]) => language)
+            .sort();
+        result.push(excluded.length > 0 ? { ...table, excludedLanguages: excluded } : table);
+    }
+    return result;
+}
+function describeError(error) {
+    const code = error?.code;
+    return typeof code === 'string' ? code : error instanceof Error ? error.message : String(error);
+}
+/** Scan the checkout on disk. Warnings go to `onNotice` when there is no `onWarning`. */
+function scanWorkingTree(cwd, config, options = {}) {
+    return scan(workingTreeFiles(cwd, config, options), config, {
+        onWarning: options.onWarning ?? options.onNotice,
+    });
 }
 
 ;// CONCATENATED MODULE: ./src/lint.ts
+
+
+
 
 
 
@@ -64504,7 +73260,13 @@ function lint(options) {
     const config = options.config ?? loadConfig(configPath, options.configExplicit ?? false);
     const mode = options.mode ?? 'full';
     const threshold = options.threshold ?? 100;
-    const head = scanWorkingTree(options.cwd, config);
+    const head = scanWorkingTree(options.cwd, config, {
+        onNotice: options.onNotice,
+        // A file left out -- English.lproj behind en.lproj, say -- is one its
+        // author thinks is checked, so it is a warning, not a line in the log.
+        // The base's scan stays silent: this change did not put the file there.
+        onWarning: (message) => warnAbout(options)(message, 'scan'),
+    });
     // Finding nothing is a configuration error, not a pass. A linter that reports
     // "every language is fully translated" because its globs match no files is
     // worse than one that is switched off, because it looks like it is working.
@@ -64514,58 +73276,310 @@ function lint(options) {
             `\n\nCheck the "paths" option${config.source ? ` in ${config.source}` : ''}, or that the ` +
             'checkout ran before this step.');
     }
-    const baseline = resolveBaseline(options, config, mode);
+    // Files that matched but cannot be catalogs: a .strings outside an .lproj
+    // folder has no language. Alongside real catalogs, a stray one is worth a
+    // line in the log; with nothing else, the run has read nothing at all,
+    // which is the same failure as matching nothing -- a green check over
+    // files it never parsed, a broken one included.
+    const stray = head.matched.filter((path) => !isReadAsCatalog(path));
+    if (head.catalogs.length === 0 && head.errors.length === 0) {
+        throw new ConfigError(nothingToCheck(head.matched, stray, config));
+    }
+    if (stray.length > 0) {
+        options.onNotice?.(`${stray.length} matched file(s) are not in a <language>.lproj folder, so they have no ` +
+            `language and are not checked: ${listed(stray)}`);
+    }
+    const sparse = sparseCheckoutExclusions(options.cwd);
+    if (sparse)
+        noticeSparseCheckout(sparse, config, options.onNotice);
+    // Ratchet gates on what a change introduced, never on coverage (see
+    // buildReport). A threshold set alongside it is a second gate the reader
+    // expects and does not get, so say so where the run is read -- for an
+    // explicit 100 as well, which is every string. The default is nobody's
+    // request, so it says nothing.
+    if (mode === 'ratchet' && (options.thresholdExplicit ?? options.threshold !== undefined)) {
+        warnAbout(options)(`threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
+            'issues. Use mode: full to gate on coverage.', 'threshold');
+    }
+    const baseline = resolveBaseline(options, config, mode, sparse);
     const languages = unifiedLanguages(head.catalogs, baseline?.scan.catalogs ?? []);
     const result = analyze(head.catalogs, config, { languages });
+    // The base is held to its own languages, not the union: a language this
+    // change adds has no backlog to inherit. Assessing the base against it gave
+    // every one of its gaps a base twin, so a pull request adding Italian to one
+    // key passed ratchet with the rest filed as "not introduced by this change".
     const comparison = baseline
-        ? compareIssues(result, analyze(baseline.scan.catalogs, config, { languages }), {
+        ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
             baseLabel: baseline.label,
-            baseErrors: baseline.scan.errors,
+            renames: movedCatalogs(baseline, head.catalogs, options),
         })
         : undefined;
     return {
         config,
-        // A base we could not parse makes every head issue look new, so it is just
-        // as fatal as one on our own side.
-        parseErrors: [...head.errors, ...(comparison?.baseErrors ?? [])],
+        parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched)],
         report: buildReport(result, {
             config,
             mode,
             threshold,
-            filesScanned: head.matched.length,
+            filesScanned: head.matched.length - stray.length,
             ...(comparison ? { comparison } : {}),
         }),
     };
+}
+/** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
+function warnAbout(options) {
+    return (message, topic) => {
+        if (options.onWarning)
+            options.onWarning(message, topic);
+        else
+            options.onNotice?.(message);
+    };
+}
+/** A file the scan reads as (part of) a catalog, rather than skipping. */
+function isReadAsCatalog(path) {
+    return path.endsWith('.xcstrings') || legacyFileInfo(path) !== undefined;
+}
+function listed(paths) {
+    const more = paths.length > 10 ? `, and ${paths.length - 10} more` : '';
+    return `${paths.slice(0, 10).join(', ')}${more}`;
+}
+/** Why a scan that matched files has no catalog to check. */
+function nothingToCheck(matched, stray, config) {
+    const where = config.source ? ` in ${config.source}` : '';
+    if (stray.length === matched.length) {
+        return (`matched ${matched.length} file(s), but none is a catalog: .strings and .stringsdict ` +
+            'files are only read from inside a <language>.lproj folder, such as ' +
+            `de.lproj/Localizable.strings. Matched: ${listed(stray)}.\n\n` +
+            `Check the "paths" option${where}.`);
+    }
+    return (`matched ${matched.length} catalog file(s), but no catalog was left to check: a legacy ` +
+        "table whose source language's file is ignored is not checked at all.\n\n" +
+        `Check the "ignore.files" option${where}.`);
+}
+/**
+ * A catalog the working tree has that cannot be read on the base it is
+ * compared against. The copy here may parse fine, so whatever reports it has
+ * to say whose copy is broken, and `revision` says so without anyone having
+ * to read the message.
+ */
+class BaseCatalogParseError extends CatalogParseError {
+    revision = 'base';
+    constructor(file, message) {
+        // No line: one would be the base copy's, and read as pointing at this one.
+        super(file, message);
+        this.name = 'BaseCatalogParseError';
+    }
+}
+/**
+ * Base files ratchet mode could not read, as errors that say the bad copy is
+ * the base's.
+ *
+ * Ratchet stops on these rather than calling every issue in the file new: it
+ * has nothing to compare the file with, and failing a change for a hundred
+ * problems it did not introduce is the one thing it exists not to do. But the
+ * file is broken on the base, not here -- the line is the base copy's, and the
+ * copy here may parse fine -- so the message says so and carries no line.
+ *
+ * A file this change deleted is not one of them: nothing at head can look new
+ * for want of it, and stopping would leave no way to merge the deletion.
+ */
+function unreadableOnBase(baseline, headFiles) {
+    if (!baseline)
+        return [];
+    const atHead = new Set(headFiles);
+    return baseline.scan.errors
+        .filter((error) => atHead.has(error.file))
+        .map((error) => new BaseCatalogParseError(error.file, `unreadable at ${baseline.label}, the base this change is compared against: ` +
+        `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
+        'the change that repairs it with mode: full.'));
+}
+/**
+ * Where each catalog this change moved is now: base path -> head path.
+ *
+ * Moving a catalog, or a `Resources` tree of `.lproj` folders, into a package
+ * changes no translation, but every issue in it changed path -- so ratchet
+ * blocked a zero-line move on the file's whole backlog, and the comment listed
+ * the same keys as new and as fixed. Git's own rename detection decides what
+ * moved; the content still has to be the same catalog, which a path alone
+ * cannot tell.
+ *
+ * Only a clean move counts: the old path is gone at head, the new one did not
+ * exist at the base, and nothing else moved onto it. A copy, a split or a
+ * merge of two catalogs is compared path by path as before, which errs
+ * towards calling an issue new. If git cannot say, nothing is mapped.
+ */
+function movedCatalogs(baseline, headCatalogs, options) {
+    const before = new Set(baseline.scan.catalogs.map((catalog) => catalog.path));
+    const after = new Set(headCatalogs.map((catalog) => catalog.path));
+    const moved = new Map();
+    // Nothing left the base's paths, so nothing can have moved: skip the diff.
+    if ([...before].every((path) => after.has(path)))
+        return moved;
+    let output;
+    try {
+        output = (0,external_node_child_process_namespaceObject.execFileSync)('git', [
+            'diff',
+            '--name-status',
+            '-z',
+            '--find-renames',
+            '--diff-filter=R',
+            // Paths relative to `cwd`, as both scans list them.
+            '--relative',
+            '--no-color',
+            baseline.label,
+            '--',
+            '*.xcstrings',
+            '*.strings',
+            '*.stringsdict',
+        ], {
+            cwd: options.cwd,
+            encoding: 'utf8',
+            maxBuffer: Infinity,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+    }
+    catch (error) {
+        const stderr = String(error.stderr ?? '').trim();
+        const why = stderr ? ` (${stderr.split('\n').pop()})` : '';
+        options.onNotice?.(`could not tell which catalogs this change moved${why} -- ` +
+            'the issues of a moved catalog are reported as new');
+        return moved;
+    }
+    // `R<score> NUL <old> NUL <new> NUL`, per rename.
+    const proposed = new Map();
+    const fields = output.split('\0');
+    for (let i = 0; i + 2 < fields.length; i += 3) {
+        const move = catalogMove(fields[i + 1] ?? '', fields[i + 2] ?? '');
+        if (!move)
+            continue;
+        // Every file of a legacy table has to go to the same place, or the table
+        // was split rather than moved.
+        const known = proposed.get(move.from);
+        proposed.set(move.from, known === undefined || known === move.to ? move.to : null);
+    }
+    const destinations = new Map();
+    for (const to of proposed.values()) {
+        if (to !== null)
+            destinations.set(to, (destinations.get(to) ?? 0) + 1);
+    }
+    for (const [from, to] of proposed) {
+        if (to === null || destinations.get(to) !== 1)
+            continue;
+        if (!before.has(from) || after.has(from) || before.has(to) || !after.has(to))
+            continue;
+        moved.set(from, to);
+    }
+    return moved;
+}
+/**
+ * The catalog a renamed file belongs to, before and after. A legacy file is
+ * part of a table whose path is synthetic -- the directory above its `.lproj`
+ * -- so moving the file moves the table. Null `to` for a legacy file that also
+ * changed language: that is not the same table somewhere else.
+ */
+function catalogMove(from, to) {
+    if (from.endsWith('.xcstrings'))
+        return to.endsWith('.xcstrings') ? { from, to } : undefined;
+    const old = legacyFileInfo(from);
+    const now = legacyFileInfo(to);
+    if (!old || !now)
+        return undefined;
+    return {
+        from: external_node_path_namespaceObject.posix.join(old.baseDir, `${old.table}.strings`),
+        to: old.language === now.language ? external_node_path_namespaceObject.posix.join(now.baseDir, `${now.table}.strings`) : null,
+    };
+}
+/**
+ * Say which catalogs a sparse checkout leaves unchecked. Scoping a monorepo
+ * that way is reasonable, but "every catalog in the repository" is the promise,
+ * so narrowing it must not happen silently.
+ */
+function noticeSparseCheckout(excluded, config, onNotice) {
+    const matches = createPathMatcher(config);
+    const catalogs = [...excluded].filter((path) => isCatalogPath(path) && matches(path)).sort();
+    if (catalogs.length === 0)
+        return;
+    const shown = catalogs.slice(0, 5).join(', ');
+    const more = catalogs.length > 5 ? `, and ${catalogs.length - 5} more` : '';
+    onNotice?.(`sparse checkout: ${catalogs.length} catalog file(s) outside the checkout are not checked ` +
+        `(${shown}${more}). Use the "paths" option to scope the check explicitly.`);
 }
 /**
  * Load the base revision, if there is one to load.
  *
  * In ratchet mode a missing base is fatal: without it there is nothing to
- * ratchet against and passing everything would be a lie. In full mode it is
- * only a notice -- the check still works, it just cannot say which problems are
- * new, so a local run or a `schedule` event degrades instead of failing.
+ * ratchet against and passing everything would be a lie. In full mode it never
+ * fails the run -- the check still works, it just cannot say which problems are
+ * new. A local run or a `schedule` event, with no base, degrades quietly; a
+ * base the event names but this run cannot use gets a warning. A base with a
+ * file that cannot be read is the same: in full mode it costs the split, never
+ * the run.
  */
-function resolveBaseline(options, config, mode) {
-    if (!options.baseRef) {
+function resolveBaseline(options, config, mode, sparse) {
+    const base = options.base ?? (options.baseRef ? { branch: options.baseRef } : undefined);
+    if (!base?.branch && !base?.commit) {
         if (mode === 'ratchet') {
-            throw new BaseRefError('Ratchet mode needs a base branch to compare against, and none was supplied.\n\n' +
-                'Run this on `pull_request`, or use the default `mode: full`.');
+            throw new BaseRefError('Ratchet mode needs a base to compare against, and this run has none.\n\n' +
+                'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.');
         }
         return undefined;
     }
+    const warn = warnAbout(options);
+    // All it warns about is a comparison that is only approximate. Held until
+    // the comparison goes ahead: one dropped below leaves nothing for them to
+    // qualify, and the report put "Approximate comparison: ... compares against
+    // the tip" beside a run that compared against nothing.
+    const approximate = [];
     const { revision, problem } = resolveBaseRevision({
         cwd: options.cwd,
-        baseRef: options.baseRef,
+        base,
         allowFetch: options.allowFetch ?? false,
-        ...(options.onNotice ? { onNotice: options.onNotice } : {}),
+        onNotice: options.onNotice,
+        onWarning: (message) => approximate.push(message),
     });
-    if (!revision) {
+    const unavailable = (why) => {
+        // The log keeps them; the reader is told why there is no comparison instead.
+        for (const message of approximate)
+            options.onNotice?.(message);
         if (mode === 'ratchet')
-            throw new BaseRefError(`Ratchet mode ${problem}`);
-        options.onNotice?.(`${problem} -- reporting every issue without marking which are new`);
+            throw new BaseRefError(`Ratchet mode ${why}`);
+        // A warning, not a notice: this run was given a base, so its reader
+        // expects the split, and in the log alone a run that lost it looked the
+        // same as one that never had a base.
+        warn(`${why} -- reporting every issue without marking which are new`, 'comparison');
         return undefined;
+    };
+    if (!revision)
+        return unavailable(problem);
+    const files = gitRevisionFiles(revision, options.cwd, {
+        allowFetch: options.allowFetch ?? false,
+        onNotice: options.onNotice,
+        // The base is held to what the working tree could have, or everything
+        // outside a sparse checkout reads as fixed by this change.
+        exclude: sparse ? (path) => sparse.has(path) : undefined,
+    });
+    let scanned;
+    try {
+        scanned = scan(files, config);
     }
-    return { label: revision, scan: scan(gitRevisionFiles(revision, options.cwd), config) };
+    catch (error) {
+        // The revision resolved but its files could not even be listed.
+        if (error instanceof BaseRefError)
+            return unavailable(error.message);
+        throw error;
+    }
+    // Full mode blocks on every issue whatever the base says, so a broken file
+    // there must not stop the run: that exited 2 on the very pull request that
+    // repaired it, and again on the push that merged it. The whole split goes,
+    // not just that file's, or everything in it would be labelled new.
+    if (mode === 'full' && scanned.errors.length > 0) {
+        const which = scanned.errors.map((error) => `${error.file} (${error.message})`).join('; ');
+        return unavailable(`could not read ${scanned.errors.length} catalog file(s) at ${revision}, the base this ` +
+            `change is compared against: ${which}`);
+    }
+    for (const message of approximate)
+        warn(message, 'comparison');
+    return { label: revision, scan: scanned };
 }
 /**
  * Turn an analysis into the shape all three report surfaces read.
@@ -64613,6 +73627,9 @@ function buildReport(result, options) {
         comparedToBase: comparison !== undefined,
         shortfalls,
         threshold: options.threshold,
+        // The same list `belowThreshold` gated on above, so the report claims a
+        // pass, and shows a threshold, only for the languages actually held to it.
+        required: options.config.required,
         filesScanned: options.filesScanned,
     };
 }
@@ -64628,8 +73645,8 @@ function exitCodeFor(result) {
 /**
  * GitHub renders at most ten annotations per level per step from workflow
  * commands, so the cap is per level rather than global -- ten errors *and* ten
- * warnings both show. Everything else is in the job summary, which has no such
- * limit and costs nothing.
+ * warnings both show. Everything else is in the job summary, which names every
+ * issue (within GitHub's 1 MiB per summary, past which it says what it left out).
  */
 const DEFAULT_MAX_PER_LEVEL = 10;
 const TITLES = {
@@ -64680,19 +73697,97 @@ function planAnnotations(issues, maxPerLevel = DEFAULT_MAX_PER_LEVEL) {
     };
 }
 
+;// CONCATENATED MODULE: ./src/report/could-not-run.ts
+
+
+function unreadableFiles(errors) {
+    return {
+        headline: `Could not read ${unreadableCount(errors, 'catalog file')}, so this commit has no verdict.`,
+        detail: [
+            // The messages quote what could not be read -- keys, tags, values -- so
+            // they are escaped here as the job summary escapes them.
+            ...errors.map((error) => `- ${code(error.file)} — ${escapeText(error.message)}`),
+            '',
+            '_This is a file problem, not a translation gap._',
+        ].join('\n'),
+    };
+}
+/** A configuration or base-branch error: the run never got as far as the catalogs. */
+function stoppedBy(message) {
+    return {
+        headline: 'The check stopped before it read any translations, so this commit has no verdict.',
+        detail: fenced(message),
+    };
+}
+function crashed(message) {
+    return {
+        headline: 'The action failed unexpectedly, so this commit has no verdict. ' +
+            'This is a bug in xcstrings-lint, not a problem with your translations.',
+        detail: fenced(message),
+    };
+}
+function renderCouldNotRunComment(problem) {
+    return truncate([
+        '### 🌍 xcstrings-lint — **could not run**',
+        '',
+        `**${problem.headline}**`,
+        '',
+        problem.detail,
+        '',
+        // The marker is what lets the next successful run find this comment and
+        // replace it, rather than posting a second one beside it.
+        `<sub>no verdict · ${COMMENT_MARKER}</sub>`,
+    ].join('\n'));
+}
+function renderCouldNotRunSummary(problem) {
+    return ['## 🌍 xcstrings-lint — could not run', '', `**${problem.headline}**`, '', problem.detail].join('\n');
+}
+/** A code block no backtick run in `text` can close early. */
+function fenced(text) {
+    const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((run) => run[0].length));
+    const fence = '`'.repeat(longest + 1);
+    return `${fence}\n${text}\n${fence}`;
+}
+
 ;// CONCATENATED MODULE: ./src/report/summary.ts
 
 /**
  * The job summary is the surface that always works.
  *
  * It needs no token, survives fork pull requests where the comment API is
- * read-only, and has no annotation cap -- so it carries the complete picture and
- * the other two surfaces can be lossy without anything being lost.
+ * read-only, and has no annotation cap -- so it carries the complete picture:
+ * every key, every language it is missing from, every detail. The other two
+ * surfaces can be lossy because this one is not, and they point here. The one
+ * limit it has is GitHub's 1 MiB per summary; a report past that lists fewer
+ * rows and says so, and every count stays complete.
  */
-/** $GITHUB_STEP_SUMMARY accepts 1MB; stay well inside it. */
-const MAX_SUMMARY_LENGTH = 900_000;
-const summary_MAX_DETAIL_ROWS = 200;
+/**
+ * The runner refuses a step summary over 1 MiB -- measured in UTF-8 bytes, and
+ * it drops the whole summary, not the tail. A Japanese or Chinese source
+ * catalog, whose keys are the source sentences at three bytes a character,
+ * passes 1 MiB long before it passes a million characters. Stay inside it.
+ */
+const MAX_SUMMARY_BYTES = 1_000_000;
+/**
+ * Rows per list, tried in order until the summary fits: everything first, since
+ * nowhere else names the keys the comment and the annotations leave out. Fewer
+ * rows keeps every section and the coverage table; cutting the body would lose
+ * whatever came last.
+ */
+const summary_ROW_BUDGETS = [Number.POSITIVE_INFINITY, 1000, 200, 50, 10, 0];
+function fitsSummary(text) {
+    return Buffer.byteLength(text, 'utf8') <= MAX_SUMMARY_BYTES;
+}
 function renderSummary(input) {
+    let body = '';
+    for (const [step, maxRows] of summary_ROW_BUDGETS.entries()) {
+        body = summary_renderWithin(input, maxRows, step > 0);
+        if (fitsSummary(body))
+            return body;
+    }
+    return cutToFit(body, "_Summary truncated to fit GitHub's 1 MiB limit._", fitsSummary);
+}
+function summary_renderWithin(input, maxRows, shortened) {
     const languages = input.result.languages;
     const lines = [
         `## 🌍 xcstrings-lint — ${input.passed ? 'passed' : 'failed'}`,
@@ -64700,43 +73795,55 @@ function renderSummary(input) {
         ...describeRun(input),
         '',
     ];
+    if (shortened) {
+        lines.push(maxRows === 0
+            ? "_Keys are not listed: the list is over GitHub's 1 MiB limit for a job summary. The counts are complete._"
+            : `_Each list shows at most ${maxRows} rows, to stay under GitHub's 1 MiB limit for a job summary. The counts are complete._`, '');
+    }
     if (input.blocking.length > 0) {
         lines.push(`### ${input.mode === 'ratchet' ? 'New issues' : 'Issues'}`, '');
         const grouped = renderLanguageTable(languages, input.blocking);
         if (grouped)
             lines.push(grouped, '');
-        for (const section of renderKeySections(input.blocking, languages, summary_MAX_DETAIL_ROWS)) {
+        // The same split as the comment: the change's own issues, then the backlog
+        // that full mode blocks on too.
+        const { introduced, carried } = blockingSplit(input);
+        const note = carried.length > 0 ? 'new in this change' : undefined;
+        for (const section of renderKeySections(introduced, languages, maxRows, {
+            ...summary_rowOptions(input),
+            note,
+        })) {
             lines.push(section, '');
         }
+        lines.push(...section(input, carried, `Already on the base branch · ${carried.length} — still blocking`, maxRows));
     }
     // Percentages live here and not in the PR comment: this is the surface people
     // open when they want the standing number, rather than the one thing that
     // changed in front of them.
     lines.push('### Coverage', '', renderCoverageTable(input), '');
-    const carried = carriedIssues(input);
+    const backlog = carriedIssues(input);
     const warnings = warningIssues(input);
-    lines.push(...section(input, carried, `Pre-existing issues · ${carried.length}`), ...section(input, warnings, `Warnings · ${warnings.length}`), ...section(input, input.fixed, `Fixed by this change · ${input.fixed.length}`));
+    lines.push(...section(input, backlog, `Pre-existing issues · ${backlog.length}`, maxRows), ...section(input, warnings, `Warnings · ${warnings.length}${input.comparedToBase ? ' — new in this change' : ''}`, maxRows), ...section(input, input.fixed, `Fixed by this change · ${input.fixed.length}`, maxRows));
     if (input.annotationsDropped) {
         lines.push(`_${input.annotationsDropped} annotations were not shown inline; GitHub caps them per step._`, '');
     }
-    const body = lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
-    return body.length > MAX_SUMMARY_LENGTH
-        ? `${body.slice(0, MAX_SUMMARY_LENGTH)}\n\n_Summary truncated._`
-        : body;
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
 }
-function section(input, issues, title) {
+function section(input, issues, title, maxRows) {
     if (issues.length === 0)
         return [];
     return [
         `<details><summary>${title}</summary>`,
         '',
-        renderLanguageTable(input.result.languages, issues),
-        '',
-        ...renderKeySections(issues, input.result.languages, summary_MAX_DETAIL_ROWS, { collapsed: false }),
+        renderIssueBreakdown(issues, input.result.languages, maxRows, summary_rowOptions(input)),
         '',
         '</details>',
         '',
     ];
+}
+/** The summary is the complete record: every language, every detail. */
+function summary_rowOptions(input) {
+    return { showCatalog: showsCatalogs(input), details: true, allLanguages: true };
 }
 function describeRun(input) {
     const scope = `Checked ${pluralise(input.filesScanned, 'file')} — ` +
@@ -64745,10 +73852,17 @@ function describeRun(input) {
     const attribution = input.comparedToBase
         ? `${pluralise(input.newIssues.length, 'issue')} new vs ${input.baseLabel ? code(input.baseLabel) : 'the base branch'}, ${input.preExisting.length} pre-existing.`
         : '';
+    // As in the comment: nothing new blocking is not nothing new, and the
+    // attribution line below would say so two lines later. A full-mode pass is
+    // worded by the same function as the comment's, so the two agree on what
+    // was held to the threshold.
+    const fresh = newWarningCount(input);
     const headline = input.blocking.length === 0 && input.shortfalls.length === 0
         ? input.mode === 'ratchet'
-            ? 'No new localization issues.'
-            : `Every language is at or above ${input.threshold}% coverage.`
+            ? fresh > 0
+                ? `No new blocking issues; ${pluralise(fresh, 'new warning')}.`
+                : 'No new localization issues.'
+            : passingCoverage(input)
         : [
             input.blocking.length > 0 ? pluralise(input.blocking.length, 'blocking issue') : '',
             input.shortfalls.length > 0
@@ -64757,7 +73871,13 @@ function describeRun(input) {
         ]
             .filter(Boolean)
             .join(', ') + '.';
-    return [headline, '', scope, ...(attribution ? ['', attribution] : [])];
+    return [
+        headline,
+        '',
+        scope,
+        ...(attribution ? ['', attribution] : []),
+        ...renderBaseCaveats(input).flatMap((caveat) => ['', caveat]),
+    ];
 }
 /**
  * Parse failures get their own block. These are a different kind of problem
@@ -64767,16 +73887,22 @@ function describeRun(input) {
 function renderParseErrors(errors) {
     if (errors.length === 0)
         return '';
-    return [
-        `## 🌍 xcstrings-lint — could not read ${pluralise(errors.length, 'file')}`,
+    const footnote = '_This is a configuration or file problem, not a translation gap._';
+    const body = [
+        `## 🌍 xcstrings-lint — could not read ${unreadableCount(errors, 'file')}`,
         '',
-        ...errors.map((error) => `- ${code(error.file)} — ${error.message}`),
+        // Parse errors quote what they could not read: keys, `<key>` tags, values.
+        ...errors.map((error) => `- ${code(error.file)} — ${escapeText(error.message)}`),
         '',
-        '_This is a configuration or file problem, not a translation gap._',
+        footnote,
     ].join('\n');
+    // The same file and the same 1 MiB limit as the report itself.
+    return fitsSummary(body)
+        ? body
+        : cutToFit(body, `_Truncated to fit GitHub's 1 MiB limit._\n\n${footnote}`, fitsSummary);
 }
 
-;// CONCATENATED MODULE: ./src/main.ts
+;// CONCATENATED MODULE: ./src/action/run.ts
 
 
 
@@ -64790,63 +73916,180 @@ function renderParseErrors(errors) {
 
 /** Action outputs have a size limit; the full report lives in the job summary. */
 const MAX_REPORT_OUTPUT = 50_000;
-async function runAction() {
-    const inputs = readInputs((name) => getInput(name));
-    const result = lint({
-        cwd: process.cwd(),
-        configPath: inputs.configPath,
-        configExplicit: inputs.configExplicit,
-        mode: inputs.mode,
-        threshold: inputs.threshold,
-        baseRef: detectBaseRef({
-            pullRequestBase: github_context.payload.pull_request?.base?.ref,
-            environment: process.env.GITHUB_BASE_REF,
-            pushBefore: typeof github_context.payload.before === 'string'
-                ? github_context.payload.before
-                : undefined,
-        }),
-        allowFetch: true,
-        onNotice: (message) => info(message),
+/**
+ * Run the check and return the process exit code.
+ *
+ * Every "you configured this wrong" path has to land on exit 2, including the
+ * ones that fire while reading inputs, before the run even starts. Catching
+ * them in one place is what keeps that promise honest.
+ */
+async function runAction(rt) {
+    try {
+        return await run_check(rt);
+    }
+    catch (error) {
+        if (error instanceof ConfigError || error instanceof BaseRefError) {
+            return couldNotRun(rt, { code: 2, failure: error.message, problem: stoppedBy(error.message) });
+        }
+        if (error instanceof CatalogParseError) {
+            const message = `${error.file}: ${error.message}`;
+            return couldNotRun(rt, { code: 2, failure: message, problem: stoppedBy(message) });
+        }
+        // A bug in the action, not in the code under review, so not exit 2 -- but
+        // the comment from the last push is just as stale.
+        return couldNotRun(rt, {
+            code: 1,
+            failure: error instanceof Error ? error.stack || error.message : String(error),
+            problem: crashed(error instanceof Error ? error.message : String(error)),
+        });
+    }
+}
+async function run_check(rt) {
+    const inputs = readInputs((name) => rt.getInput(name));
+    const instance = readCommentInstance((name) => rt.getInput(name));
+    // A warning about the comparison went only to the checks UI, while the
+    // comment and the summary -- where "new" and "pre-existing" are read --
+    // presented it as exact. It goes to all three now. Any other warning stays
+    // out of those caveats, but holds an annotation slot all the same.
+    const caveats = [];
+    let warned = 0;
+    const result = rt.lint(inputs, {
+        onWarning: (message, topic) => {
+            warned++;
+            if (topic === 'comparison')
+                caveats.push(message);
+            rt.warning(message);
+        },
     });
     if (result.parseErrors.length > 0) {
-        for (const parseError of result.parseErrors) {
-            error(parseError.message, {
-                title: 'Unreadable catalog',
+        // setFailed below is the tenth error, so nine files get an annotation.
+        const shown = result.parseErrors.slice(0, DEFAULT_MAX_PER_LEVEL - 1);
+        for (const parseError of shown) {
+            // A base copy's annotation sits on the file here, which may well parse,
+            // so its title says up front whose copy is broken.
+            const onBase = parseError instanceof BaseCatalogParseError;
+            rt.error(parseError.message, {
+                title: onBase ? 'Unreadable on the base' : 'Unreadable catalog',
                 file: parseError.file,
                 ...(parseError.line === undefined ? {} : { startLine: parseError.line }),
             });
         }
-        await writeSummary(renderParseErrors(result.parseErrors));
-        return misconfigured(`Could not read ${result.parseErrors.length} catalog file(s). See the annotations above.`);
+        const hidden = result.parseErrors.length - shown.length;
+        if (hidden > 0)
+            rt.info(`+ ${hidden} more — see the job summary`);
+        return couldNotRun(rt, {
+            code: 2,
+            failure: `Could not read ${unreadableCount(result.parseErrors, 'catalog file')}. ` +
+                'The job summary lists each one.',
+            problem: unreadableFiles(result.parseErrors),
+            summary: renderParseErrors(result.parseErrors),
+            filesScanned: result.report.filesScanned,
+        });
     }
     const report = result.report;
+    if (caveats.length > 0)
+        report.baseCaveats = caveats;
+    // exitCodeFor is the single definition of the 0/1/2 contract. Parse errors
+    // (2) already returned above, so this is 0 or 1 -- and because the action
+    // asks the same function the tests assert on, the two cannot drift. It is
+    // asked before anything is emitted, because the line that ends the step
+    // needs an annotation slot kept free for it.
+    const failing = exitCodeFor(result) !== 0;
+    const closing = failing ? (inputs.fail ? 'error' : 'warning') : undefined;
     if (inputs.annotations) {
-        const dropped = emitAnnotations([...report.blocking, ...report.nonBlocking]);
+        const dropped = emitAnnotations(rt, annotatedIssues(report), closing, warned);
         if (dropped > 0)
             report.annotationsDropped = dropped;
     }
-    const body = renderComment(report);
-    await writeSummary(renderSummary(report));
+    const body = stampInstance(renderComment(report), instance);
+    await rt.writeSummary(renderSummary(report));
+    setOutputs(rt, report, body);
+    const code = conclude(rt, report, inputs, failing);
+    // Last, so that a comment which cannot be posted -- that is a warning -- does
+    // not take the slot just kept for the closing line.
     if (inputs.comment)
-        await postComment(body, getInput('github-token'));
-    setOutputs(report, body);
-    // exitCodeFor is the single definition of the 0/1/2 contract. Parse errors
-    // (2) already returned above, so this is 0 or 1 -- and because the action
-    // asks the same function the tests assert on, the two cannot drift.
-    if (exitCodeFor(result) === 0) {
-        info(`No localization issues across ${report.filesScanned} file(s).`);
-        return;
+        await rt.postComment(body, instance.id);
+    return code;
+}
+/** Say how the run ended, as the step's last annotation, and pick the exit code. */
+function conclude(rt, report, inputs, failing) {
+    if (!failing) {
+        rt.info(passingLine(report));
+        return 0;
     }
     const summary = failureSummary(report.blocking.length, report.shortfalls.length, inputs);
-    if (inputs.fail)
-        setFailed(summary);
-    else
-        warning(`${summary} (fail: false, not blocking)`);
+    if (inputs.fail) {
+        rt.setFailed(summary);
+        return 1;
+    }
+    rt.warning(`${summary} (fail: false, not blocking)`);
+    return 0;
 }
-/** Emit inline annotations and return how many the per-level cap discarded. */
-function emitAnnotations(issues) {
+/**
+ * The log's verdict on a run that passed.
+ *
+ * It said "No localization issues" on every pass, including a ratchet run over
+ * a backlog of errors and a run with warnings -- the log contradicting the
+ * comment and the summary beside it. A pass means nothing blocks; what it
+ * passed over is counted, as the comment counts it.
+ */
+function passingLine(report) {
+    const files = pluralise(report.filesScanned, 'file');
+    // Nothing blocks on a pass, so everything found is in here.
+    const passedOver = report.nonBlocking.length;
+    if (passedOver === 0)
+        return `No localization issues across ${files}.`;
+    if (report.mode === 'ratchet' && report.comparedToBase) {
+        const fresh = newWarningCount(report);
+        const parts = [
+            ...(report.preExisting.length > 0 ? [`${report.preExisting.length} pre-existing`] : []),
+            ...(fresh > 0 ? [pluralise(fresh, 'new warning')] : []),
+        ];
+        return `No new blocking localization issues across ${files}: ${parts.join(', ')} — see the job summary.`;
+    }
+    return `No blocking localization issues across ${files}; ${pluralise(passedOver, 'warning')} — see the job summary.`;
+}
+/**
+ * The issues worth an inline annotation: what blocks, and the warnings this
+ * change is responsible for.
+ *
+ * Not every non-blocking issue. In ratchet mode the backlog is non-blocking but
+ * keeps its error severity, and planAnnotations levels by severity -- so the
+ * backlog came out as red errors that took all ten slots ahead of the one new
+ * issue that actually failed the step, and showed up on passing runs too. The
+ * backlog has its own section in the comment and the summary; it does not
+ * need to be in the checks UI as well. With this set every error annotation is
+ * a blocking issue, and errors sort first, so what blocks always gets a slot.
+ */
+function annotatedIssues(report) {
+    return [...report.blocking, ...warningIssues(report)];
+}
+/**
+ * Emit inline annotations and return how many the per-level cap discarded.
+ *
+ * `closing` is the level of the line that will end the step: setFailed is an
+ * error annotation, the fail: false summary a warning one. GitHub keeps the
+ * first ten of each level per step and drops the rest, so ten issue
+ * annotations would push that line -- the only one saying why the step ended
+ * -- off the end. It gets the tenth slot instead, and the issue it displaces
+ * is counted as dropped so the comment and the summary still add up.
+ *
+ * `warned` is how many warnings the check raised before this -- an
+ * approximate base comparison, an unapplied threshold -- which hold slots of
+ * their own.
+ */
+function emitAnnotations(rt, issues, closing, warned) {
     const plan = planAnnotations(issues);
-    for (const annotation of plan.annotations) {
+    const room = {
+        error: DEFAULT_MAX_PER_LEVEL - (closing === 'error' ? 1 : 0),
+        warning: DEFAULT_MAX_PER_LEVEL - warned - (closing === 'warning' ? 1 : 0),
+    };
+    // The plan fills each level in order, so the first `room` of a level are
+    // exactly the ones a smaller cap would have kept.
+    const used = { error: 0, warning: 0 };
+    const annotations = plan.annotations.filter((annotation) => used[annotation.level]++ < room[annotation.level]);
+    const dropped = plan.totalDropped + plan.annotations.length - annotations.length;
+    for (const annotation of annotations) {
         const properties = {
             title: annotation.title,
             file: annotation.file,
@@ -64854,22 +74097,22 @@ function emitAnnotations(issues) {
             ...(annotation.column === undefined ? {} : { startColumn: annotation.column }),
         };
         if (annotation.level === 'error')
-            error(annotation.message, properties);
+            rt.error(annotation.message, properties);
         else
-            warning(annotation.message, properties);
+            rt.warning(annotation.message, properties);
     }
-    if (plan.totalDropped > 0)
-        info(`+ ${plan.totalDropped} more — see the job summary`);
-    return plan.totalDropped;
+    if (dropped > 0)
+        rt.info(`+ ${dropped} more — see the job summary`);
+    return dropped;
 }
-function setOutputs(report, body) {
-    setOutput('passed', String(report.passed));
-    setOutput('coverage', JSON.stringify(Object.fromEntries(Object.entries(report.result.coverage).map(([language, c]) => [language, c.percent]))));
-    setOutput('issue-count', String(report.blocking.length));
-    setOutput('warning-count', String(report.nonBlocking.length));
-    setOutput('pre-existing-count', String(report.preExisting.length));
-    setOutput('files-scanned', String(report.filesScanned));
-    setOutput('report', truncate(body, MAX_REPORT_OUTPUT));
+function setOutputs(rt, report, body) {
+    rt.setOutput('passed', String(report.passed));
+    rt.setOutput('coverage', JSON.stringify(Object.fromEntries(Object.entries(report.result.coverage).map(([language, c]) => [language, c.percent]))));
+    rt.setOutput('issue-count', String(report.blocking.length));
+    rt.setOutput('warning-count', String(report.nonBlocking.length));
+    rt.setOutput('pre-existing-count', String(report.preExisting.length));
+    rt.setOutput('files-scanned', String(report.filesScanned));
+    rt.setOutput('report', truncate(body, MAX_REPORT_OUTPUT));
 }
 function failureSummary(errors, shortfalls, inputs) {
     const parts = [];
@@ -64884,6 +74127,107 @@ function failureSummary(errors, shortfalls, inputs) {
     }
     return `${parts.join('; ')}.`;
 }
+/**
+ * End a run that never reached a verdict, and say so on every surface.
+ *
+ * Returning early used to skip the comment and the outputs, so the sticky
+ * comment kept the previous push's verdict -- "passed" on a PR whose catalog no
+ * longer parses -- and `passed` was empty, which a later step reading
+ * `passed == 'false'` takes for a pass. Nothing here can change the exit code:
+ * the run already failed, and reporting that is best effort.
+ */
+async function couldNotRun(rt, stop) {
+    rt.setFailed(stop.failure);
+    try {
+        // Without a valid instance there is no telling which comment is this
+        // job's, so none is touched; the failure above already names the input.
+        const instance = commentInstance(rt);
+        const rendered = renderCouldNotRunComment(stop.problem);
+        const body = instance ? stampInstance(rendered, instance) : rendered;
+        rt.setOutput('passed', 'false');
+        if (stop.filesScanned !== undefined)
+            rt.setOutput('files-scanned', String(stop.filesScanned));
+        rt.setOutput('report', truncate(body, MAX_REPORT_OUTPUT));
+        await rt.writeSummary(stop.summary ?? renderCouldNotRunSummary(stop.problem));
+        if (instance && commentWanted(rt))
+            await rt.postComment(body, instance.id);
+    }
+    catch (error) {
+        rt.info(`could not report the failure: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return stop.code;
+}
+/**
+ * The `comment` input, read without validating it: the input that failed
+ * validation may be this one. Only an explicit false keeps the comment off.
+ */
+function commentWanted(rt) {
+    return !['false', 'False', 'FALSE'].includes(rt.getInput('comment').trim());
+}
+function commentInstance(rt) {
+    try {
+        return readCommentInstance((name) => rt.getInput(name));
+    }
+    catch {
+        return undefined;
+    }
+}
+
+;// CONCATENATED MODULE: ./src/main.ts
+
+
+
+
+
+
+/**
+ * The entry point, and nothing else: it wires the real runner into
+ * `runAction`, which holds every decision and is tested against fakes.
+ */
+async function main_main() {
+    try {
+        process.exitCode = await runAction({
+            getInput: (name) => getInput(name),
+            info: (message) => info(message),
+            warning: (message, properties) => warning(message, properties),
+            error: (message, properties) => error(message, properties),
+            setFailed: (message) => setFailed(message),
+            setOutput: (name, value) => setOutput(name, value),
+            writeSummary,
+            postComment: (body, instance) => postComment(body, { token: getInput('github-token'), instance }),
+            lint: runLint,
+        });
+    }
+    catch (error) {
+        // runAction maps every failure it knows about to an exit code itself, so
+        // reaching here is a bug in the action, not in the code under review.
+        setFailed(error instanceof Error ? error.stack || error.message : String(error));
+    }
+}
+function runLint(inputs, hooks) {
+    const result = lint({
+        cwd: process.cwd(),
+        configPath: inputs.configPath,
+        configExplicit: inputs.configExplicit,
+        mode: inputs.mode,
+        threshold: inputs.threshold,
+        thresholdExplicit: inputs.thresholdExplicit,
+        base: detectBaseRef({
+            pullRequestBase: github_context.payload.pull_request?.base?.ref,
+            pullRequestBaseSha: github_context.payload.pull_request?.base?.sha,
+            environment: process.env.GITHUB_BASE_REF,
+            mergeGroupBase: github_context.payload.merge_group?.base_ref,
+            mergeGroupBaseSha: github_context.payload.merge_group?.base_sha,
+            pushBefore: github_context.payload.before,
+        }),
+        allowFetch: true,
+        onNotice: (message) => info(message),
+        // Through the run, which annotates every warning and puts one about the
+        // comparison on the comment and the summary as well.
+        onWarning: hooks.onWarning,
+    });
+    return result;
+}
 async function writeSummary(markdown) {
     try {
         await summary.addRaw(markdown).write();
@@ -64891,32 +74235,7 @@ async function writeSummary(markdown) {
     catch (error) {
         // No $GITHUB_STEP_SUMMARY (a local act run, say). The log still gets it.
         info(markdown);
-        core_debug(`could not write the job summary: ${error.message}`);
-    }
-}
-/** Exit 2: the tool is misconfigured, as distinct from failing translations. */
-function misconfigured(message) {
-    setFailed(message);
-    // setFailed sets exit 1; 2 is reserved for "this tool is misconfigured".
-    process.exitCode = 2;
-}
-/**
- * Every "you configured this wrong" path has to land on exit 2, including the
- * ones that fire while reading inputs, before the run even starts. Catching
- * them in one place is what keeps that promise honest.
- */
-async function main_main() {
-    try {
-        await runAction();
-    }
-    catch (error) {
-        if (error instanceof ConfigError || error instanceof BaseRefError) {
-            return misconfigured(error.message);
-        }
-        if (error instanceof CatalogParseError) {
-            return misconfigured(`${error.file}: ${error.message}`);
-        }
-        setFailed(error instanceof Error ? error.stack || error.message : String(error));
+        debug(`could not write the job summary: ${error.message}`);
     }
 }
 void main_main();
