@@ -1122,6 +1122,25 @@ describe('a substitution that is not all there', () => {
     ])
   })
 
+  it('blocks a stringsdict entry with no format string in a table with no source file', () => {
+    // Regression: with no en.lproj, the identifier key had no source string,
+    // and the check for a format key only ran against one. German passed at
+    // 100% while Foundation threw looking it up; adding en.lproj made the
+    // same German entry a blocking `missing`.
+    const { issues, coverage } = analyze(
+      assembleLegacyCatalogs([
+        { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(files(forms('%d Datei', '%d Dateien')))) },
+        { path: 'App/fr.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(format + files(forms('%d fichier', '%d fichiers')))) },
+      ]),
+      defaultConfig(),
+    )
+    expect(described(issues)).toEqual([
+      'error missing file_count de no format string for its substitutions',
+    ])
+    expect(coverage.de).toMatchObject({ translated: 0 })
+    expect(coverage.fr).toMatchObject({ translated: 1 })
+  })
+
   it('blocks a dropped substitution that a change makes, in ratchet mode', () => {
     withTempDir((dir) => {
       const strings = (de: unknown) => json({ '%lld files': { localizations: { en, de } } })

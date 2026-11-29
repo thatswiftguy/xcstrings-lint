@@ -186,7 +186,11 @@ function assessPair(
   ]
   // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
   // forms and nothing to put them in: Foundation throws when it is looked up.
-  const noFormat = direct.length === 0 && sourceRoot.length > 0
+  // That is so whatever the source says, and in a table with no source file
+  // too, where an identifier key has no source string to compare with. With
+  // no leaves at all the pair is already missing, so an empty `direct` here
+  // means substitutions and nothing else.
+  const noFormat = direct.length === 0
   const gaps = [
     ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
     ...(noFormat ? ['no format string for its substitutions'] : []),
