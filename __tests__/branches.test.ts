@@ -1107,3 +1107,94 @@ describe('the source language against the key Xcode extracted', () => {
     })
   })
 })
+
+describe('a key that is the source text', () => {
+  const formatIssues = (strings: Record<string, unknown>) =>
+    analyzeStrings(strings)
+      .issues.filter((i) => i.class === 'formatSpecifier')
+      .map((i) => `${i.key} ${i.language} ${i.message} | ${i.detail}`)
+
+  it('catches a translation that adds an argument the text does not have', () => {
+    // Regression: with no `en` block -- how Xcode writes a literal key -- no
+    // translation of it was checked; with one, the same German was an error.
+    expect(
+      formatIssues({
+        'Delete this photo?': { localizations: { de: unit('%@ löschen?') } },
+        Cancel: { localizations: { de: unit('%lld Abbrechen') } },
+        Save: { extractionState: 'extracted_with_value', localizations: { de: unit('%@ speichern') } },
+      }),
+    ).toEqual([
+      'Delete this photo? de de: found %@ at position 1, which the source does not have | source: Delete this photo?',
+      'Cancel de de: found %lld at position 1, which the source does not have | source: Cancel',
+      'Save de de: found %@ at position 1, which the source does not have | source: Save',
+    ])
+  })
+
+  it('checks each plural branch of its translation', () => {
+    expect(
+      formatIssues({
+        'Delete the photos?': {
+          localizations: { de: plural({ one: 'Das Foto löschen?', other: '%lld Fotos löschen?' }) },
+        },
+      }),
+    ).toEqual([
+      'Delete the photos? de de [plural.other]: found %lld at position 1, which the source does not have | source: Delete the photos?',
+    ])
+  })
+
+  it('stays silent for correct translations, and for a percent sign in French prose', () => {
+    expect(
+      formatIssues({
+        'Delete this photo?': { localizations: { de: unit('Foto löschen?') } },
+        'Save on everything': {
+          localizations: { fr: unit("Économisez 20 % aujourd'hui"), de: unit('Heute 20 % sparen') },
+        },
+      }),
+    ).toEqual([])
+  })
+
+  it('stays silent for a key that is an identifier', () => {
+    expect(
+      formatIssues({
+        photo_delete_confirm: { localizations: { de: unit('%@ löschen?') } },
+        payment_count: { extractionState: 'manual', localizations: { de: unit('%lld Zahlungen') } },
+      }),
+    ).toEqual([])
+  })
+
+  it('leaves a legacy key with no source string to the orphan check', () => {
+    const { issues } = analyze(
+      assembleLegacyCatalogs([
+        { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"title" = "Title";\n') },
+        {
+          path: 'App/de.lproj/L.strings',
+          buffer: Buffer.from('"title" = "Titel";\n"Delete this photo?" = "%@ löschen?";\n'),
+        },
+      ]),
+      defaultConfig(),
+    )
+    expect(issues.map((i) => i.class)).toEqual(['orphanKey'])
+  })
+
+  it('counts a translation that was already wrong as old news in ratchet mode', () => {
+    withTempDir((dir) => {
+      const strings = (extra: Record<string, unknown>) =>
+        json({ 'Delete this photo?': { localizations: { de: unit('%@ löschen?') } }, ...extra })
+      branchRepo(
+        dir,
+        { 'App/L.xcstrings': strings({}) },
+        { 'App/L.xcstrings': strings({ Done: { localizations: { de: unit('Fertig') } } }) },
+      )
+      const result = lint({
+        cwd: dir,
+        configPath: '.xcstrings-lint.yml',
+        config: defaultConfig(),
+        baseRef: 'main',
+        mode: 'ratchet',
+      })
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => i.class)).toEqual(['formatSpecifier'])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})

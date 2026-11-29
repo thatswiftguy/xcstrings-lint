@@ -5,6 +5,7 @@ import {
   STATE_PRECEDENCE,
   type Catalog,
   type CatalogEntry,
+  type CatalogFormat,
   type LanguageCode,
   type Leaf,
   type Localization,
@@ -118,7 +119,7 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
   for (const entry of catalog.entries) {
     if (!entry.shouldTranslate || ignoresKey(entry.key)) continue
 
-    const source = sourceReference(entry, sourceLanguage)
+    const source = sourceReference(entry, sourceLanguage, catalog.format)
     const sourceEmpty = localizationLeaves(entry, sourceLanguage).find(
       (leaf) => leaf.unit.value === '',
     )
@@ -524,11 +525,12 @@ export function specifierReferenceFor(
  * in that case and wrong for semantic keys like `payment_cvv_hint`, where the
  * key is an identifier -- comparing specifiers against it would invent a
  * mismatch for every translation that legitimately interpolates a value. So we
- * only trust the key when it actually looks like a format string.
+ * only trust the key when it is a format string or plainly text.
  */
 export function sourceReference(
   entry: CatalogEntry,
   sourceLanguage: LanguageCode,
+  format?: CatalogFormat,
 ): SourceReference {
   const localization = entry.localizations[sourceLanguage]
   if (localization) {
@@ -546,8 +548,12 @@ export function sourceReference(
   }
 
   // Read the way the format check reads a string: `Up to 50% off` is prose,
-  // not a source with a `% o` in it.
-  if (isFormatString(entry.key)) {
+  // not a source with a `% o` in it. And a key that is the source text
+  // itself -- `Text("Delete this photo?")` -- is a source with no arguments:
+  // a translation that adds a %@ to it shows "%@ löschen?". Not trusting it
+  // left every translation of every such key unchecked.
+  const text = format === 'xcstrings' && !keyIsAnIdentifier(entry, format)
+  if (text || isFormatString(entry.key)) {
     return {
       leaves: [{ path: [], unit: { state: 'translated', value: entry.key }, loc: entry.loc }],
       substitutions: undefined,
@@ -558,3 +564,44 @@ export function sourceReference(
 
   return { leaves: [], substitutions: undefined, reliable: false, explicit: false }
 }
+
+/**
+ * Whether the key is an identifier rather than the source string itself.
+ *
+ * The orphan-key check and the source reference both go by this, so they
+ * never disagree about which keys are text.
+ *
+ * `payment_cvv_hint` is an identifier and needs an English string somewhere.
+ * `"You have %lld unread"` is the English string, and asking for another copy
+ * of it would be nonsense.
+ *
+ * Xcode's extraction state says most of it. With none, Xcode pulled the key
+ * out of code -- `Text("Cancel")` -- so the key is the text unless it is
+ * unmistakably an identifier: `Cancel`, `Done` and `Settings…` are words,
+ * and treating every key without a space as an identifier flagged each
+ * one-word button in a catalog, and pushed real warnings out of the ten
+ * annotations GitHub shows. `manual` and `migrated` keys are looked up by
+ * name, so any key without a space is one. `extracted_with_value` keys
+ * carry their own text, and `stale` ones are reported as stale.
+ */
+export function keyIsAnIdentifier(entry: CatalogEntry, format: CatalogFormat): boolean {
+  if (format !== 'xcstrings') return true
+  if (/\s/.test(entry.key)) return false
+  // A key that is a format string is the text.
+  if (isFormatString(entry.key)) return false
+  switch (entry.extractionState) {
+    case 'manual':
+    case 'migrated':
+      return true
+    case undefined:
+      return IDENTIFIER.test(entry.key)
+    default:
+      return false
+  }
+}
+
+/**
+ * `profile_title`, `settings.title`, `welcomeMessage`. Not `Wi-Fi`, `macOS`,
+ * `iPhone` or `Done.`, which are text.
+ */
+const IDENTIFIER = /^(?:[A-Za-z0-9]+(?:[._][A-Za-z0-9]+)+|[a-z]{2,}(?:[A-Z][a-z0-9]+)+)$/

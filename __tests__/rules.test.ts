@@ -274,9 +274,19 @@ describe('orphan keys', () => {
 })
 
 describe('a key that only looks like a format string', () => {
-  it('is not a source to compare translations with', () => {
-    const catalog = xcstrings({ 'Up to 50% off': { localizations: { de: unit('Bis zu %@ Rabatt') } } })
+  it('is read as the text it is, not as a source with a `% o` in it', () => {
+    const catalog = xcstrings({ 'Up to 50% off': { localizations: { de: unit('Bis zu 50 % Rabatt') } } })
     expect(classesOf([catalog])).not.toContain('formatSpecifier')
+  })
+
+  it('still catches a translation that adds an argument to it', () => {
+    // The key is the English text, which has no arguments; German "%@" is
+    // either shown as typed or reads one that was never passed.
+    const catalog = xcstrings({ 'Up to 50% off': { localizations: { de: unit('Bis zu %@ Rabatt') } } })
+    const format = issuesOf([catalog]).filter((i) => i.class === 'formatSpecifier')
+    expect(format.map((i) => i.message)).toEqual([
+      'de: found %@ at position 1, which the source does not have',
+    ])
   })
 })
 
