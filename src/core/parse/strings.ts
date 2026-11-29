@@ -997,8 +997,12 @@ export function assembleLegacyCatalogs(
           // One this reader got nothing out of -- a rule type it does not know
           // -- must not throw a working flat translation away, though.
           const { unit, variations, substitutions } = entry.localization
+          const flat = table.keys.get(entry.key)?.get(info.language)
           const empty = !unit && !variations && !substitutions
-          if (empty && table.keys.get(entry.key)?.has(info.language)) continue
+          if (empty && flat) continue
+          // The flat string is still what a device its device rule does not
+          // list shows.
+          if (flat?.unit && flat.loc.file !== entry.loc.file) entry.localization.flatFallback = true
           record(entry.key, entry.localization, entry.loc)
         }
       }

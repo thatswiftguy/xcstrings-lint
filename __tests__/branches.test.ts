@@ -238,6 +238,75 @@ describe('plural branches a language does not use', () => {
       expect(described(plain.issues)).toEqual(['error missing greeting de missing device.other'])
     })
 
+    describe('in a legacy table', () => {
+      // xcstringstool compiles a catalog's device.other into the .strings
+      // file and leaves `other` out of the stringsdict's device rule
+      // ("Fallback value must be written to .strings file"). Foundation shows
+      // that flat string on a device the rule does not list: "Tippen" on a
+      // Mac. Regression: blocked as "missing device.other", at 0%.
+      const plist = (key: string, body: string) =>
+        `<?xml version="1.0"?><plist version="1.0"><dict><key>${key}</key><dict>${body}</dict></dict></plist>`
+      const rule = (branches: string) =>
+        `<key>NSStringDeviceSpecificRuleType</key><dict>${branches}</dict>`
+      const files = (one: string, other: string) =>
+        '<key>NSStringLocalizedFormatKey</key><string>%1$#@files@</string>' +
+        '<key>files</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+        '<key>NSStringFormatValueTypeKey</key><string>lld</string>' +
+        `<key>one</key><string>${one}</string><key>other</key><string>${other}</string></dict>`
+      const table = (files: Record<string, string>) =>
+        analyze(
+          assembleLegacyCatalogs(
+            Object.entries(files).map(([path, text]) => ({ path: `App/${path}`, buffer: Buffer.from(text) })),
+          ),
+          defaultConfig(),
+        )
+
+      it('takes the .strings value for the device rule’s other', () => {
+        const tap = (strings: boolean) =>
+          table({
+            ...(strings ? { 'de.lproj/L.strings': '"Tap" = "Tippen";\n' } : {}),
+            'de.lproj/L.stringsdict': plist(
+              'Tap',
+              rule('<key>iphone</key><string>Tippen</string><key>mac</key><string>Klicken</string>'),
+            ),
+            'en.lproj/L.strings': '"Tap" = "Tap";\n',
+          })
+        const complete = tap(true)
+        expect(complete.issues).toEqual([])
+        expect(complete.coverage.de).toMatchObject({ translated: 1 })
+        // Without it, Foundation finds no German string on an iPad.
+        expect(described(tap(false).issues)).toEqual(['error missing Tap de missing device.other'])
+      })
+
+      it('takes it for the other of a source that varies by device', () => {
+        const tap = (strings: boolean) =>
+          described(
+            table({
+              ...(strings ? { 'de.lproj/L.strings': '"Tap" = "Klicken";\n' } : {}),
+              'de.lproj/L.stringsdict': plist('Tap', rule('<key>iphone</key><string>Tippen</string>')),
+              'en.lproj/L.stringsdict': plist(
+                'Tap',
+                rule('<key>iphone</key><string>Tap</string><key>other</key><string>Click</string>'),
+              ),
+            }).issues,
+          )
+        expect(tap(true)).toEqual([])
+        expect(tap(false)).toEqual(['error missing Tap de missing device.other'])
+      })
+
+      it('takes it beside a branch that uses a substitution', () => {
+        const strings = table({
+          'de.lproj/L.strings': '"%lld files" = "%lld Dateien";\n',
+          'de.lproj/L.stringsdict': plist(
+            '%lld files',
+            rule(`<key>iphone</key><dict>${files('%1$lld Datei', '%1$lld Dateien')}</dict>`),
+          ),
+          'en.lproj/L.stringsdict': plist('%lld files', files('%1$lld file', '%1$lld files')),
+        })
+        expect(strings.issues).toEqual([])
+      })
+    })
+
     it('blocks an other branch that varies further, which xcstringstool refuses', () => {
       const refused = 'device.other cannot vary further (xcstringstool refuses the catalog)'
       expect(check({ de: devices({ iphone: de, other: de }) }).issues).toEqual([

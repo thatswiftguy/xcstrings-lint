@@ -97,6 +97,13 @@ export interface Substitution extends ValueNode {
 
 export interface Localization extends ValueNode {
   substitutions?: Record<string, Substitution>
+  /**
+   * Legacy tables only: the language's `.strings` file declares the key
+   * beside this `.stringsdict` entry. Foundation shows that flat string on a
+   * device the entry's device rule does not list, so it is the rule's
+   * `other` -- where xcstringstool compiles a catalog's `device.other` to.
+   */
+  flatFallback?: boolean
 }
 
 export interface CatalogEntry {

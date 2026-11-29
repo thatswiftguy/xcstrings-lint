@@ -186,7 +186,13 @@ function assessPair(
     ? absentBranches(sourceRoot, counted.paths, counted.node, language).map(
         (label) => `${counted.name} / ${label}`,
       )
-    : absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language)
+    : absentBranches(
+        sourceRoot,
+        direct.map((leaf) => leaf.path),
+        localization,
+        language,
+        localization.flatFallback === true,
+      )
   // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
   // forms and nothing to put them in: Foundation throws when it is looked up.
   // That is so whatever the source says, and in a table with no source file
@@ -394,12 +400,17 @@ function referencedPositions(
  * Foundation falls back to and shows "(null)" without. And a language whose
  * only category is `other` may not vary by plural at all: its plain string
  * is its `other` form.
+ *
+ * `fallback`: a legacy table's `.strings` file has the key too, which is what
+ * a device the stringsdict's device rule does not list shows -- a plain
+ * `device.other`, and no plural.
  */
 function absentBranches(
   sourceLeaves: Leaf[],
   targetPaths: VariationStep[][],
   target: ValueNode | undefined,
   language: LanguageCode,
+  fallback = false,
 ): string[] {
   const { categories, known } = requiredPluralCategories(language)
   const uses = (category: string): boolean =>
@@ -430,7 +441,9 @@ function absentBranches(
 
   const absent = new Set<string>()
   for (const path of wanted) {
-    if (onDevice(path) && !has(present, path)) absent.add(shapeLabel(path))
+    if (!onDevice(path) || has(present, path)) continue
+    const label = shapeLabel(path)
+    if (!(fallback && label === 'device.other')) absent.add(label)
   }
   // A device group the translation adds to a source that has none: a device
   // it does not list shows its `other` branch, and with none Foundation
@@ -443,7 +456,7 @@ function absentBranches(
       if (group.kind !== 'device' || Object.hasOwn(group.branches, 'other')) continue
       if (DEVICE_CLASSES.every((device) => Object.hasOwn(group.branches, device))) continue
       const shapes = [...new Set(wanted.map(shapeLabel))]
-      if (shapes.length === 0) absent.add('device.other')
+      if (shapes.length === 0 && !fallback) absent.add('device.other')
       for (const shape of shapes) absent.add(`device.other / ${shape}`)
     }
   }
