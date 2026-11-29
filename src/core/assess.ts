@@ -48,9 +48,10 @@ export interface PairAssessment {
   loc: SourceLocation
   /**
    * Every class the pair qualifies for, in precedence order, one each. The
-   * state rule reports the first one the config has switched on: picking the
-   * winner here, blind to the config, let `empty: off` hide a `new` string
-   * the user had asked to fail on.
+   * state rule reports the most severe one the config has switched on, the
+   * first of those in precedence: picking the winner here, blind to the
+   * config, let `empty: off` -- or `empty` at warn -- hide a `new` string the
+   * user had asked to fail on.
    */
   stateCandidates: StateCandidate[]
   /** Whether this pair counts toward coverage. `needs_review` still does. */
@@ -179,13 +180,26 @@ function assessPair(
   // The branches it does have are still read: with `missing` switched off,
   // one of them marked new is what there is to report.
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
+  const counted = pluralThroughSubstitution(sourceRoot, localization, direct, substitutionSources)
+  const rootAbsent = counted
+    ? absentBranches(sourceRoot, counted.paths, counted.node, language).map(
+        (label) => `${counted.name} / ${label}`,
+      )
+    : absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language)
+  // One set: a plural short of `other` is short of it whichever way it is read.
   const absent = [
-    ...absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language),
-    ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+    ...new Set([
+      ...rootAbsent,
+      ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+    ]),
   ]
   // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
   // forms and nothing to put them in: Foundation throws when it is looked up.
-  const noFormat = direct.length === 0 && sourceRoot.length > 0
+  // That is so whatever the source says, and in a table with no source file
+  // too, where an identifier key has no source string to compare with. With
+  // no leaves at all the pair is already missing, so an empty `direct` here
+  // means substitutions and nothing else.
+  const noFormat = direct.length === 0
   const gaps = [
     ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
     ...(noFormat ? ['no format string for its substitutions'] : []),
@@ -308,6 +322,13 @@ function referencedPositions(leaves: Leaf[]): Map<string, number> {
  * complete. Width steps are left out of the comparison; every leaf under them
  * is still checked for its state and its specifiers.
  *
+ * A translation may also vary by device where the source does not: the
+ * runtime picks its device branch, then the plural form in it. A source
+ * branch with no device step is then wanted under each of the translation's
+ * device branches. Comparing whole paths made a complete German
+ * `device.iphone / plural.one` "missing plural.one". Device branches the
+ * source does have are still matched exactly.
+ *
  * Two things hold whatever the language. A plural group needs `other`, which
  * Foundation falls back to and shows "(null)" without. And a language whose
  * only category is `other` may not vary by plural at all: its plain string
@@ -324,17 +345,38 @@ function absentBranches(
     category === 'other' || !known || (categories as readonly string[]).includes(category)
   const onlyOther = known && categories.length === 1
 
-  const present = new Set(targetPaths.map(shapeLabel))
-  const has = (path: VariationStep[]): boolean =>
+  const has = (present: ReadonlySet<string>, path: VariationStep[]): boolean =>
     present.has(shapeLabel(path)) ||
     (onlyOther &&
       present.has(shapeLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))))
+  const present = new Set(targetPaths.map(shapeLabel))
+  // The target's shapes under each of its device branches, by those branches'
+  // label; '' when it does not vary by device.
+  const byDevice = new Map<string, Set<string>>()
+  for (const path of targetPaths) {
+    const device = leafPathLabel(path.filter((step) => step.kind === 'device'))
+    const shapes = byDevice.get(device) ?? new Set<string>()
+    shapes.add(shapeLabel(path.filter((step) => step.kind !== 'device')))
+    byDevice.set(device, shapes)
+  }
+  if (byDevice.size === 0) byDevice.set('', new Set())
+
+  const wanted = sourceLeaves
+    .map(({ path }) => path)
+    .filter((path) => shapeLabel(path) !== '')
+    .filter((path) => !path.some((step) => step.kind === 'plural' && !uses(step.branch)))
+  const onDevice = (path: VariationStep[]): boolean => path.some((step) => step.kind === 'device')
 
   const absent = new Set<string>()
-  for (const { path } of sourceLeaves) {
-    if (shapeLabel(path) === '') continue
-    if (path.some((step) => step.kind === 'plural' && !uses(step.branch))) continue
-    if (!has(path)) absent.add(shapeLabel(path))
+  for (const path of wanted) {
+    if (onDevice(path) && !has(present, path)) absent.add(shapeLabel(path))
+  }
+  for (const [device, shapes] of byDevice) {
+    for (const path of wanted) {
+      if (onDevice(path) || has(shapes, path)) continue
+      const label = shapeLabel(path)
+      absent.add(device === '' ? label : `${device} / ${label}`)
+    }
   }
   for (const found of findVariationGroups(target, 'plural')) {
     if ('other' in found.group.branches) continue
@@ -353,7 +395,17 @@ function absentBranches(
  * warning -- with no warning at all in a language we have no plural data for.
  *
  * A translation whose format string does not use the substitution at all said
- * it another way; that is a plain string, as far as this goes.
+ * it another way; that is a plain string, as far as this goes -- unless it
+ * varies by plural itself where the substitution is the only number the
+ * source reads. Then its own plural is the substitution's, and its own
+ * branches are held to the substitution's: German `variations.plural` for an
+ * English `%#@files@` compiles and prints "1 Datei" and "5 Dateien", and was
+ * "missing files / plural.one, files / plural.other".
+ *
+ * A substitution the translation uses and the source does not -- under a
+ * plain source string, or in a table with no source file -- has no source
+ * branches to be held to, but its plural still needs `other`, as one on the
+ * localization does.
  */
 function absentSubstitutionBranches(
   source: SourceReference,
@@ -364,24 +416,90 @@ function absentSubstitutionBranches(
 ): string[] {
   const translating = new Map<string, string>()
   for (const [target, from] of substitutionSources) translating.set(from, target)
-  const referenced = new Set(
-    referencedSubstitutions(direct, localization.substitutions).map(({ name }) => name),
-  )
+  const references = referencedSubstitutions(direct, localization.substitutions)
+  const referenced = new Set(references.map(({ name }) => name))
 
   const absent: string[] = []
+  const checked = new Set<string>()
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
   for (const { name: from } of referencedSubstitutions(sourceRoot, source.substitutions)) {
     const name = translating.get(from)
     // Referenced but not defined: reported as such, not branch by branch.
     if (name === undefined && referenced.has(from)) continue
+    if (name !== undefined) checked.add(name)
+    const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from)
+    if (name === undefined && soleCount(sourceRoot) === from && variesByPlural(direct)) {
+      const paths = direct.map((leaf) => leaf.path)
+      absent.push(...absentBranches(sourceLeaves, paths, localization, language))
+      continue
+    }
     const node = name === undefined ? undefined : localization.substitutions?.[name]
     const paths = node ? collectLeaves(node).map((leaf) => leaf.path) : [[]]
-    const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from)
     for (const label of absentBranches(sourceLeaves, paths, node, language)) {
       absent.push(`${name ?? from} / ${label}`)
     }
   }
+
+  // Only the ones the format string uses: a substitution nothing references
+  // is never shown, so its forms cannot be missing from anything.
+  for (const { name, defined } of references) {
+    if (!defined || checked.has(name)) continue
+    const node = localization.substitutions?.[name]
+    for (const label of absentBranches([], [], node, language)) absent.push(`${name} / ${label}`)
+  }
   return absent
+}
+
+/**
+ * The substitution a translation says a source plural through: German
+ * `%#@files@` with `one` and `other` for an English `variations.plural`. It
+ * is held to the source's plural branches in place of its own format string,
+ * which was "missing plural.one, plural.other" -- though it compiles and
+ * prints "1 Datei" and "5 Dateien". The mirror image of the translation
+ * that varies by plural where the source uses a substitution.
+ */
+function pluralThroughSubstitution(
+  sourceRoot: Leaf[],
+  localization: Localization,
+  direct: Leaf[],
+  substitutionSources: ReadonlyMap<string, string>,
+): { name: string; node: Substitution; paths: VariationStep[][] } | undefined {
+  if (!variesByPlural(sourceRoot)) return undefined
+  const name = soleCount(direct)
+  // One the source has too is checked against the source's own.
+  if (name === undefined || substitutionSources.has(name)) return undefined
+  const table = localization.substitutions ?? {}
+  const node = Object.hasOwn(table, name) ? table[name] : undefined
+  const paths = collectLeaves(node).map((leaf) => leaf.path)
+  // With nothing in it, it names no substitution, and is reported as that.
+  return node && paths.length > 0 ? { name, node, paths } : undefined
+}
+
+/**
+ * The substitution a string is a plural through, when it is the only number
+ * the string reads: `%#@files@`, `Found %#@files@` or
+ * `%1$@ uploaded %2$#@photos@`, never `%1$lld of %2$#@files@`. A plural on a
+ * localization varies by the one number its string reads -- xcstringstool
+ * infers it, and with two numbers refuses to guess -- so for these the
+ * substitution and a plural on the localization say the same thing.
+ */
+function soleCount(root: Leaf[]): string | undefined {
+  const [only, ...rest] = root
+  if (!only || rest.length > 0 || only.path.length > 0) return undefined
+  let name: string | undefined
+  for (const specifier of parseFormatSpecifiers(only.unit.value)) {
+    if (specifier.kind === 'substitution' && name === undefined) {
+      name = specifier.substitutionName
+      continue
+    }
+    const text = specifier.typeClass === 'object' || specifier.typeClass === 'string'
+    if (specifier.kind !== 'conversion' || !text || specifier.consumesExtraArgs) return undefined
+  }
+  return name
+}
+
+function variesByPlural(leaves: Leaf[]): boolean {
+  return leaves.some((leaf) => leaf.path.some((step) => step.kind === 'plural'))
 }
 
 /**

@@ -171,6 +171,44 @@ describe('plural branches a language does not use', () => {
     ])
   })
 
+  describe('under a device variation only the translation has', () => {
+    const devices = (iphone: unknown, other: unknown) => ({ variations: { device: { iphone, other } } })
+    const check = (localizations: Record<string, unknown>) => {
+      const result = analyzeStrings({ '%lld messages': { localizations: { en, ...localizations } } })
+      return { issues: described(result.issues), coverage: result.coverage }
+    }
+
+    it('accepts each device branch saying the source’s plural', () => {
+      // Regression: every target path carried a device step the source's
+      // `plural.one` did not, so a complete German string was "missing
+      // plural.one, plural.other" and counted untranslated.
+      const de = plural({ one: '%lld Nachricht', other: '%lld Nachrichten' })
+      const ja = plural({ other: '%lld件のメッセージ' })
+      const { issues, coverage } = check({ de: devices(de, de), ja: devices(ja, ja) })
+      expect(issues).toEqual([])
+      expect(coverage.de).toMatchObject({ translated: 1 })
+      expect(coverage.ja).toMatchObject({ translated: 1 })
+    })
+
+    it('reports the device branch that is short, and only it', () => {
+      const { issues } = check({
+        de: devices(
+          plural({ one: '%lld Nachricht' }),
+          plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
+        ),
+      })
+      expect(issues).toEqual(['error missing %lld messages de missing device.iphone / plural.other'])
+    })
+
+    it('still wants each device branch to vary by plural where the source does', () => {
+      const { issues } = check({ de: devices(unit('%lld Nachrichten'), unit('%lld Nachrichten')) })
+      expect(issues).toEqual([
+        'error missing %lld messages de missing device.iphone / plural.one, device.iphone / plural.other, ' +
+          'device.other / plural.one, device.other / plural.other',
+      ])
+    })
+  })
+
   it('no longer reports the Japanese plurals in the fixtures as missing', () => {
     for (const [name, key] of [
       ['plurals.xcstrings', 'message.count'],
@@ -1061,6 +1099,48 @@ describe('a substitution that is not all there', () => {
     }
   })
 
+  it('blocks a substitution without other that only the translation uses', () => {
+    // Regression: the check ran only for substitutions the source's format
+    // string uses. Under a plain English source, German shipped "(null)" for
+    // 5 files at 100%, with a plural-coverage warning -- and a language with
+    // no plural data had nothing at all.
+    for (const en of [undefined, unit('%lld files')]) {
+      const result = analyzeStrings({
+        '%lld files': {
+          localizations: {
+            ...(en ? { en } : {}),
+            de: withFiles('%#@files@', { forms: { one: '%arg Datei' } }),
+            xx: withFiles('%#@files@', { forms: { one: '%arg xx' } }),
+            fr: withFiles('%#@files@', { forms: { one: '%arg fichier', other: '%arg fichiers' } }),
+          },
+        },
+      })
+      expect(described(result.issues)).toEqual([
+        'error missing %lld files de missing files / plural.other',
+        'error missing %lld files xx missing files / plural.other',
+      ])
+      expect(result.coverage.de).toMatchObject({ translated: 0 })
+      expect(result.coverage.fr).toMatchObject({ translated: 1 })
+    }
+  })
+
+  it('leaves alone a substitution the translation defines and does not use', () => {
+    const { issues } = analyzeStrings({
+      '%lld files': {
+        localizations: {
+          en: unit('%lld files'),
+          de: {
+            ...unit('%lld Dateien'),
+            substitutions: {
+              files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one: '%arg Datei' }) },
+            },
+          },
+        },
+      },
+    })
+    expect(described(issues)).toEqual([])
+  })
+
   it('blocks a German substitution without the one form the source has', () => {
     const { issues } = check({ de: withFiles('%#@files@', { forms: { other: '%arg Dateien' } }) })
     expect(issues).toEqual(['error missing %lld files de missing files / plural.one'])
@@ -1184,6 +1264,95 @@ describe('a substitution that is not all there', () => {
     expect(described(result.issues)).toEqual([
       'error missing %@ uploaded %lld photos de missing photos / plural.one, photos / plural.other',
     ])
+  })
+
+  describe('a plural said with the substitution on one side and without it on the other', () => {
+    // xcstringstool compiles each language on its own, and a plural on the
+    // localization varies by the one number its string reads: German
+    // `variations.plural` against an English `%#@files@` prints "1 Datei" and
+    // "5 Dateien", and so does the mirror image.
+    const de = plural({ one: '%lld Datei', other: '%lld Dateien' })
+
+    it('accepts a translation that varies by plural itself', () => {
+      // Regression: German was held to `[[]]`, a plain string, and was
+      // "missing files / plural.one, files / plural.other" at 0% coverage.
+      const { issues, coverage } = check({
+        de,
+        fr: plural({ one: '%lld fichier', other: '%lld fichiers' }),
+        ru: plural({
+          one: '%lld файл',
+          few: '%lld файла',
+          many: '%lld файлов',
+          other: '%lld файла',
+        }),
+      })
+      expect(issues).toEqual([])
+      for (const language of ['de', 'fr', 'ru']) {
+        expect(coverage[language]).toMatchObject({ translated: 1 })
+      }
+    })
+
+    it('accepts it where the source says more around the one number', () => {
+      for (const [key, root, argNum, translation] of [
+        [
+          'Found %lld files',
+          'Found %#@files@',
+          1,
+          plural({ one: '%lld Datei gefunden', other: '%lld Dateien gefunden' }),
+        ],
+        [
+          '%@ uploaded %lld photos',
+          '%1$@ uploaded %2$#@files@',
+          2,
+          plural({ one: '%1$@ hat %2$lld Foto hochgeladen', other: '%1$@ hat %2$lld Fotos hochgeladen' }),
+        ],
+      ] as const) {
+        const source = withFiles(root, { argNum, forms: { one: '%arg file', other: '%arg files' } })
+        const { issues } = analyzeStrings({ [key]: { localizations: { en: source, de: translation } } })
+        expect(described(issues)).toEqual([])
+      }
+    })
+
+    it('still wants the forms its language uses, and other', () => {
+      expect(check({ de: plural({ other: '%lld Dateien' }) }).issues).toEqual([
+        'error missing %lld files de missing plural.one',
+      ])
+      expect(check({ de: plural({ one: '%lld Datei' }) }).issues).toEqual([
+        'error missing %lld files de missing plural.other',
+      ])
+    })
+
+    it('does not guess which of two numbers a plural varies by', () => {
+      // xcstringstool cannot infer it either, and asks for a substitution.
+      const source = withFiles('%1$lld of %2$#@files@', {
+        argNum: 2,
+        forms: { one: '%arg file', other: '%arg files' },
+      })
+      const translation = plural({ one: '%1$lld von %2$lld Datei', other: '%1$lld von %2$lld Dateien' })
+      const { issues } = analyzeStrings({
+        '%lld of %lld files': { localizations: { en: source, de: translation } },
+      })
+      expect(described(issues)).toEqual([
+        'error missing %lld of %lld files de missing files / plural.one, files / plural.other',
+      ])
+    })
+
+    it('accepts a substitution in a translation of a plural the source varies by itself', () => {
+      // The mirror image, which main blocked too.
+      const en = plural({ one: '%lld file', other: '%lld files' })
+      const files = (forms: Forms) => withFiles('%#@files@', { forms })
+      const result = analyzeStrings({
+        '%lld files': {
+          localizations: {
+            en,
+            de: files({ one: '%arg Datei', other: '%arg Dateien' }),
+            fr: files({ other: '%arg fichiers' }),
+          },
+        },
+      })
+      expect(described(result.issues)).toEqual(['error missing %lld files fr missing files / plural.one'])
+      expect(result.coverage.de).toMatchObject({ translated: 1 })
+    })
   })
 
   it('blocks a substitution that reads another argument than the source’s', () => {
@@ -1316,6 +1485,51 @@ describe('a substitution that is not all there', () => {
       ],
     ])
     expect(issues(de('eine Datei', '%lld Dateien'))).toEqual([])
+  })
+
+  it('blocks a stringsdict entry with no format string in a table with no source file', () => {
+    // Regression: with no en.lproj, the identifier key had no source string,
+    // and the check for a format key only ran against one. German passed at
+    // 100% while Foundation threw looking it up; adding en.lproj made the
+    // same German entry a blocking `missing`.
+    const { issues, coverage } = analyze(
+      assembleLegacyCatalogs([
+        {
+          path: 'App/de.lproj/L.stringsdict',
+          buffer: Buffer.from(stringsdict(files(forms('%d Datei', '%d Dateien')))),
+        },
+        {
+          path: 'App/fr.lproj/L.stringsdict',
+          buffer: Buffer.from(stringsdict(format + files(forms('%d fichier', '%d fichiers')))),
+        },
+      ]),
+      defaultConfig(),
+    )
+    expect(described(issues)).toEqual([
+      'error missing file_count de no format string for its substitutions',
+    ])
+    expect(coverage.de).toMatchObject({ translated: 0 })
+    expect(coverage.fr).toMatchObject({ translated: 1 })
+  })
+
+  it('blocks a stringsdict variable without other where the source has no plural', () => {
+    // Regression: a flat English string, or no English file at all, left
+    // the German variable unchecked, at 100%.
+    const de = {
+      path: 'App/de.lproj/L.stringsdict',
+      buffer: Buffer.from(stringsdict(format + files('<key>one</key><string>%d Datei</string>'))),
+    }
+    const fr = {
+      path: 'App/fr.lproj/L.stringsdict',
+      buffer: Buffer.from(stringsdict(format + files(forms('%d fichier', '%d fichiers')))),
+    }
+    const flat = { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"file_count" = "%d files";\n') }
+    for (const table of [[flat, de, fr], [de, fr]]) {
+      const { issues, coverage } = analyze(assembleLegacyCatalogs(table), defaultConfig())
+      expect(described(issues)).toEqual(['error missing file_count de missing files / plural.other'])
+      expect(coverage.de).toMatchObject({ translated: 0 })
+      expect(coverage.fr).toMatchObject({ translated: 1 })
+    }
   })
 
   it('blocks a dropped substitution that a change makes, in ratchet mode', () => {
