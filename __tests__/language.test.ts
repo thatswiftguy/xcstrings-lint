@@ -716,3 +716,103 @@ describe('an empty source string', () => {
     })
   })
 })
+
+describe('which state a pair is reported in', () => {
+  const plural = (branches: Record<string, [state: string, value: string]>) => ({
+    variations: {
+      plural: Object.fromEntries(
+        Object.entries(branches).map(([category, [state, value]]) => [category, unit(state, value)]),
+      ),
+    },
+  })
+  const strings = {
+    'Hello world': { localizations: { en: unit('translated', 'Hello world'), de: unit('new', '') } },
+    '%lld items': {
+      localizations: {
+        en: plural({ one: ['translated', '%lld item'], other: ['translated', '%lld items'] }),
+        de: plural({ one: ['translated', ''], other: ['new', '%lld Dinge'] }),
+      },
+    },
+    '%lld files': {
+      localizations: {
+        en: plural({ one: ['translated', '%lld file'], other: ['translated', '%lld files'] }),
+        de: plural({ other: ['new', '%lld Dateien'] }),
+      },
+    },
+    '%lld songs': {
+      localizations: {
+        en: plural({ one: ['translated', '%lld song'], other: ['translated', '%lld songs'] }),
+        de: plural({ one: ['new', '%lld Lied'], other: ['needs_review', '%lld Lieder'] }),
+      },
+    },
+    Bye: translated('en', 'de'),
+  }
+  const reported = (yaml: string) => {
+    const result = analyze([parseXcstrings('App/L.xcstrings', catalog(strings))], parseConfig(yaml))
+    return {
+      issues: result.issues
+        .filter((i) => i.language === 'de' && i.class !== 'pluralCoverage')
+        .map((i) => `${i.severity} ${i.class} ${i.key}${i.detail ? ` ${i.detail}` : ''}`)
+        .sort(),
+      coverage: result.coverage.de,
+    }
+  }
+
+  it('reports the class the config asks about when a higher one is off', () => {
+    // Regression: `empty` won the pair, was off, and the `new` the user had
+    // asked to fail on was never reported -- while coverage still counted
+    // the strings as untranslated.
+    const { issues, coverage } = reported('failOn: [missing, new]\nwarnOn: [needsReview, stale]')
+    expect(issues).toEqual([
+      'error missing %lld files missing plural.one',
+      'error new %lld items plural.other',
+      'error new %lld songs plural.one',
+      'error new Hello world',
+    ])
+    expect(coverage).toMatchObject({ translatable: 5, translated: 1 })
+  })
+
+  it('reports a branch marked new when a missing branch is not asked about', () => {
+    expect(reported('failOn: [empty, new]\nwarnOn: []').issues).toContain(
+      'error new %lld files plural.other',
+    )
+  })
+
+  it('reports needs_review when new is off', () => {
+    expect(reported('failOn: [missing, empty]\nwarnOn: [needsReview]').issues).toContain(
+      'warn needsReview %lld songs plural.other',
+    )
+  })
+
+  it('still reports a pair once, as the most important class switched on', () => {
+    const { issues } = reported('')
+    expect(issues).toEqual([
+      'error empty %lld items plural.one',
+      'error empty Hello world',
+      'error missing %lld files missing plural.one',
+      'error new %lld songs plural.one',
+    ])
+  })
+
+  it('counts coverage the same with every class off', () => {
+    const { issues, coverage } = reported('failOn: []\nwarnOn: []')
+    expect(issues).toEqual([])
+    expect(coverage).toMatchObject({ translatable: 5, translated: 1 })
+  })
+
+  it('blocks a change that adds a new, empty string with empty switched off, in ratchet mode', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, {
+        'App/L.xcstrings': catalog({ Hello: { localizations: { en: unit('translated', 'Hello'), de: unit('translated', 'Hallo') } } }),
+      })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, {
+        'App/L.xcstrings': catalog({ Hello: { localizations: { en: unit('translated', 'Hello'), de: unit('new', '') } } }),
+      })
+      const result = run(dir, 'failOn: [missing, new]', { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.newIssues.map((i) => `${i.class} ${i.key}`)).toEqual(['new Hello'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+})

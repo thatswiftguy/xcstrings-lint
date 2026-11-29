@@ -14,7 +14,7 @@ export const stateRule: Rule = {
   name: 'state',
   classes: STATE_ISSUE_CLASSES,
 
-  run({ assessment, report }) {
+  run({ assessment, config, report }) {
     for (const { entry, pairs, sourceEmpty } of assessment.entries) {
       // Xcode telling us the key is gone from source is a fact about the key,
       // not about any one language. Fanning it out across 30 locales would bury
@@ -45,14 +45,19 @@ export const stateRule: Rule = {
       }
 
       for (const pair of pairs) {
-        if (!pair.stateClass) continue
+        // Still one issue per pair, but the most important class the config
+        // has switched on: with `empty` off, a {new, ""} string is `new`.
+        const shown = pair.stateCandidates.find(
+          (candidate) => config.severity[candidate.class] !== 'off',
+        )
+        if (!shown) continue
         report({
-          class: pair.stateClass,
+          class: shown.class,
           key: entry.key,
           language: pair.language,
-          loc: pair.loc,
-          message: stateMessage(pair.stateClass, pair.language, pair.detail),
-          ...(pair.detail === undefined ? {} : { detail: pair.detail }),
+          loc: shown.loc,
+          message: stateMessage(shown.class, pair.language, shown.detail),
+          ...(shown.detail === undefined ? {} : { detail: shown.detail }),
         })
       }
     }

@@ -22,6 +22,13 @@ import {
  * the same assessment, so they can never tell two different stories.
  */
 
+/** One state class a pair qualifies for, at the first place it does. */
+export interface StateCandidate {
+  class: StateIssueClass
+  loc: SourceLocation
+  detail?: string
+}
+
 /**
  * Assessment of one (key, language) pair.
  *
@@ -33,6 +40,13 @@ export interface PairAssessment {
   stateClass?: StateIssueClass
   detail?: string
   loc: SourceLocation
+  /**
+   * Every class the pair qualifies for, in precedence order, one each. The
+   * state rule reports the first one the config has switched on: picking the
+   * winner here, blind to the config, let `empty: off` hide a `new` string
+   * the user had asked to fail on.
+   */
+  stateCandidates: StateCandidate[]
   /** Whether this pair counts toward coverage. `needs_review` still does. */
   complete: boolean
   /** Every concrete string in this language, variations and substitutions included. */
@@ -120,35 +134,26 @@ function assessPair(
   sourceLeaves: Leaf[],
 ): PairAssessment {
   const localization = entry.localizations[language]
-  if (!localization) {
-    return { language, stateClass: 'missing', loc: entry.loc, complete: false, leaves: [] }
-  }
+  if (!localization) return missingPair(language, entry.loc)
 
   const direct = collectLeaves(localization)
   const all = localizationLeaves(entry, language)
+  if (all.length === 0) return missingPair(language, localization.loc)
 
-  if (all.length === 0) {
-    return { language, stateClass: 'missing', loc: localization.loc, complete: false, leaves: [] }
-  }
+  const candidates: StateCandidate[] = []
 
   // Every branch the source defines must exist in the target. A German string
-  // that covers `device.iphone` but not `device.ipad` is half-translated.
+  // that covers `device.iphone` but not `device.ipad` is half-translated. The
+  // branches it does have are still read: with `missing` switched off, one
+  // of them marked new is what there is to report.
   const present = new Set(direct.map((leaf) => leafPathLabel(leaf.path)))
   const absent = sourceLeaves
     .map((leaf) => leafPathLabel(leaf.path))
     .filter((label) => label !== '' && !present.has(label))
   if (absent.length > 0) {
-    return {
-      language,
-      stateClass: 'missing',
-      detail: `missing ${absent.join(', ')}`,
-      loc: localization.loc,
-      complete: false,
-      leaves: all,
-    }
+    candidates.push({ class: 'missing', loc: localization.loc, detail: `missing ${absent.join(', ')}` })
   }
 
-  const candidates: Array<{ class: StateIssueClass; loc: SourceLocation; detail?: string }> = []
   for (const leaf of all) {
     const where = leaf.path.length > 0 ? leafPathLabel(leaf.path) : undefined
     if (leaf.unit.value === '') {
@@ -163,22 +168,40 @@ function assessPair(
     }
   }
 
-  const winner = STATE_PRECEDENCE.map((cls) => candidates.find((c) => c.class === cls)).find(
-    (c): c is { class: StateIssueClass; loc: SourceLocation; detail?: string } => c !== undefined,
+  // The first place each class occurs, in precedence order.
+  const stateCandidates = STATE_PRECEDENCE.map((cls) => candidates.find((c) => c.class === cls)).filter(
+    (c): c is StateCandidate => c !== undefined,
   )
+  const [winner] = stateCandidates
 
+  // Whatever the config reports, so coverage never depends on it.
   // `needs_review` has a real value in it, so it still counts as translated --
   // the same call Xcode's own completion percentage makes.
-  const complete = winner === undefined || (winner.class !== 'empty' && winner.class !== 'new')
+  const complete = !stateCandidates.some(
+    (c) => c.class === 'missing' || c.class === 'empty' || c.class === 'new',
+  )
 
-  if (!winner) return { language, loc: localization.loc, complete, leaves: all }
+  if (!winner) return { language, loc: localization.loc, stateCandidates, complete, leaves: all }
   return {
     language,
     stateClass: winner.class,
     ...(winner.detail === undefined ? {} : { detail: winner.detail }),
     loc: winner.loc,
+    stateCandidates,
     complete,
     leaves: all,
+  }
+}
+
+/** A pair with no string at all in the language. */
+function missingPair(language: LanguageCode, loc: SourceLocation): PairAssessment {
+  return {
+    language,
+    stateClass: 'missing',
+    loc,
+    stateCandidates: [{ class: 'missing', loc }],
+    complete: false,
+    leaves: [],
   }
 }
 
