@@ -526,9 +526,64 @@ describe('substitution branches', () => {
           localizations: { en: photos('%#@photos@ by %@', 1, '%arg photo', '%arg photos') },
         },
       })
+      // As in the translation: the %@ reads the count, and nothing reads the name.
       expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
         ['error', 'en', 'en: expected %lld at position 1, found %@'],
+        [
+          'error',
+          'en',
+          'en: expected %@ at position 2, found nothing; %@ reads argument 1 again, ' +
+            'as xcstringstool writes %#@photos@ as %1$#@photos@',
+        ],
       ])
+    })
+
+    it('blocks a source whose next plain specifier reads the count again, not the translation', () => {
+      // xcstringstool compiles en to "%1$#@photos@ and %lld videos": "5 photos
+      // and 5 videos" for (5, 3). The positional German shows "5 Fotos und 3
+      // Videos" and was blamed for a %2$lld "the source does not have"; the
+      // French copy of the English mistake passed.
+      const issues = formatIssues({
+        '%lld photos and %lld videos': {
+          localizations: {
+            en: photos('%#@photos@ and %lld videos', 1, '%arg photo', '%arg photos'),
+            de: photos('%1$#@photos@ und %2$lld Videos', 1, '%arg Foto', '%arg Fotos'),
+            fr: photos('%#@photos@ et %lld vidéos', 1, '%arg photo', '%arg photos'),
+          },
+        },
+      })
+      expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
+        [
+          'error',
+          'en',
+          'en: expected %lld at position 2, found nothing; %lld reads argument 1 again, ' +
+            'as xcstringstool writes %#@photos@ as %1$#@photos@',
+        ],
+        ['error', 'fr', 'fr: expected %lld at position 2, found nothing'],
+      ])
+    })
+
+    it('blocks a source that reads one argument twice and leaves out the next', () => {
+      const issues = formatIssues({
+        '%lld photos and %lld videos': {
+          localizations: {
+            en: unit('%1$lld photos and %1$lld videos'),
+            de: unit('%1$lld Fotos und %2$lld Videos'),
+          },
+        },
+      })
+      expect(issues.map((i) => [i.severity, i.language, i.message])).toEqual([
+        ['error', 'en', 'en: expected %lld at position 2, found nothing; %1$lld reads argument 1 again'],
+      ])
+    })
+
+    it('still lets a source leave out its last argument', () => {
+      const issues = formatIssues({
+        '%lld photos and %lld videos': {
+          localizations: { en: unit('%lld photos'), de: unit('%lld Fotos') },
+        },
+      })
+      expect(issues).toEqual([])
     })
   })
 

@@ -108,11 +108,16 @@ export const formatSpecifierRule: Rule = {
         for (const leaf of references) {
           if (leaf.substitution !== undefined) continue
           // A plural branch may say the count in words, and an unused last
-          // argument reads nothing wrong; everything else is a break.
+          // argument reads nothing wrong; everything else is a break. So is an
+          // argument left unread because another is read twice.
+          const reread = rereadIn(leaf.unit.value, source.substitutions)
           const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
             targetSubstitutions: source.substitutions,
             formatted: true,
-          }).filter((mismatch) => mismatch.kind !== 'missing')
+          }).flatMap((mismatch) => {
+            if (mismatch.kind !== 'missing') return [mismatch]
+            return reread === undefined ? [] : [{ ...mismatch, message: `${mismatch.message}; ${reread}` }]
+          })
           if (mismatches.some((mismatch) => mismatch.kind !== 'width')) broken.add(leaf)
 
           const label = leafLabel(leaf)
@@ -433,6 +438,37 @@ function keyArgument(
     (specifier) => specifier.kind === 'conversion' && specifier.position === reference.position,
   )
   return read?.conversion === undefined ? undefined : `${read.length ?? ''}${read.conversion}`
+}
+
+/**
+ * What a source string reads twice, when it does: then an argument of the key
+ * it reads none of is not one it chose to leave out. xcstringstool writes an
+ * unpositioned `%#@photos@` with argNum 1 as `%1$#@photos@` and does not
+ * renumber the `%lld` after it, so `%#@photos@ and %lld videos` shows "5
+ * photos and 5 videos" for (5, 3), and never reads the 3.
+ */
+function rereadIn(value: string, substitutions: SubstitutionTable | undefined): string | undefined {
+  const specifiers = parseFormatSpecifiers(value, { substitutions })
+  const read = new Set<number>()
+  for (const specifier of specifiers) {
+    const { position } = specifier
+    if (!read.has(position)) {
+      read.add(position)
+      continue
+    }
+    const placed = specifiers.find(
+      (other) =>
+        other.position === position &&
+        other.kind === 'substitution' &&
+        !/^%\d+\$/.test(other.raw),
+    )
+    const why =
+      placed === undefined
+        ? ''
+        : `, as xcstringstool writes ${placed.raw} as %${position}$${placed.raw.slice(1)}`
+    return `${specifier.raw} reads argument ${position} again${why}`
+  }
+  return undefined
 }
 
 /**
