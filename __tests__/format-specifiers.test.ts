@@ -579,6 +579,54 @@ describe('through the whole check', () => {
     ])
   })
 
+  describe('fingerprint', () => {
+    // The ratchet compares issues of one class on one key and language by
+    // this, so it has to tell them apart and must not move with the JSON.
+    const plural = (one: string, other: string) => ({
+      variations: { plural: { one: unit(one), other: unit(other) } },
+    })
+    const strings = (de: unknown) => ({
+      files: { localizations: { en: plural('%lld file', '%lld files'), de } },
+    })
+    const fingerprints = (de: unknown, indent?: number) =>
+      analyze(
+        [
+          parseXcstrings(
+            'App/L.xcstrings',
+            JSON.stringify({ sourceLanguage: 'en', strings: strings(de) }, null, indent),
+          ),
+        ],
+        defaultConfig(),
+      )
+        .issues.filter((issue) => issue.class === 'formatSpecifier')
+        .map((issue) => issue.fingerprint)
+
+    it('tells apart the branch, the argument and the kind of break', () => {
+      const prints = fingerprints(plural('%d Datei', '%@ Dateien %@'))
+      expect([...prints].sort()).toEqual([
+        JSON.stringify(['plural.one', 1, 'width']),
+        JSON.stringify(['plural.other', 1, 'type']),
+        JSON.stringify(['plural.other', 2, 'extra']),
+      ])
+    })
+
+    it('stays the same when the entry moves to other lines', () => {
+      const de = plural('%d Datei', '%@ Dateien')
+      expect(fingerprints(de, 2)).toEqual(fingerprints(de))
+    })
+
+    it('stays the same when the wrong spelling at an argument changes', () => {
+      expect(fingerprints(plural('%lld Datei', '%s Dateien'))).toEqual(
+        fingerprints(plural('%lld Datei', '%@ Dateien')),
+      )
+    })
+
+    it('names the root of a plain string with an empty label', () => {
+      const issues = formatIssues({ k: { localizations: { en: unit('%lld'), de: unit('%@') } } })
+      expect(issues.map((issue) => issue.fingerprint)).toEqual([JSON.stringify(['', 1, 'type'])])
+    })
+  })
+
   it('blocks a translation that drops a * width', () => {
     const issues = formatIssues({
       padded: { localizations: { en: unit('%*d|%@'), de: unit('%d|%@') } },

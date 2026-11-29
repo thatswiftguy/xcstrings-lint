@@ -40,8 +40,9 @@ export const formatSpecifierRule: Rule = {
             formatted,
           })
 
+          const label = leafPathLabel(leaf.path)
           for (const mismatch of mismatches) {
-            const where = leaf.path.length > 0 ? ` [${leafPathLabel(leaf.path)}]` : ''
+            const where = leaf.path.length > 0 ? ` [${label}]` : ''
             report({
               class: 'formatSpecifier',
               key: entry.key,
@@ -49,6 +50,11 @@ export const formatSpecifierRule: Rule = {
               loc: leaf.loc,
               message: `${pair.language}${where}: ${mismatch.message}`,
               detail: `source: ${reference.unit.value}`,
+              // Which branch, which argument, what kind of break -- so a crash
+              // on plural.other is not mistaken for the width warning already
+              // on plural.one. The spelling found is left out on purpose: `%@`
+              // becoming `%s` at the same argument is the same break.
+              fingerprint: JSON.stringify([label, mismatch.position, mismatch.kind]),
               // A width change is a bug but not a crash, so it never escalates
               // past a warning even when formatSpecifiers is set to error.
               ...(mismatch.severity === 'warn' ? { forceWarn: true } : {}),
