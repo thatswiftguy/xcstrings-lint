@@ -153,7 +153,8 @@ function workingTreeRoot(cwd: string) {
 
 function isWithin(root: string, real: string): boolean {
   const fromRoot = relative(root, real)
-  return fromRoot === '' || (fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot))
+  if (fromRoot === '') return true
+  return fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot)
 }
 
 const LFS_POINTER = Buffer.from('version https://git-lfs.github.com/spec/')
@@ -287,7 +288,22 @@ function indexRevision(
   const files = new Map<string, RevisionFile>()
 
   const visit = (dir: string, commit: string, prefix: string, depth: number): void => {
-    const tree = listTree(commit, dir)
+    let tree: Map<string, TreeEntry>
+    try {
+      tree = listTree(commit, dir)
+    } catch (error) {
+      // Without a listing there is no base at all, which is the same as one
+      // that could not be resolved: a notice in full mode, fatal in ratchet.
+      // Inside a submodule, it is only that submodule that has no base.
+      if (prefix === '') {
+        throw new BaseRefError(`could not list the files at ${revision}: ${gitFailure(error)}`)
+      }
+      options.onNotice?.(
+        `submodule ${prefix.slice(0, -1)}: could not list its files at ${abbreviate(commit)} ` +
+          `(${gitFailure(error)}), so its catalogs are compared as if they were new`,
+      )
+      return
+    }
     for (const [path, entry] of tree) {
       const listed = prefix + path
       if (options.exclude?.(listed)) continue
@@ -359,7 +375,7 @@ function fetchCommit(cwd: string, commit: string): void {
 }
 
 /** A full or abbreviated commit id, SHA-1 or SHA-256. Never an option or a refspec. */
-const COMMIT_ID = /^[0-9a-f]{7,64}$/i
+const COMMIT_ID = /^[0-9a-f]{4,64}$/i
 
 /** Every entry of a revision's tree, by path relative to `cwd`. */
 function listTree(revision: string, cwd: string): Map<string, TreeEntry> {
@@ -367,6 +383,7 @@ function listTree(revision: string, cwd: string): Map<string, TreeEntry> {
     cwd,
     encoding: 'utf8',
     maxBuffer: Infinity,
+    stdio: ['ignore', 'pipe', 'pipe'],
   })
   const tree = new Map<string, TreeEntry>()
   for (const record of out.split('\0')) {

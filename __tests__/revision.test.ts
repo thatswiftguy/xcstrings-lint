@@ -1,3 +1,4 @@
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { detectBaseRef } from '../src/action/inputs.js'
@@ -290,6 +291,32 @@ describe('a merge group compares against the commit it was built on', () => {
       expect(() => run(dir, { mode: 'ratchet', base: detectBaseRef({}) })).toThrowError(
         /`pull_request`, `merge_group` or `push`/,
       )
+    })
+  })
+})
+
+describe('a base whose files cannot be listed', () => {
+  const withBrokenBase = (body: (dir: string) => void) =>
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/L.xcstrings': catalog({ ...done, ...old }) }, { 'notes.txt': 'docs only' })
+      // The commit is there, its tree is not -- as in a clone filtered too hard.
+      const tree = git(dir, 'rev-parse', 'main^{tree}')
+      rmSync(join(dir, '.git', 'objects', tree.slice(0, 2), tree.slice(2)))
+      body(dir)
+    })
+
+  it('is a missing base, not a crash: a notice in full mode', () => {
+    withBrokenBase((dir) => {
+      const result = run(dir, { mode: 'full', baseRef: 'main' })
+      expect(result.report.comparedToBase).toBe(false)
+      expect(result.notices.join('\n')).toMatch(/could not list the files at [0-9a-f]{40}/)
+      expect(result.report.blocking.map((i) => i.key)).toEqual(['old'])
+    })
+  })
+
+  it('and fatal in ratchet mode', () => {
+    withBrokenBase((dir) => {
+      expect(() => run(dir, { mode: 'ratchet', baseRef: 'main' })).toThrowError(BaseRefError)
     })
   })
 })

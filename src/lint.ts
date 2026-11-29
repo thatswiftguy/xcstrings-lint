@@ -180,11 +180,13 @@ function resolveBaseline(
     onWarning: options.onWarning ?? options.onNotice,
   })
 
-  if (!revision) {
-    if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${problem}`)
-    options.onNotice?.(`${problem} -- reporting every issue without marking which are new`)
+  const unavailable = (why: string | undefined): undefined => {
+    if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${why}`)
+    options.onNotice?.(`${why} -- reporting every issue without marking which are new`)
     return undefined
   }
+
+  if (!revision) return unavailable(problem)
 
   const files = gitRevisionFiles(revision, options.cwd, {
     allowFetch: options.allowFetch ?? false,
@@ -193,7 +195,13 @@ function resolveBaseline(
     // outside a sparse checkout reads as fixed by this change.
     exclude: sparse ? (path) => sparse.has(path) : undefined,
   })
-  return { label: revision, scan: scan(files, config) }
+  try {
+    return { label: revision, scan: scan(files, config) }
+  } catch (error) {
+    // The revision resolved but its files could not even be listed.
+    if (error instanceof BaseRefError) return unavailable(error.message)
+    throw error
+  }
 }
 
 export interface BuildReportOptions {
