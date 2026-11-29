@@ -10,6 +10,7 @@
  *
  *     %[argnum$][flags][width][.precision][length]conversion
  *     %%                  literal percent
+ *     %<anything else>    printed as text, reads no argument (malformed)
  *     %[argnum$]#@name@   String Catalog substitution reference
  *     %arg                the substituted argument, inside a substitution branch
  *
@@ -17,6 +18,12 @@
  * and `@` a valid conversion, so `%1$#@files@` would otherwise scan as "object
  * at position 1" when it actually stands in for whatever `formatSpecifier` the
  * substitution declares -- usually `lld`.
+ *
+ * Foundation is looser than C99 about the middle part: it takes flags, width,
+ * precision and length in any order. It is also stricter about the end: a
+ * conversion it does not know is printed as text without reading an argument,
+ * which shifts every sequential specifier after it. The tokeniser follows the
+ * runtime, not the standard, because the runtime is what crashes.
  */
 
 export type TypeClass =
@@ -71,6 +78,10 @@ export interface FormatStar {
 const FLAGS = "-+ #0'"
 const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't', 'Z'] as const
 
+/**
+ * Every conversion Foundation reads an argument for. Any other character after
+ * a `%` is printed as text and reads nothing -- see `MalformedSpecifier`.
+ */
 const TYPE_CLASSES: Record<string, TypeClass> = {
   '@': 'object',
   s: 'string',
@@ -95,6 +106,8 @@ const TYPE_CLASSES: Record<string, TypeClass> = {
   c: 'char',
   C: 'char',
   p: 'pointer',
+  // Pascal string: rare, but Foundation reads a pointer argument for it.
+  P: 'pointer',
   n: 'count',
 }
 
@@ -125,8 +138,41 @@ function widthOf(typeClass: TypeClass, length: string | undefined): WidthClass {
   return WIDTHS[length] ?? 'default'
 }
 
-export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
-  const out: FormatSpecifier[] = []
+/**
+ * A `%` that does not start a format specifier, like the look-alike typo
+ * `%lI` (capital I for l). Foundation prints it as text and reads no argument
+ * for it, so it takes no position -- and every sequential specifier after it
+ * reads the argument meant for the one before.
+ */
+export interface MalformedSpecifier {
+  /** Exact source text, e.g. `%lI`. */
+  raw: string
+  offset: number
+  /**
+   * The argument it stands where: explicit from `n$`, otherwise the next
+   * sequential one. It names the slot the writer presumably meant; nothing is
+   * read from it.
+   */
+  position: number
+}
+
+export interface FormatScan {
+  /** Everything that reads an argument, in the order it appears. */
+  specifiers: FormatSpecifier[]
+  malformed: MalformedSpecifier[]
+}
+
+/**
+ * Tokenise a string the way Foundation's formatter does.
+ *
+ * Between the `%` and the conversion, Foundation takes flags, width, precision
+ * and length in any order -- `%ll d` and `%ll-5d` both format an Int64 -- so
+ * this does too, rather than holding translations to C99's order and calling
+ * strings that work malformed.
+ */
+export function scanFormatSpecifiers(value: string): FormatScan {
+  const specifiers: FormatSpecifier[] = []
+  const malformed: MalformedSpecifier[] = []
   let implicit = 0
   let i = 0
 
@@ -149,7 +195,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
     // %arg -- String Catalog placeholder for the substituted argument itself.
     if (value.startsWith('arg', i) && !/[A-Za-z0-9]/.test(value[i + 3] ?? '')) {
       i += 3
-      out.push({
+      specifiers.push({
         kind: 'argument',
         raw: value.slice(start, i),
         position: ++implicit,
@@ -174,7 +220,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       if (close !== -1) {
         const name = value.slice(i + 2, close)
         i = close + 1
-        out.push({
+        specifiers.push({
           kind: 'substitution',
           raw: value.slice(start, i),
           position: position ?? ++implicit,
@@ -201,35 +247,55 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       }
     }
 
-    while (i < value.length && FLAGS.includes(value[i] as string)) i++
-
-    if (value[i] === '*') {
-      readStar('width')
-    } else {
-      while (isDigit(value[i])) i++
-    }
-
-    if (value[i] === '.') {
-      i++
-      if (value[i] === '*') {
-        readStar('precision')
-      } else {
-        while (isDigit(value[i])) i++
-      }
-    }
-
     let length: string | undefined
-    for (const modifier of LENGTH_MODIFIERS) {
-      if (value.startsWith(modifier, i)) {
-        length = modifier
+    let conversion: string | undefined
+    while (i < value.length) {
+      const c = value[i] as string
+      if (FLAGS.includes(c)) {
+        i++
+      } else if (isDigit(c)) {
+        let end = i
+        while (isDigit(value[end])) end++
+        // Width or precision -- unless a `$` follows, which names the
+        // argument wherever it appears, as it does in Foundation.
+        if (value[end] === '$') {
+          position = Number(value.slice(i, end))
+          end++
+        }
+        i = end
+      } else if (c === '*') {
+        readStar('width')
+      } else if (c === '.') {
+        i++
+        if (value[i] === '*') readStar('precision')
+      } else {
+        const modifier = LENGTH_MODIFIERS.find((m) => value.startsWith(m, i))
+        if (modifier === undefined) {
+          conversion = c
+          i++
+          break
+        }
+        // Foundation adds up split modifiers: `%l l d` reads a long long.
+        length =
+          length === modifier && (modifier === 'l' || modifier === 'h')
+            ? modifier + modifier
+            : modifier
         i += modifier.length
-        break
       }
     }
-
-    const conversion = value[i]
     if (conversion === undefined) break
-    i++
+
+    const typeClass = TYPE_CLASSES[conversion]
+    if (typeClass === undefined) {
+      // Printed as text, reading nothing -- not even for a `*` -- so the
+      // sequential count does not move.
+      malformed.push({
+        raw: value.slice(start, i),
+        offset: start,
+        position: position ?? implicit + 1,
+      })
+      continue
+    }
 
     // C reads width, then precision, then the value -- so the stars take the
     // implicit positions before the conversion does.
@@ -237,8 +303,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       role,
       position: explicit ?? ++implicit,
     }))
-    const typeClass = TYPE_CLASSES[conversion] ?? 'unknown'
-    out.push({
+    specifiers.push({
       kind: 'conversion',
       raw: value.slice(start, i),
       position: position ?? ++implicit,
@@ -252,10 +317,15 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
     })
   }
 
-  return out
+  return { specifiers, malformed }
 }
 
-export type MismatchKind = 'missing' | 'extra' | 'type' | 'width'
+/** Every specifier in `value` that reads an argument. */
+export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
+  return scanFormatSpecifiers(value).specifiers
+}
+
+export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed'
 
 export interface FormatMismatch {
   kind: MismatchKind
@@ -265,6 +335,7 @@ export interface FormatMismatch {
    * real bug on 64-bit but usually prints garbage rather than trapping.
    */
   severity: 'error' | 'warn'
+  /** For `malformed`, the argument it stands where; it reads none. */
   position: number
   expected?: string
   found?: string
@@ -381,6 +452,30 @@ function distinctByDisplay(occurrences: Resolved[]): Resolved[] {
 }
 
 /**
+ * A malformed `%` in the translation. Only a string that gets formatted can be
+ * broken by one -- nothing formats a string with no arguments, so its `%`
+ * shows as typed -- and a slip the source makes too is the source's problem.
+ */
+function malformedIn(source: FormatScan, target: FormatScan): FormatMismatch[] {
+  if (source.specifiers.length === 0) return []
+  const inSource = new Set(source.malformed.map((m) => m.raw))
+  const seen = new Set<string>()
+  const out: FormatMismatch[] = []
+  for (const token of target.malformed) {
+    if (inSource.has(token.raw) || seen.has(token.raw)) continue
+    seen.add(token.raw)
+    out.push({
+      kind: 'malformed',
+      severity: 'error',
+      position: token.position,
+      found: token.raw,
+      message: `found ${token.raw}, which is not a format specifier: it prints as text and reads no argument`,
+    })
+  }
+  return out
+}
+
+/**
  * Compare the specifiers of a source string against a translation.
  *
  * Order may legitimately differ -- that is the entire point of positional
@@ -391,11 +486,15 @@ export function compareFormatSpecifiers(
   target: string,
   options: FormatComparisonOptions = {},
 ): FormatMismatch[] {
-  const sourceMap = byPosition(parseFormatSpecifiers(source), options.sourceSubstitutions)
-  const targetMap = byPosition(parseFormatSpecifiers(target), options.targetSubstitutions)
+  const sourceScan = scanFormatSpecifiers(source)
+  const targetScan = scanFormatSpecifiers(target)
+  const sourceMap = byPosition(sourceScan.specifiers, options.sourceSubstitutions)
+  const targetMap = byPosition(targetScan.specifiers, options.targetSubstitutions)
+
+  // Reported first because it explains the shifted positions that follow.
+  const mismatches: FormatMismatch[] = malformedIn(sourceScan, targetScan)
 
   const positions = [...new Set([...sourceMap.keys(), ...targetMap.keys()])].sort((a, b) => a - b)
-  const mismatches: FormatMismatch[] = []
 
   for (const position of positions) {
     const expected = sourceMap.get(position)?.[0]
@@ -427,8 +526,8 @@ export function compareFormatSpecifiers(
     if (!expectation) continue
     const { reference, widthKnown } = expectation
 
-    // An unknown type in the translation means we could not resolve it; do
-    // not invent a mismatch we cannot stand behind.
+    // An unknown type in the translation is an unresolved substitution or
+    // `%arg`; do not invent a mismatch we cannot stand behind.
     const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown')
 
     const wrongType = distinctByDisplay(

@@ -4,6 +4,7 @@ import { defaultConfig } from '../src/core/config.js'
 import {
   compareFormatSpecifiers,
   parseFormatSpecifiers,
+  scanFormatSpecifiers,
 } from '../src/core/parse/format-specifiers.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import type { Issue } from '../src/core/types.js'
@@ -161,6 +162,77 @@ describe('comparison', () => {
 
   it('tolerates a position repeated on one side', () => {
     expect(compareFormatSpecifiers('%1$@ and %1$@', '%1$@')).toEqual([])
+  })
+})
+
+describe('a % that is not a format specifier', () => {
+  // String(format:) prints an unrecognised conversion as text and reads no
+  // argument for it, so every later specifier reads the one before its own.
+  // `%lId` -- capital I for l -- is a look-alike typo that crashes.
+  it('reads no argument for it, so later specifiers keep their real positions', () => {
+    const { specifiers, malformed } = scanFormatSpecifiers('%lId|%@')
+    expect(specifiers.map((f) => [f.raw, f.position])).toEqual([['%@', 1]])
+    expect(malformed).toEqual([expect.objectContaining({ raw: '%lI', offset: 0, position: 1 })])
+    expect(raws('%lId|%@')).toEqual(['%@'])
+  })
+
+  it('catches the typo that shifts an object onto an integer', () => {
+    expect(compareFormatSpecifiers('%lld items in %@', '%lId Artikel in %@')).toEqual([
+      expect.objectContaining({
+        kind: 'malformed',
+        severity: 'error',
+        found: '%lI',
+        message: 'found %lI, which is not a format specifier: it prints as text and reads no argument',
+      }),
+      expect.objectContaining({ kind: 'type', position: 1, expected: '%lld', found: '%@' }),
+      expect.objectContaining({ kind: 'missing', position: 2 }),
+    ])
+  })
+
+  it('catches it wherever it is and whatever the letter', () => {
+    const errorsFor = (source: string, target: string) =>
+      compareFormatSpecifiers(source, target).filter((m) => m.severity === 'error')
+    expect(errorsFor('%lld of %lld', '%lId von %lld').length).toBeGreaterThan(0)
+    expect(errorsFor('%@ and %lld', '%I@ und %lld').length).toBeGreaterThan(0)
+    expect(
+      errorsFor('%1$@ sent %2$lld files', '%1 $@ hat %2 $lld Dateien gesendet').length,
+    ).toBeGreaterThan(0)
+  })
+
+  it('reports a positional typo as the argument it fails to read', () => {
+    expect(compareFormatSpecifiers('%1$lld in %2$@', '%1$lId in %2$@')).toEqual([
+      expect.objectContaining({ kind: 'malformed', found: '%1$lI', position: 1 }),
+      expect.objectContaining({ kind: 'missing', position: 1 }),
+    ])
+  })
+
+  it('reports the same slip once', () => {
+    const malformed = compareFormatSpecifiers('%lld', '%lld %k %k').filter(
+      (m) => m.kind === 'malformed',
+    )
+    expect(malformed).toHaveLength(1)
+  })
+
+  it('accepts flags and length in any order, as Foundation does', () => {
+    // `%ll d` and `%ll-5d` both format an Int64 correctly at runtime.
+    expect(parseFormatSpecifiers('%ll d')[0]).toMatchObject({ typeClass: 'integer', width: 'longlong' })
+    expect(compareFormatSpecifiers('%lld items', '%ll d Artikel')).toEqual([])
+    expect(compareFormatSpecifiers('%lld', '%ll-5d')).toEqual([])
+    expect(compareFormatSpecifiers('%lld', '%l l d')).toEqual([])
+  })
+
+  it('does not report a slip the source makes too', () => {
+    expect(compareFormatSpecifiers('%lld: 100% Bio', '%lld: 100% Bio')).toEqual([])
+  })
+
+  it('leaves a stray % alone in a string with no arguments', () => {
+    // Nothing formats a string that has no specifiers, so the % shows as is.
+    expect(compareFormatSpecifiers('Discount', '50 % Rabatt')).toEqual([])
+    expect(compareFormatSpecifiers('Sale', 'Soldes : 50 % maintenant')).toEqual([])
+  })
+
+  it('counts %P as reading an argument, as Foundation does', () => {
+    expect(parseFormatSpecifiers('%P %@').map((f) => f.position)).toEqual([1, 2])
   })
 })
 
@@ -371,6 +443,17 @@ describe('through the whole check', () => {
         message: 'de: expected %lld at position 1, found %1$@',
       }),
     ])
+  })
+
+  it('blocks a look-alike typo in a conversion', () => {
+    const issues = formatIssues({
+      '%lld items in %@': { localizations: { de: unit('%lId Artikel in %@') } },
+    })
+    expect(issues.length).toBeGreaterThan(0)
+    expect(issues.every((issue) => issue.severity === 'error')).toBe(true)
+    expect(issues[0]!.message).toBe(
+      'de: found %lI, which is not a format specifier: it prints as text and reads no argument',
+    )
   })
 
   it('blocks a translation that drops a * width', () => {
