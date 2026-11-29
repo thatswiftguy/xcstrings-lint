@@ -94,6 +94,10 @@ describe('exit codes', () => {
           ['App/M.xcstrings', 'Unreadable catalog'],
           ['App/L.xcstrings', 'Unreadable on the base'],
         ])
+        expect(seen.failed).toEqual([
+          'Could not read 2 catalog files, 1 of them on the base. The job summary lists each one.',
+        ])
+        expect(seen.comments[0]).toContain('Could not read 2 catalog files, 1 of them on the base')
       },
     )
   })

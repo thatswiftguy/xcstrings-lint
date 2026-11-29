@@ -14,6 +14,7 @@ import {
   renderKeySections,
   renderLanguageTable,
   showsCatalogs,
+  unreadableCount,
   warningIssues,
   type KeySectionOptions,
   type ReportInput,
@@ -192,7 +193,7 @@ export function renderParseErrors(errors: CatalogParseError[]): string {
   if (errors.length === 0) return ''
   const footnote = '_This is a configuration or file problem, not a translation gap._'
   const body = [
-    `## 🌍 xcstrings-lint — could not read ${pluralise(errors.length, 'file')}`,
+    `## 🌍 xcstrings-lint — could not read ${unreadableCount(errors, 'file')}`,
     '',
     // Parse errors quote what they could not read: keys, `<key>` tags, values.
     ...errors.map((error) => `- ${code(error.file)} — ${escapeText(error.message)}`),

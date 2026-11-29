@@ -1,6 +1,6 @@
 import type { CatalogParseError } from '../core/types.js'
 import { COMMENT_MARKER, truncate } from './comment.js'
-import { code, escapeText, pluralise } from './model.js'
+import { code, escapeText, unreadableCount } from './model.js'
 
 /**
  * Reports for a run that stopped before it reached a verdict.
@@ -20,7 +20,7 @@ export interface RunProblem {
 
 export function unreadableFiles(errors: CatalogParseError[]): RunProblem {
   return {
-    headline: `Could not read ${pluralise(errors.length, 'catalog file')}, so this commit has no verdict.`,
+    headline: `Could not read ${unreadableCount(errors, 'catalog file')}, so this commit has no verdict.`,
     detail: [
       // The messages quote what could not be read -- keys, tags, values -- so
       // they are escaped here as the job summary escapes them.

@@ -176,6 +176,12 @@ export class CatalogParseError extends Error {
   readonly file: string
   readonly line?: number
   readonly column?: number
+  /**
+   * `'base'` when the broken copy is the base branch's and the one in the
+   * working tree may parse -- `BaseCatalogParseError` in lint.ts sets it. A
+   * report reads whose copy it is from here, not from the message.
+   */
+  declare readonly revision?: 'base'
 
   constructor(file: string, message: string, line?: number, column?: number) {
     super(message)

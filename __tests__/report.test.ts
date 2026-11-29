@@ -4,7 +4,7 @@ import { compareIssues, unifiedLanguages } from '../src/core/compare.js'
 import { defaultConfig, parseConfig, type ResolvedConfig } from '../src/core/config.js'
 import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
-import { buildReport, type Mode } from '../src/lint.js'
+import { BaseCatalogParseError, buildReport, type Mode } from '../src/lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations } from '../src/report/annotations.js'
 import {
   COMMENT_MARKER,
@@ -26,7 +26,8 @@ import {
   warningIssues,
 } from '../src/report/model.js'
 import type { ReportInput } from '../src/report/model.js'
-import type { Issue } from '../src/core/types.js'
+import { CatalogParseError, type Issue } from '../src/core/types.js'
+import { unreadableFiles } from '../src/report/could-not-run.js'
 
 const config = defaultConfig()
 
@@ -1353,6 +1354,22 @@ describe('job summary', () => {
     it('leaves a summary that fits exactly as it was', () => {
       expect(renderSummary(failingScenario())).not.toContain('1 MiB')
     })
+  })
+
+  it('counts a copy broken only on the base as the base\'s', () => {
+    // Regression: "could not read 2 files" sent the author looking for a
+    // second broken file in their change, when the copy here parses.
+    const here = new CatalogParseError('App/M.xcstrings', 'invalid JSON', 3)
+    const base = new BaseCatalogParseError('App/L.xcstrings', 'unreadable at abc123, the base: invalid JSON')
+    expect(renderParseErrors([here, base])).toContain('could not read 2 files, 1 of them on the base')
+    expect(renderParseErrors([base])).toContain('could not read 1 file on the base')
+    expect(renderParseErrors([here])).toMatch(/could not read 1 file\n/)
+    expect(unreadableFiles([here, base]).headline).toBe(
+      'Could not read 2 catalog files, 1 of them on the base, so this commit has no verdict.',
+    )
+    expect(unreadableFiles([base, base]).headline).toBe(
+      'Could not read 2 catalog files on the base, so this commit has no verdict.',
+    )
   })
 
   it('renders parse errors as their own kind of problem', () => {

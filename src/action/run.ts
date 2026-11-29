@@ -18,7 +18,13 @@ import {
   unreadableFiles,
   type RunProblem,
 } from '../report/could-not-run.js'
-import { newWarningCount, pluralise, warningIssues, type ReportInput } from '../report/model.js'
+import {
+  newWarningCount,
+  pluralise,
+  unreadableCount,
+  warningIssues,
+  type ReportInput,
+} from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
 import { readCommentInstance, stampInstance, type CommentInstance } from './comment-instance.js'
 import { readInputs, type ActionInputs } from './inputs.js'
@@ -128,7 +134,9 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
     if (hidden > 0) rt.info(`+ ${hidden} more — see the job summary`)
     return couldNotRun(rt, {
       code: 2,
-      failure: `Could not read ${result.parseErrors.length} catalog file(s). The job summary lists each one.`,
+      failure:
+        `Could not read ${unreadableCount(result.parseErrors, 'catalog file')}. ` +
+        'The job summary lists each one.',
       problem: unreadableFiles(result.parseErrors),
       summary: renderParseErrors(result.parseErrors),
       filesScanned: result.report.filesScanned,

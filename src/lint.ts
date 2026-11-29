@@ -229,7 +229,7 @@ function nothingToCheck(matched: string[], stray: string[], config: ResolvedConf
  * to read the message.
  */
 export class BaseCatalogParseError extends CatalogParseError {
-  readonly revision = 'base'
+  override readonly revision = 'base'
 
   constructor(file: string, message: string) {
     // No line: one would be the base copy's, and read as pointing at this one.

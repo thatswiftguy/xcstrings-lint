@@ -4,6 +4,7 @@ import type { Mode } from '../lint.js'
 import {
   ALL_ISSUE_CLASSES,
   STATE_ISSUE_CLASSES,
+  type CatalogParseError,
   type Issue,
   type IssueClass,
 } from '../core/types.js'
@@ -136,6 +137,21 @@ export function table(headers: string[], rows: string[][]): string {
 
 export function pluralise(count: number, singular: string, plural = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : plural}`
+}
+
+/**
+ * How many files could not be read, and how many of them only on the base.
+ *
+ * Ratchet mode stops on a file broken on the base while the copy here may
+ * parse. Counted with the rest, "could not read 2 files" sent the author
+ * looking in their change for a second broken file that is not there.
+ */
+export function unreadableCount(errors: CatalogParseError[], noun: string): string {
+  const all = pluralise(errors.length, noun)
+  const onBase = errors.filter((error) => error.revision === 'base').length
+  if (onBase === 0) return all
+  if (onBase === errors.length) return `${all} on the base`
+  return `${all}, ${onBase} of them on the base`
 }
 
 /**
