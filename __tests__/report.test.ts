@@ -585,6 +585,11 @@ describe('sticky comment', () => {
     expect(body).toContain('Every language meets the 50% threshold — the lowest is `fr` at 50%.')
   })
 
+  it('quotes the threshold as configured, unrounded', () => {
+    expect(renderComment(thresholdScenario(99.95))).toContain('below the 99.95% threshold: `fr` at 50%.')
+    expect(renderComment(thresholdScenario(12.25))).toContain('meets the 12.25% threshold')
+  })
+
   it('names the lowest language when its gaps are only warnings', () => {
     const strings: Record<string, unknown> = {}
     for (let i = 0; i < 20; i++) {

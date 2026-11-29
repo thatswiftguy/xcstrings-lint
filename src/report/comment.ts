@@ -174,7 +174,8 @@ function headline(input: ReportInput): string {
 
 function belowThresholdSentence(shortfalls: ThresholdShortfall[], threshold: number): string {
   return (
-    `**${pluralise(shortfalls.length, 'language')}** below the ${percent(threshold)} threshold: ` +
+    // The threshold as the user wrote it: rounding 99.95 to one place says 100.
+    `**${pluralise(shortfalls.length, 'language')}** below the ${threshold}% threshold: ` +
     shortfalls.map((s) => `${code(s.language)} at ${percent(s.percent)}`).join(', ')
   )
 }
@@ -217,7 +218,7 @@ function passingCoverage(input: ReportInput): string {
     .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
   if (!lowest) return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
   return (
-    `Every language meets the ${percent(input.threshold)} threshold — ` +
+    `Every language meets the ${input.threshold}% threshold — ` +
     `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
   )
 }
