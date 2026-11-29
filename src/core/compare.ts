@@ -1,5 +1,5 @@
 import type { AnalysisResult } from './analyze.js'
-import type { Issue, IssueClass, ReportedSeverity } from './types.js'
+import { STATE_ISSUE_CLASSES, type Issue, type IssueClass, type ReportedSeverity } from './types.js'
 
 /**
  * Telling a developer which problems are theirs.
@@ -68,7 +68,10 @@ export interface Comparison {
   newIssues: Issue[]
   /** Issues at head that the base has too. Never this change's fault. */
   preExisting: Issue[]
-  /** Issues the base had and head does not. Shown as credit, never as a gate. */
+  /**
+   * Issues the base had and head does not, nor anything worse in their place.
+   * Shown as credit, never as a gate.
+   */
   fixed: Issue[]
 }
 
@@ -130,12 +133,103 @@ export function compareIssues(
     matched.add(issue)
   }
 
-  const leftOver = new Set([...unmatched.values()].flat())
+  const newIssues = head.issues.filter((issue) => !matched.has(issue))
+  const leftOver = [...unmatched.values()].flat()
+  const worse = madeWorse(newIssues, leftOver, options.renames)
+  const fixed = new Set(leftOver.filter((issue) => !worse.has(issue)))
   return {
     baseLabel: options.baseLabel,
-    newIssues: head.issues.filter((issue) => !matched.has(issue)),
+    newIssues,
     preExisting: head.issues.filter((issue) => matched.has(issue)),
-    fixed: base.issues.filter((issue) => leftOver.has(issue)),
+    fixed: base.issues.filter((issue) => fixed.has(issue)),
+  }
+}
+
+/**
+ * The base issues this change made worse rather than fixed.
+ *
+ * A problem made worse often has another identity than it had: a width
+ * warning that becomes a crash has another fingerprint, and a needs_review
+ * translation emptied or removed leaves the flagged group for the
+ * untranslated one. Its base issue was then left over and credited as fixed
+ * beside the new issue that replaced it -- "2 new issues ... 2 issues fixed
+ * by this change", with nothing fixed. And where the identity is the same,
+ * a warning cannot vouch for an error, so the warning was left over too.
+ *
+ * So each new issue accounts for one left-over base issue on the same pair,
+ * of the same kind and no more severe than itself. One that was more severe
+ * is still credited: a crash that becomes a width warning was fixed, and the
+ * warning is new.
+ */
+function madeWorse(
+  newIssues: Issue[],
+  leftOver: Issue[],
+  renames: ReadonlyMap<string, string> | undefined,
+): Set<Issue> {
+  const pools = new Map<string, Issue[]>()
+  for (const issue of leftOver) {
+    const site = issueSite(issue, renames?.get(issue.catalog))
+    const pool = pools.get(site)
+    if (pool) pool.push(issue)
+    else pools.set(site, [issue])
+  }
+
+  const worse = new Set<Issue>()
+  // Errors first, as in the matching: an error can account for a warning,
+  // a warning never for an error.
+  const bySeverity = [...newIssues].sort(
+    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity],
+  )
+  for (const issue of bySeverity) {
+    const pool = pools.get(issueSite(issue))
+    if (!pool) continue
+    // The closest by fingerprint, so that of two width warnings, the one in
+    // the branch that now crashes is the one not credited.
+    let best = -1
+    let closest = -1
+    pool.forEach((candidate, index) => {
+      if (SEVERITY_RANK[candidate.severity] > SEVERITY_RANK[issue.severity]) return
+      const shared = sharedParts(candidate.fingerprint, issue.fingerprint)
+      if (shared > closest) [best, closest] = [index, shared]
+    })
+    const [base] = best === -1 ? [] : pool.splice(best, 1)
+    if (base) worse.add(base)
+  }
+  return worse
+}
+
+/**
+ * Where an issue is and what kind it is, for telling a problem made worse
+ * from a new one: its pair, and its class, with the state classes as one --
+ * they are all the same string, in better or worse shape.
+ */
+function issueSite(issue: Issue, catalog: string = issue.catalog): string {
+  const kind = (STATE_ISSUE_CLASSES as readonly IssueClass[]).includes(issue.class)
+    ? 'state'
+    : issue.class
+  return JSON.stringify([catalog, issue.key, issue.language ?? null, kind])
+}
+
+/**
+ * How many leading parts two fingerprints share. Rules write them as JSON
+ * arrays, where they are, first: `["plural.one", 1, "width"]` and
+ * `["plural.one", 1, "type"]` share two.
+ */
+function sharedParts(a: string | undefined, b: string | undefined): number {
+  const left = parts(a)
+  const right = parts(b)
+  let shared = 0
+  while (shared < left.length && shared < right.length && left[shared] === right[shared]) shared++
+  return shared
+}
+
+function parts(fingerprint: string | undefined): string[] {
+  if (fingerprint === undefined) return []
+  try {
+    const parsed: unknown = JSON.parse(fingerprint)
+    return Array.isArray(parsed) ? parsed.map((part) => JSON.stringify(part)) : [fingerprint]
+  } catch {
+    return [fingerprint]
   }
 }
 

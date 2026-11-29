@@ -251,8 +251,11 @@ describe('a change that makes an existing problem worse', () => {
     expect(input.blocking.map(describeIssue)).toEqual([`error:${expected}:Checkout:de`])
     expect(input.newIssues.map(describeIssue)).toEqual([`error:${expected}:Checkout:de`])
     expect(input.preExisting).toEqual([])
+    // Regression: the needs_review issue it replaced was credited as fixed.
+    expect(input.fixed).toEqual([])
     expect(input.passed).toBe(false)
     expect(renderComment(input)).not.toContain('No new localization issues')
+    expect(renderComment(input)).not.toContain('fixed by this change')
   })
 
   it('blocks a change that removes a stale translation', () => {
@@ -263,6 +266,7 @@ describe('a change that makes an existing problem worse', () => {
       head: text({ Checkout: { en: unit('Checkout'), fr: unit('Caisse') } }),
     })
     expect(input.blocking.map(describeIssue)).toEqual(['error:missing:Checkout:de'])
+    expect(input.fixed).toEqual([])
   })
 
   it('credits a translation that arrives flagged for review', () => {
@@ -287,6 +291,38 @@ describe('a change that makes an existing problem worse', () => {
     })
     expect(input.blocking.map(describeIssue)).toEqual(['error:formatSpecifier:items:de'])
     expect(input.preExisting).toEqual([])
+    // Regression: "1 new issue ... 1 issue fixed by this change", the width
+    // warning that became the crash.
+    expect(input.fixed).toEqual([])
+  })
+
+  it('still credits a crash that becomes a width warning', () => {
+    const input = ratchet({
+      base: text({ items: { en: unit('You have %lld items'), de: unit('Sie haben %@ Artikel') } }),
+      head: text({ items: { en: unit('You have %lld items'), de: unit('Sie haben %d Artikel') } }),
+    })
+    expect(input.fixed.map(describeIssue)).toEqual(['error:formatSpecifier:items:de'])
+    expect(input.newIssues.map(describeIssue)).toEqual(['warn:formatSpecifier:items:de'])
+  })
+
+  it('credits the branch that was fixed, not the one that was made worse', () => {
+    const files = (one: string, other: string) =>
+      text({
+        files: {
+          en: plural({ one: '%lld file', other: '%lld files' }),
+          de: plural({ one, other }),
+        },
+      })
+    const input = ratchet({
+      base: files('%d Datei', '%d Dateien'),
+      head: files('%lld Datei', '%@ Dateien'),
+    })
+    expect(input.newIssues.map((issue) => issue.message)).toEqual([
+      'de [plural.other]: expected %lld at position 1, found %@',
+    ])
+    expect(input.fixed.map((issue) => issue.message)).toEqual([
+      expect.stringContaining('de [plural.one]:'),
+    ])
   })
 
   it('blocks a crash in one plural branch beside a width warning in another', () => {
@@ -447,6 +483,7 @@ describe('a change that makes an existing problem worse', () => {
       parseConfig('failOn: [missing, empty]\nwarnOn: [new]\n'),
     )
     expect(input.blocking.map(describeIssue)).toEqual(['error:empty:a:de'])
+    expect(input.fixed).toEqual([])
   })
 })
 
