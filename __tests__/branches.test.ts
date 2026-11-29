@@ -672,3 +672,161 @@ describe('plural coverage of a substitution', () => {
     ])
   })
 })
+
+describe('the count in a plural branch', () => {
+  const formatIssues = (localizations: Record<string, unknown>, key = 'message.count') =>
+    analyzeStrings({ [key]: { extractionState: 'manual', localizations } }).issues.filter(
+      (i) => i.class === 'formatSpecifier',
+    )
+  const shown = (issues: Issue[]) => issues.map((i) => `${i.severity} ${i.message}`)
+  const wordsForOne = plural({ one: 'One message', other: '%lld messages' })
+  const countInOne = plural({ one: '%lld message', other: '%lld messages' })
+
+  it('accepts a Russian, Ukrainian, Croatian or French one that shows the count English leaves out', () => {
+    // Regression: "found %lld at position 1, which the source does not have"
+    // -- pushing the translator to drop the number that 21 needs.
+    const issues = formatIssues({
+      en: wordsForOne,
+      ru: plural({ one: '%lld сообщение', few: '%lld сообщения', many: '%lld сообщений', other: '%lld сообщения' }),
+      uk: plural({ one: '%lld повідомлення', few: '%lld повідомлення', many: '%lld повідомлень', other: '%lld повідомлення' }),
+      hr: plural({ one: '%lld poruka', few: '%lld poruke', other: '%lld poruka' }),
+      fr: plural({ one: '%lld message', many: '%lld de messages', other: '%lld messages' }),
+    })
+    expect(shown(issues)).toEqual([])
+  })
+
+  it('accepts a German one that says the count in words', () => {
+    const issues = formatIssues({ en: countInOne, de: plural({ one: 'Eine Nachricht', other: '%lld Nachrichten' }) })
+    expect(shown(issues)).toEqual([])
+  })
+
+  it('accepts Arabic and Hebrew branches that are only ever one number', () => {
+    const issues = formatIssues({
+      en: countInOne,
+      ar: plural({
+        zero: 'لا توجد رسائل',
+        one: 'رسالة واحدة',
+        two: 'رسالتان',
+        few: '%lld رسائل',
+        many: '%lld رسالة',
+        other: '%lld رسالة',
+      }),
+      he: plural({ one: 'הודעה אחת', two: 'שתי הודעות', other: '%lld הודעות' }),
+    })
+    expect(shown(issues)).toEqual([])
+  })
+
+  it('accepts a zero form without the count, in a language that has none of its own', () => {
+    const issues = formatIssues({
+      en: plural({ zero: 'No messages', one: '%lld message', other: '%lld messages' }),
+      de: plural({ zero: 'Keine Nachrichten', one: '%lld Nachricht', other: '%lld Nachrichten' }),
+    })
+    expect(shown(issues)).toEqual([])
+  })
+
+  it('blocks a Russian one that leaves the count out, naming the numbers it covers', () => {
+    // Today's false negative: with the English one in words, this passed.
+    for (const en of [wordsForOne, countInOne]) {
+      const issues = formatIssues({
+        en,
+        ru: plural({ one: 'Одно сообщение', few: '%lld сообщения', many: '%lld сообщений', other: '%lld сообщения' }),
+      })
+      expect(shown(issues)).toEqual([
+        'error ru [plural.one]: expected %lld at position 1, found nothing (ru uses one for 1, 21, 31, …)',
+      ])
+    }
+  })
+
+  it('blocks a French one without the count, which 0 uses too, unless French has a zero form', () => {
+    const one = { one: 'Un message', many: '%lld de messages', other: '%lld messages' }
+    expect(shown(formatIssues({ en: countInOne, fr: plural(one) }))).toEqual([
+      'error fr [plural.one]: expected %lld at position 1, found nothing (fr uses one for 0, 1)',
+    ])
+    expect(shown(formatIssues({ en: countInOne, fr: plural({ zero: 'Aucun message', ...one }) }))).toEqual([])
+  })
+
+  it('tells European Portuguese from Brazilian', () => {
+    const one = { one: 'Uma mensagem', many: '%lld de mensagens', other: '%lld mensagens' }
+    expect(shown(formatIssues({ en: countInOne, 'pt-PT': plural(one), 'pt-BR': plural(one) }))).toEqual([
+      'error pt-BR [plural.one]: expected %lld at position 1, found nothing (pt-BR uses one for 0, 1)',
+    ])
+  })
+
+  it('only warns when the language has no plural rules to go by', () => {
+    expect(shown(formatIssues({ en: countInOne, xx: plural({ one: 'Un', other: '%lld xx' }) }))).toEqual([
+      'warn xx [plural.one]: expected %lld at position 1, found nothing',
+    ])
+  })
+
+  it('still blocks a branch that reads the count as an object', () => {
+    const issues = formatIssues({
+      en: wordsForOne,
+      ru: plural({ one: '%lld сообщение', few: '%@ сообщения', many: '%lld сообщений', other: '%lld сообщения' }),
+    })
+    expect(shown(issues)).toEqual(['error ru [plural.few]: expected %lld at position 1, found %@'])
+  })
+
+  it('still blocks a one that drops the count before another argument', () => {
+    // The %@ moves to the count's argument: a crash, not a worded count.
+    const issues = formatIssues({
+      en: plural({ one: '%lld item in %@', other: '%lld items in %@' }),
+      de: plural({ one: 'Ein Element in %@', other: '%lld Elemente in %@' }),
+    })
+    expect(shown(issues)).toEqual([
+      'error de [plural.one]: expected %lld at position 1, found %@',
+      'error de [plural.one]: expected %@ at position 2, found nothing',
+    ])
+  })
+
+  it('still blocks a specifier that the source other does not have', () => {
+    const issues = formatIssues({ en: countInOne, de: plural({ one: '%lld Nachricht von %@', other: '%lld Nachrichten' }) })
+    expect(shown(issues)).toEqual(['error de [plural.one]: found %@ at position 2, which the source does not have'])
+  })
+
+  it('accepts a Japanese string that does not vary by plural where English says one in words', () => {
+    expect(shown(formatIssues({ en: wordsForOne, ja: unit('%lld件のメッセージ') }))).toEqual([])
+  })
+
+  it('holds a plural under a device branch to the same device’s other', () => {
+    const tree = (ipad: Record<string, string>) => ({
+      variations: { device: { ipad: plural(ipad), iphone: unit('Swipe') } },
+    })
+    const issues = formatIssues({
+      en: tree({ one: 'One item', other: '%lld items' }),
+      ru: tree({ one: '%lld элемент', few: '%lld элемента', many: '%lld элементов', other: '%@ элемента' }),
+    })
+    expect(shown(issues)).toEqual([
+      'error ru [device.ipad / plural.other]: expected %lld at position 1, found %@',
+    ])
+  })
+
+  it('accepts a substitution branch that says the count in words, and blocks one that reads it wrongly', () => {
+    const files = (one: string, other: string) => ({
+      ...unit('%#@files@'),
+      substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one, other }) } },
+    })
+    expect(shown(formatIssues({ en: files('%arg file', '%arg files'), de: files('eine Datei', '%arg Dateien') }))).toEqual([])
+    expect(shown(formatIssues({ en: files('One file', '%arg files'), de: files('%@ Datei', '%arg Dateien') }))).toEqual([
+      'error de [files / plural.one]: expected %arg at position 1, found %@',
+    ])
+  })
+
+  it('leaves identicalToSource comparing a branch with the same branch', () => {
+    const { issues } = analyzeStrings(
+      {
+        'message.count': {
+          extractionState: 'manual',
+          localizations: {
+            en: plural({ one: 'Message', other: 'Messages' }),
+            de: plural({ one: 'Message', other: 'Nachrichten' }),
+            nl: plural({ one: 'Bericht', other: 'Message' }),
+          },
+        },
+      },
+      'identicalToSource: warn',
+    )
+    expect(issues.filter((i) => i.class === 'identicalToSource').map((i) => i.message)).toEqual([
+      'de [plural.one] is identical to the en source string',
+    ])
+  })
+})

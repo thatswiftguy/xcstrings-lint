@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   baseLanguage,
+  integersShownWith,
   missingPluralCategories,
   requiredPluralCategories,
   tabulatedLanguages,
@@ -140,5 +141,41 @@ describe('the table against CLDR', () => {
     ['sat', ['one', 'two', 'other']],
   ])('knows %s', (language, expected) => {
     expect(requiredPluralCategories(language)).toEqual({ categories: expected, known: true })
+  })
+})
+
+describe('the numbers a branch is shown for', () => {
+  const all = (...categories: string[]) => new Set(categories)
+
+  it('is one number for a German or English one, several for a Russian one', () => {
+    expect(integersShownWith('de', 'one', all('one', 'other'))).toEqual([1])
+    expect(integersShownWith('en-GB', 'one', all('one', 'other'))).toEqual([1])
+    expect(integersShownWith('ru', 'one', all('one', 'few', 'many', 'other'))).toEqual(
+      expect.arrayContaining([1, 21, 31, 101]),
+    )
+  })
+
+  it('counts 0 under a French one, unless the group has a zero form', () => {
+    expect(integersShownWith('fr', 'one', all('one', 'many', 'other'))).toEqual([0, 1])
+    expect(integersShownWith('fr', 'one', all('zero', 'one', 'many', 'other'))).toEqual([1])
+    expect(integersShownWith('de', 'zero', all('zero', 'one', 'other'))).toEqual([0])
+  })
+
+  it('shows a number whose branch is absent with other', () => {
+    expect(integersShownWith('ja', 'one', all('one', 'other'))).toEqual([])
+    expect(integersShownWith('pl', 'other', all('one', 'other'))).toEqual(
+      expect.arrayContaining([0, 2, 5, 22]),
+    )
+  })
+
+  it('tells regional variants apart where CLDR does', () => {
+    expect(integersShownWith('pt-PT', 'one', all('one', 'other'))).toEqual([1])
+    expect(integersShownWith('pt_BR', 'one', all('one', 'other'))).toEqual([0, 1])
+  })
+
+  it('does not guess for a locale it has no rules for', () => {
+    expect(integersShownWith('xx', 'one', all('one', 'other'))).toBeUndefined()
+    expect(integersShownWith('Base', 'one', all('one', 'other'))).toBeUndefined()
+    expect(integersShownWith('German', 'one', all('one', 'other'))).toBeUndefined()
   })
 })

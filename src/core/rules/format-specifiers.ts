@@ -1,12 +1,25 @@
-import { referenceLeafFor } from '../assess.js'
+import { specifierReferenceFor } from '../assess.js'
+import { integersShownWith } from '../cldr-plurals.js'
 import {
   compareFormatSpecifiers,
   isFormatString,
+  parseFormatSpecifiers,
   type FormatMismatch,
 } from '../parse/format-specifiers.js'
-import { leafLabel } from '../parse/value-node.js'
-import type { Leaf } from '../types.js'
+import { leafLabel, leafPathLabel } from '../parse/value-node.js'
+import type { LanguageCode, Leaf } from '../types.js'
 import type { Rule } from './rule.js'
+
+/** One leaf held to a source string. */
+interface Comparison {
+  /** The string it was held to. */
+  reference: string
+  /** What `%arg` reads in `reference`, when the leaf is a substitution's branch. */
+  argument?: string | undefined
+  mismatches: FormatMismatch[]
+  /** What the leaf was held to, for the summary. */
+  detail: string
+}
 
 /**
  * The highest-value check in the tool.
@@ -15,12 +28,6 @@ import type { Rule } from './rule.js'
  * `"You have %lld items"` and `"Sie haben %@ Artikel"` reads a 64-bit integer
  * as an object pointer and crashes at runtime.
  */
-interface Compared {
-  mismatches: FormatMismatch[]
-  /** What the leaf was held to, for the summary. */
-  detail: string
-}
-
 export const formatSpecifierRule: Rule = {
   name: 'format-specifiers',
   classes: ['formatSpecifier'],
@@ -44,35 +51,47 @@ export const formatSpecifierRule: Rule = {
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
 
-        const compare = (leaf: Leaf): Compared | undefined => {
+        const compare = (leaf: Leaf): Comparison | undefined => {
           if (leaf.substitution === undefined) {
-            const reference = referenceLeafFor(references, leaf)
+            const reference = specifierReferenceFor(references, leaf)
             if (!reference) return undefined
             const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
               sourceSubstitutions: source.substitutions,
               targetSubstitutions: substitutions,
               formatted,
             })
-            return { mismatches, detail: `source: ${reference.unit.value}` }
+            return {
+              reference: reference.unit.value,
+              mismatches,
+              detail: `source: ${reference.unit.value}`,
+            }
           }
 
           // A branch reads its substitution's own argument as `%arg` (or, in
-          // a stringsdict, as a bare `%d`), so it is held to the same branch
-          // of the source substitution it translates -- branch against
-          // branch, each `%arg` read as its own substitution declares.
+          // a stringsdict, as a bare `%d`), so it is held to the source
+          // substitution it translates -- branch against branch, each `%arg`
+          // read as its own substitution declares.
           const declared = substitutions?.[leaf.substitution]?.formatSpecifier
           const counterpart = pair.substitutionSources.get(leaf.substitution)
           const reference =
-            counterpart === undefined ? undefined : referenceLeafFor(references, leaf, counterpart)
+            counterpart === undefined
+              ? undefined
+              : specifierReferenceFor(references, leaf, counterpart)
           if (reference && counterpart !== undefined) {
+            const argument = source.substitutions?.[counterpart]?.formatSpecifier
             const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
               sourceSubstitutions: source.substitutions,
               targetSubstitutions: substitutions,
               formatted: true,
-              sourceArgument: source.substitutions?.[counterpart]?.formatSpecifier,
+              sourceArgument: argument,
               targetArgument: declared,
             })
-            return { mismatches, detail: `source: ${reference.unit.value}` }
+            return {
+              reference: reference.unit.value,
+              argument,
+              mismatches,
+              detail: `source: ${reference.unit.value}`,
+            }
           }
 
           // No source branches to go by -- the key is the source string --
@@ -85,25 +104,29 @@ export const formatSpecifierRule: Rule = {
             sourceArgument: declared,
             targetArgument: declared,
           }).filter((m) => m.kind !== 'missing' && m.kind !== 'extra')
-          return { mismatches, detail: `${leaf.substitution} reads %${declared}` }
+          return {
+            reference: '%arg',
+            argument: declared,
+            mismatches,
+            detail: `${leaf.substitution} reads %${declared}`,
+          }
         }
 
         for (const leaf of pair.leaves) {
           if (leaf.unit.value === '') continue
+          const comparison = compare(leaf)
+          if (!comparison) continue
+
           const label = leafLabel(leaf)
           const where = label === '' ? '' : ` [${label}]`
-
-          const compared = compare(leaf)
-          if (!compared) continue
-          const { mismatches, detail } = compared
-          for (const mismatch of mismatches) {
+          for (const mismatch of withoutWordedCounts(comparison, leaf, pair.leaves, pair.language)) {
             report({
               class: 'formatSpecifier',
               key: entry.key,
               language: pair.language,
               loc: leaf.loc,
               message: `${pair.language}${where}: ${mismatch.message}`,
-              detail,
+              detail: comparison.detail,
               // Which branch, which argument, what kind of break -- so a crash
               // on plural.other is not mistaken for the width warning already
               // on plural.one. The spelling found is left out on purpose: `%@`
@@ -118,4 +141,62 @@ export const formatSpecifierRule: Rule = {
       }
     }
   },
+}
+
+/**
+ * A plural branch's mismatches, less a count it says in words.
+ *
+ * Every branch is held to the source's `other`, which shows the count. A
+ * branch whose category is only ever one number may leave it out -- German
+ * `one` is "Eine Nachricht", Arabic `two` needs no 2 -- and nothing reads the
+ * wrong argument when the last one is unused. One that covers several numbers
+ * must show it: a Russian `one` without the %lld reads "Одно сообщение" for 21
+ * too. In a language we have no plural rules for, which numbers fall where is
+ * a guess, so it is reported but does not block.
+ */
+function withoutWordedCounts(
+  comparison: Comparison,
+  leaf: Leaf,
+  leaves: Leaf[],
+  language: LanguageCode,
+): FormatMismatch[] {
+  let at = -1
+  leaf.path.forEach((step, index) => {
+    if (step.kind === 'plural') at = index
+  })
+  const category = leaf.path[at]?.branch
+  if (category === undefined || category === 'other') return comparison.mismatches
+
+  // The group this branch is in: Foundation shows a number whose branch is
+  // absent with `other`, and 0 with a `zero` branch when there is one.
+  const prefix = leafPathLabel(leaf.path.slice(0, at))
+  const branches = new Set<string>()
+  for (const other of leaves) {
+    const step = other.path[at]
+    if (other.substitution !== leaf.substitution || step?.kind !== 'plural') continue
+    if (leafPathLabel(other.path.slice(0, at)) === prefix) branches.add(step.branch)
+  }
+  const shown = integersShownWith(language, category, branches)
+
+  return comparison.mismatches.flatMap((mismatch): FormatMismatch[] => {
+    if (mismatch.kind !== 'missing' || !readsTheCount(comparison, mismatch.position)) {
+      return [mismatch]
+    }
+    if (shown === undefined) return [{ ...mismatch, severity: 'warn' }]
+    if (shown.length <= 1) return []
+    const numbers = `${shown.slice(0, 3).join(', ')}${shown.length > 3 ? ', …' : ''}`
+    return [{ ...mismatch, message: `${mismatch.message} (${language} uses ${category} for ${numbers})` }]
+  })
+}
+
+/** Whether the reference reads a whole number at that position: the count. */
+function readsTheCount(comparison: Comparison, position: number): boolean {
+  return parseFormatSpecifiers(comparison.reference).some(
+    (specifier) =>
+      specifier.position === position &&
+      (specifier.kind === 'argument'
+        ? comparison.argument === undefined ||
+          parseFormatSpecifiers(`%${comparison.argument}`)[0]?.typeClass === 'integer'
+        : specifier.typeClass === 'integer'),
+  )
 }

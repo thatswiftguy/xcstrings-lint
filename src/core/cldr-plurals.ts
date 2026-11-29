@@ -138,3 +138,56 @@ export function missingPluralCategories(
   const have = new Set(supplied)
   return { missing: categories.filter((category) => !have.has(category)), known }
 }
+
+/**
+ * The whole numbers below 200 that Foundation shows with a plural group's
+ * `category` branch in `locale`, or undefined for a locale we have no plural
+ * rules for.
+ *
+ * Whether a branch may leave the number out depends on this, not on the
+ * category's name. German `one` is only ever 1, so "Eine Nachricht" is right;
+ * Russian `one` is also 21 and 31, and French `one` is 0 too, so those
+ * branches must show the number. The categories come from the table above,
+ * but which numbers fall in each comes from the runtime's own CLDR rules
+ * (Intl.PluralRules): the sets are too irregular to keep by hand -- Slovenian
+ * `one` is 1 and 101, and `pt-PT` differs from `pt` here, though not in its
+ * categories.
+ *
+ * As Foundation does, a number whose category the group has no branch for is
+ * shown with `other`, and 0 is shown with `zero` whenever the group has one,
+ * in any language.
+ */
+export function integersShownWith(
+  locale: string,
+  category: string,
+  branches: ReadonlySet<string>,
+): number[] | undefined {
+  const rules = pluralRules(locale)
+  if (!rules) return undefined
+  const shown: number[] = []
+  for (let n = 0; n < 200; n++) {
+    const selected = n === 0 && branches.has('zero') ? 'zero' : rules.select(n)
+    if ((branches.has(selected) ? selected : 'other') === category) shown.push(n)
+  }
+  return shown
+}
+
+const RULES = new Map<string, Intl.PluralRules | undefined>()
+
+function pluralRules(locale: string): Intl.PluralRules | undefined {
+  // Only the languages the table knows, so this never answers for one the
+  // plural-coverage check would call unknown.
+  if (!requiredPluralCategories(locale).known) return undefined
+  const tag = locale.replace(/_/g, '-')
+  if (!RULES.has(tag)) {
+    let rules: Intl.PluralRules | undefined
+    try {
+      // supportedLocalesOf throws on a tag that is not BCP 47, like `Base`.
+      if (Intl.PluralRules.supportedLocalesOf([tag]).length > 0) rules = new Intl.PluralRules(tag)
+    } catch {
+      rules = undefined
+    }
+    RULES.set(tag, rules)
+  }
+  return RULES.get(tag)
+}

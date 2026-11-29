@@ -535,8 +535,9 @@ describe('device and width rules', () => {
 
     const source = { items: items('%lld item', '%lld items') }
     expect(issuesOf({ en: source, de: { items: items('%lld Ding', '%lld Dinge') } })).toEqual([])
+    // Every plural branch is held to the source's `other`, which shows the count.
     expect(issuesOf({ en: source, de: { items: items('%@ Ding', '%lld Dinge') } })).toEqual([
-      ['formatSpecifier', 'items', 'de', 'source: %lld item'],
+      ['formatSpecifier', 'items', 'de', 'source: %lld items'],
     ])
     const polish = items('%lld rzecz', '%lld rzeczy')
     expect(issuesOf({ en: source, pl: { items: polish } })).toEqual([

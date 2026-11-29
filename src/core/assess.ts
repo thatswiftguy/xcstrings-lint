@@ -336,11 +336,11 @@ function missingPair(language: LanguageCode, loc: SourceLocation): PairAssessmen
 }
 
 /**
- * Pick the source string a given target leaf should be compared against.
- *
- * Polish `few` has no English counterpart, but every branch of a plural group
- * carries the same arguments, so falling back to the source's `other` branch is
- * both safe and necessary to check expanded plurals at all.
+ * Pick the source string a given target leaf says the same thing as: the
+ * same branch where the source has it. Polish `few` has no English
+ * counterpart, so it falls back to the source's `other` branch. The format
+ * check holds every plural branch to `other` instead; see
+ * specifierReferenceFor.
  *
  * A branch of a substitution is held to the branches of the source
  * substitution it translates -- `sourceSubstitution`, or by default the one of
@@ -378,6 +378,38 @@ export function referenceLeafFor(
   }
 
   return pool[0]
+}
+
+/**
+ * Pick the source string a target leaf's format specifiers are held to.
+ *
+ * As referenceLeafFor, except that a plural branch is held to the source's
+ * `other` form, whatever its own category. Categories cover different numbers
+ * in each language -- English `one` is 1, Russian `one` is 1, 21 and 31 -- so
+ * "One message" leaves the number out where the Russian `one` must show it,
+ * and comparing the two branches by name blamed the correct Russian string
+ * for a %lld "the source does not have". `other` carries every argument. The
+ * same goes for a translation that does not vary by plural where the source
+ * does: Japanese has only that form.
+ */
+export function specifierReferenceFor(
+  sourceLeaves: Leaf[],
+  target: Leaf,
+  sourceSubstitution?: string,
+): Leaf | undefined {
+  const name = target.substitution === undefined ? undefined : (sourceSubstitution ?? target.substitution)
+  const structure = (path: VariationStep[]): string =>
+    leafPathLabel(path.filter((step) => step.kind !== 'plural' && step.kind !== 'width'))
+  const wanted = structure(target.path)
+  const same = sourceLeaves.filter(
+    (leaf) => leaf.substitution === name && structure(leaf.path) === wanted,
+  )
+  const plural = same.filter((leaf) => leaf.path.some((step) => step.kind === 'plural'))
+  if (plural.length === 0) return referenceLeafFor(sourceLeaves, target, sourceSubstitution)
+  const other = plural.find((leaf) =>
+    leaf.path.every((step) => step.kind !== 'plural' || step.branch === 'other'),
+  )
+  return other ?? referenceLeafFor(sourceLeaves, target, sourceSubstitution)
 }
 
 /**
