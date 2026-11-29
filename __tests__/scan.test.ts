@@ -1,3 +1,4 @@
+import { chmodSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { ConfigError, parseConfig, type ResolvedConfig } from '../src/core/config.js'
@@ -8,6 +9,7 @@ import {
   branchRepo,
   catalog,
   commit,
+  git,
   initRepo,
   translated,
   unit,
@@ -193,6 +195,81 @@ describe('paths stay inside the repository', () => {
       const { report } = run(repo, parseConfig(''))
       expect(report.result.catalogs.map((c) => c.path)).toEqual(['App/Localizable.strings'])
       expect(JSON.stringify(report.issues)).not.toContain('internal.codename')
+    })
+  })
+})
+
+describe('a catalog that cannot be read', () => {
+  const gap = catalog({
+    Hello: translated('en', 'de'),
+    Bye: { localizations: { en: unit('translated', 'Bye') } },
+  })
+
+  it.skipIf(process.getuid?.() === 0)('is an error naming the file, not a pass', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { 'App/Localizable.xcstrings': gap })
+      const file = join(dir, 'App/Localizable.xcstrings')
+      chmodSync(file, 0o000)
+      try {
+        const result = run(dir, parseConfig(''))
+        expect(result.parseErrors.map((e) => e.file)).toEqual(['App/Localizable.xcstrings'])
+        expect(result.parseErrors[0]!.message).toMatch(/could not read this file: EACCES/)
+        expect(exitCodeFor(result)).toBe(2)
+      } finally {
+        chmodSync(file, 0o644)
+      }
+    })
+  })
+
+  it('is recorded per file rather than thrown out of the scan', () => {
+    const source: RevisionFiles = {
+      label: 'fake',
+      list: () => ['A.xcstrings', 'B.xcstrings'],
+      read: (path) => {
+        if (path === 'A.xcstrings') throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+        return Buffer.from(app)
+      },
+    }
+    const result = scan(source, parseConfig(''))
+    expect(result.errors.map((e) => [e.file, e.message])).toEqual([
+      ['A.xcstrings', 'could not read this file: ENOENT'],
+    ])
+    expect(result.catalogs.map((c) => c.path)).toEqual(['B.xcstrings'])
+  })
+
+  it('on the base side is fatal, not a reason to call every issue new', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/Localizable.xcstrings': gap }, {
+        'App/Localizable.xcstrings': catalog({ ...JSON.parse(gap).strings, New: translated('en', 'de') }),
+      })
+      // Take the base's copy of the catalog out of the object store, as a
+      // blobless clone that cannot reach its promisor remote would.
+      const blob = git(dir, 'rev-parse', 'main:App/Localizable.xcstrings')
+      rmSync(join(dir, '.git', 'objects', blob.slice(0, 2), blob.slice(2)))
+
+      const result = run(dir, parseConfig(''), { mode: 'ratchet', baseRef: 'main' })
+      expect(result.parseErrors).toHaveLength(1)
+      expect(result.parseErrors[0]!.file).toBe('App/Localizable.xcstrings')
+      expect(result.parseErrors[0]!.message).toMatch(/could not read this file at [0-9a-f]{40}/)
+      expect(exitCodeFor(result)).toBe(2)
+    })
+  })
+
+  it('reads the base relative to the directory being checked', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'ios/App/Localizable.xcstrings': gap }, { 'README.md': 'docs only' })
+      const result = lint({
+        cwd: join(dir, 'ios'),
+        configPath: '.xcstrings-lint.yml',
+        mode: 'ratchet',
+        baseRef: 'main',
+      })
+      expect(result.parseErrors).toEqual([])
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.catalog, i.key])).toEqual([
+        ['App/Localizable.xcstrings', 'Bye'],
+      ])
+      expect(exitCodeFor(result)).toBe(0)
     })
   })
 })

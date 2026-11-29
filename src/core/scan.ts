@@ -49,8 +49,19 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     const isXcstrings = path.endsWith('.xcstrings')
     if (!isXcstrings && !legacyFileInfo(path)) continue
 
-    const buffer = source.read(path)
-    if (!buffer) continue
+    let buffer: Buffer
+    try {
+      buffer = source.read(path)
+    } catch (error) {
+      // Matched but unreadable is an error, never a skip: a skipped catalog
+      // reports every language in it as fully translated.
+      errors.push(
+        error instanceof CatalogParseError
+          ? error
+          : new CatalogParseError(path, `could not read this file: ${describeError(error)}`),
+      )
+      continue
+    }
 
     try {
       if (isXcstrings) catalogs.push(parseXcstrings(path, decodeTextFile(buffer)))
@@ -73,6 +84,11 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     errors,
     matched,
   }
+}
+
+function describeError(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return typeof code === 'string' ? code : error instanceof Error ? error.message : String(error)
 }
 
 /** Scan the checkout on disk. */

@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import fastGlob from 'fast-glob'
 import { ALWAYS_IGNORED, ConfigError, pathGlobs, type ResolvedConfig } from './config.js'
+import { CatalogParseError } from './types.js'
 
 /**
  * A set of files at one revision.
@@ -14,8 +15,13 @@ import { ALWAYS_IGNORED, ConfigError, pathGlobs, type ResolvedConfig } from './c
 export interface RevisionFiles {
   /** Repo-relative POSIX paths of every file at this revision. */
   list: () => string[]
-  /** File contents, or undefined when the file does not exist here. */
-  read: (path: string) => Buffer | undefined
+  /**
+   * The contents of a file list() returned. Throws when it cannot be read:
+   * the file is known to exist, so a failure is never "absent" -- treating it
+   * that way skipped the catalog and reported everything in it as translated,
+   * or, on the base side, as new.
+   */
+  read: (path: string) => Buffer
   /** Human-readable name for messages, e.g. `origin/main`. */
   label: string
 }
@@ -54,13 +60,7 @@ export function workingTreeFiles(cwd: string, config: ResolvedConfig): RevisionF
       }
       return [...files]
     },
-    read: (path) => {
-      try {
-        return readFileSync(join(cwd, path))
-      } catch {
-        return undefined
-      }
-    },
+    read: (path) => readFileSync(join(cwd, path)),
   }
 }
 
@@ -108,17 +108,29 @@ export function gitRevisionFiles(revision: string, cwd: string): RevisionFiles {
     },
     read: (path) => {
       try {
-        return execFileSync('git', ['show', `${revision}:${path}`], {
+        // `./` resolves the path from `cwd`, as ls-tree lists it, rather than
+        // from the repository root. No size cap: the working tree has none, and
+        // a base that silently fails to load reads as "every issue is new".
+        return execFileSync('git', ['show', `${revision}:./${path}`], {
           cwd,
-          maxBuffer: 128 * 1024 * 1024,
-          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: Infinity,
+          stdio: ['ignore', 'pipe', 'pipe'],
         })
-      } catch {
-        // Absent at this revision -- a file this change added.
-        return undefined
+      } catch (error) {
+        throw new CatalogParseError(path, `could not read this file at ${revision}: ${gitFailure(error)}`)
       }
     },
   }
+}
+
+/** The useful part of a failed git command: its last line of stderr. */
+function gitFailure(error: unknown): string {
+  const { stderr, code, message } = error as { stderr?: unknown; code?: unknown; message?: unknown }
+  const lines = String(stderr ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  return lines[lines.length - 1] ?? (typeof code === 'string' ? code : String(message))
 }
 
 /** The base branch could not be resolved. Only fatal in `mode: ratchet`. */
