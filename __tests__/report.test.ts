@@ -1217,6 +1217,29 @@ describe('against a base branch', () => {
     })
   })
 
+  describe('an approximate comparison', () => {
+    const caveat = 'no merge base between origin/main and HEAD, so this compares against the tip of @main'
+
+    it('qualifies the split on both surfaces, escaped', () => {
+      const backlog = rawCatalog({ Settings: settings })
+      const input = { ...comparedReport(backlog, backlog, 'ratchet'), baseCaveats: [caveat] }
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).toContain(
+          `> ⚠️ **Approximate comparison:** no merge base between origin/main and HEAD, so this ` +
+            'compares against the tip of @‍main',
+        )
+      }
+    })
+
+    it('says nothing when no comparison was made after all', () => {
+      // The base resolved to its tip with a warning, then could not be read,
+      // so full mode went on without a split; there is nothing to qualify.
+      const input = { ...cleanScenario(), baseCaveats: [caveat] }
+      expect(renderComment(input)).not.toContain('Approximate')
+      expect(renderSummary(input)).not.toContain('Approximate')
+    })
+  })
+
   describe('full mode, where the backlog blocks too', () => {
     const gap = (en: string) => ({ extractionState: 'manual', localizations: { en: unit(en) } })
     const backlog = { done: settings, old_gap: gap('Old') }

@@ -45,8 +45,17 @@ export interface ActionRuntime {
    * Expected never to throw.
    */
   postComment(body: string, instance: string): Promise<void>
-  /** The engine call. Injected so the wiring of its options stays in `main.ts`. */
-  lint(inputs: ActionInputs): LintResult
+  /**
+   * The engine call. Injected so the wiring of its options stays in `main.ts`,
+   * which passes `hooks` on to `lint()`.
+   */
+  lint(inputs: ActionInputs, hooks: LintHooks): LintResult
+}
+
+/** What the run hands `lint()` to hear from it. */
+export interface LintHooks {
+  /** `lint()`'s `onWarning`: a base comparison that is only approximate. */
+  onWarning(message: string): void
 }
 
 /**
@@ -80,7 +89,16 @@ export async function runAction(rt: ActionRuntime): Promise<ExitCode> {
 async function check(rt: ActionRuntime): Promise<ExitCode> {
   const inputs = readInputs((name) => rt.getInput(name))
   const instance = readCommentInstance((name) => rt.getInput(name))
-  const result = rt.lint(inputs)
+  // A warning about the comparison went only to the checks UI, while the
+  // comment and the summary -- where "new" and "pre-existing" are read --
+  // presented it as exact. It goes to all three now.
+  const caveats: string[] = []
+  const result = rt.lint(inputs, {
+    onWarning: (message) => {
+      caveats.push(message)
+      rt.warning(message)
+    },
+  })
 
   if (result.parseErrors.length > 0) {
     // setFailed below is the tenth error, so nine files get an annotation.
@@ -104,6 +122,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   }
 
   const report = result.report
+  if (caveats.length > 0) report.baseCaveats = caveats
   // exitCodeFor is the single definition of the 0/1/2 contract. Parse errors
   // (2) already returned above, so this is 0 or 1 -- and because the action
   // asks the same function the tests assert on, the two cannot drift. It is

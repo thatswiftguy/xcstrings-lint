@@ -373,6 +373,49 @@ describe('outputs and surfaces on a completed run', () => {
   })
 })
 
+describe('a comparison against the base tip instead of the merge base', () => {
+  // With no merge base -- a shallow clone that could not be deepened -- the
+  // base branch's tip stands in for it, and changes that landed there since
+  // the branch forked can be counted as this change's, either way.
+  const strings = (extra: Record<string, unknown> = {}) =>
+    catalog({
+      ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+      old_gap: { localizations: { en: unit('translated', 'Old') } },
+      ...extra,
+    })
+
+  it('says so on the comment and in the summary, not only in the log', async () => {
+    // Regression: only a core.warning said so, while the comment and the
+    // summary presented the split as exact.
+    await withRepo(
+      { 'App/L.xcstrings': strings() },
+      { 'App/L.xcstrings': strings() },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.warnings.map((w) => w.message)).toEqual([
+          expect.stringMatching(/compares against the tip of main/),
+        ])
+        for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+          expect(surface).toMatch(/Approximate comparison:\*\* no merge base between main and HEAD/)
+          expect(surface).toContain('Set fetch-depth: 0 for an exact comparison.')
+        }
+      },
+      { unrelated: true },
+    )
+  })
+
+  it('says nothing of the kind when the merge base was found', async () => {
+    await withRepo({ 'App/L.xcstrings': strings() }, { 'App/L.xcstrings': strings() }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings).toEqual([])
+      expect(seen.comments[0]).not.toContain('Approximate comparison')
+      expect(seen.summaries[0]).not.toContain('Approximate comparison')
+    })
+  })
+})
+
 describe('annotations', () => {
   /** `count` keys with no German, and one that has it so German is a target. */
   function backlog(count: number, extra: Record<string, unknown> = {}): string {

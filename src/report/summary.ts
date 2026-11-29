@@ -7,6 +7,7 @@ import {
   escapeText,
   newWarningCount,
   pluralise,
+  renderBaseCaveats,
   renderCoverageTable,
   renderIssueBreakdown,
   renderKeySections,
@@ -173,7 +174,13 @@ function describeRun(input: ReportInput): string[] {
           .filter(Boolean)
           .join(', ') + '.'
 
-  return [headline, '', scope, ...(attribution ? ['', attribution] : [])]
+  return [
+    headline,
+    '',
+    scope,
+    ...(attribution ? ['', attribution] : []),
+    ...renderBaseCaveats(input).flatMap((caveat) => ['', caveat]),
+  ]
 }
 
 /**

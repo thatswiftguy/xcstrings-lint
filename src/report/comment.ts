@@ -8,6 +8,7 @@ import {
   newWarningCount,
   percent,
   pluralise,
+  renderBaseCaveats,
   renderIssueBreakdown,
   renderKeySections,
   renderLanguageTable,
@@ -69,6 +70,7 @@ export function renderComment(input: ReportInput): string {
 function renderWithin(input: ReportInput, rows: RowBudget): string {
   const status = input.passed ? '**passed**' : '**failed**'
   const lines: string[] = [`### 🌍 xcstrings-lint — ${status}`, '', headline(input), '']
+  for (const caveat of renderBaseCaveats(input)) lines.push(caveat, '')
 
   const summary = renderLanguageTable(input.result.languages, input.blocking)
   if (summary) lines.push(summary, '')

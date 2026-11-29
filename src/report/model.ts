@@ -29,6 +29,12 @@ export interface ReportInput {
   comparedToBase: boolean
   /** Revision compared against, for display. */
   baseLabel?: string | undefined
+  /**
+   * Why that comparison is only approximate, as the base resolution warned --
+   * no merge base in a shallow clone, so the base tip stood in for it. Every
+   * "new" and "pre-existing" leans on it, so it is said beside them.
+   */
+  baseCaveats?: string[] | undefined
   shortfalls: ThresholdShortfall[]
   threshold: number
   /** How many files the globs matched. */
@@ -207,6 +213,20 @@ export function blockingSplit(input: ReportInput): { introduced: Issue[]; carrie
  */
 export function newWarningCount(input: ReportInput): number {
   return input.comparedToBase ? warningIssues(input).length : 0
+}
+
+/**
+ * A line per reason the base comparison is approximate, for under the verdict.
+ *
+ * The runner shows the same warning as an annotation, but the comment and the
+ * summary are where the split is read, and they presented it as exact. Nothing
+ * when there was no comparison to qualify.
+ */
+export function renderBaseCaveats(input: ReportInput): string[] {
+  if (!input.comparedToBase) return []
+  return (input.baseCaveats ?? []).map(
+    (caveat) => `> ⚠️ **Approximate comparison:** ${escapeText(caveat)}`,
+  )
 }
 
 export interface CoverageRow {
