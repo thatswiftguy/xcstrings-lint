@@ -138,6 +138,31 @@ function thresholdScenario(threshold = 100): ReportInput {
   )
 }
 
+/**
+ * Gated on de alone. ja, which is not required, has half of its strings: its
+ * gaps are warnings and it is held to no threshold, so the run passes on de
+ * -- complete, or but for one `new` string.
+ */
+function gatedOnDe(yaml: string, threshold: number, deGap = false): ReportInput {
+  const strings: Record<string, unknown> = {}
+  for (let i = 0; i < 20; i++) {
+    strings[`k${i}`] = {
+      extractionState: 'manual',
+      localizations: {
+        en: unit(`K${i}`),
+        de: unit(`D${i}`, deGap && i === 0 ? 'new' : 'translated'),
+        ...(i % 2 === 0 ? { ja: unit(`J${i}`) } : {}),
+      },
+    }
+  }
+  const resolved = parseConfig(yaml)
+  // lint.ts passes the configured list through; see ReportInput.required.
+  return {
+    ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }, { config: resolved, threshold }),
+    required: resolved.required,
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 
 const ZWJ = String.fromCodePoint(0x200d)
@@ -659,29 +684,6 @@ describe('sticky comment', () => {
   })
 
   describe('with required naming the languages that gate', () => {
-    // ja, which is not required, has half of its strings. Its gaps are
-    // warnings and it is held to no threshold, so the run passes on de alone
-    // -- complete, or but for one `new` string.
-    const gatedOnDe = (yaml: string, threshold: number, deGap = false): ReportInput => {
-      const strings: Record<string, unknown> = {}
-      for (let i = 0; i < 20; i++) {
-        strings[`k${i}`] = {
-          extractionState: 'manual',
-          localizations: {
-            en: unit(`K${i}`),
-            de: unit(`D${i}`, deGap && i === 0 ? 'new' : 'translated'),
-            ...(i % 2 === 0 ? { ja: unit(`J${i}`) } : {}),
-          },
-        }
-      }
-      const resolved = parseConfig(yaml)
-      // lint.ts passes the configured list through; see ReportInput.required.
-      return {
-        ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }, { config: resolved, threshold }),
-        required: resolved.required,
-      }
-    }
-
     it('speaks about the required languages, not every language', () => {
       // Regression: "Every language meets the 90% threshold — the lowest is
       // `ja` at 50%", a sentence that contradicts itself.
@@ -1146,6 +1148,19 @@ describe('job summary', () => {
     expect(renderSummary(thresholdScenario())).toContain('| 1 / 2 |')
   })
 
+  it('does not tick a language outside required that is below the threshold', () => {
+    // Regression: ja at 50% read "100% | ✓" on a run gated on de alone.
+    const summary = renderSummary(gatedOnDe('required: [de]', 100))
+    expect(summary).toContain('| `de` | 100% | 20 / 20 | 100% | ✓ |')
+    expect(summary).toContain('| `ja` | 50% | 10 / 20 | — | not gated |')
+  })
+
+  it('marks every language outside required as not gated, complete or not', () => {
+    const summary = renderSummary(gatedOnDe('required: [ja]\nfailOn: [empty]\nwarnOn: [missing]', 50))
+    expect(summary).toContain('| `de` | 100% | 20 / 20 | — | not gated |')
+    expect(summary).toContain('| `ja` | 50% | 10 / 20 | 50% | ✓ |')
+  })
+
   it('notes annotations the cap discarded', () => {
     const input = { ...failingScenario(), annotationsDropped: 23 }
     expect(renderSummary(input)).toContain('23 annotations were not shown inline')
@@ -1388,6 +1403,34 @@ describe('against a base branch', () => {
       expect(input.preExisting.length).toBeGreaterThan(0)
       expect(renderComment(input)).toContain('No new localization issues vs `origin/main`.')
       expect(renderSummary(input)).toContain('No new localization issues.')
+    })
+  })
+
+  describe('coverage in ratchet mode', () => {
+    const backlog = rawCatalog({
+      Settings: settings,
+      old_gap: { extractionState: 'manual', localizations: { en: unit('Old') } },
+    })
+
+    it('does not show a threshold that ratchet mode never applies', () => {
+      // Regression: de at 50% sat next to "100% | ✓" -- ratchet gates on new
+      // issues only, so no language was compared with the threshold at all.
+      const input = comparedReport(backlog, backlog, 'ratchet')
+      expect(input.passed).toBe(true)
+      const summary = renderSummary(input)
+      const coverage = summary.slice(summary.indexOf('### Coverage'))
+      expect(coverage).toContain('| Language | Coverage | Translated |\n')
+      expect(coverage).toContain('| `de` | 50% | 1 / 2 |\n')
+      expect(coverage).not.toContain('Threshold')
+      expect(coverage).not.toContain('✓')
+      expect(coverage).toContain('_Not gated: ratchet mode blocks on new issues, not on coverage._')
+    })
+
+    it('keeps the columns in full mode', () => {
+      const summary = renderSummary(comparedReport(backlog, backlog, 'full'))
+      expect(summary).toContain('| Language | Coverage | Translated | Threshold | Status |')
+      expect(summary).toContain('| `de` | 50% | 1 / 2 | 100% | ✕ below |')
+      expect(summary).not.toContain('Not gated')
     })
   })
 

@@ -301,20 +301,43 @@ export function coverageRows(input: ReportInput): CoverageRow[] {
   })
 }
 
+/**
+ * Every target language's standing coverage, and whether it was held to the
+ * threshold.
+ *
+ * Only a language the gate compared gets a threshold and a verdict. Ratchet
+ * mode compares none -- it gates on new issues -- so a `✓` beside "100%" on a
+ * language at 50% claimed a check that never ran; the columns go, and a line
+ * says why. A language outside `required` is reported but never gated, so it
+ * reads "not gated" rather than a tick beside a threshold it is below.
+ */
 export function renderCoverageTable(input: ReportInput): string {
   const rows = coverageRows(input)
   if (rows.length === 0) return '_No target languages found._'
 
+  const standing = (row: CoverageRow) => [
+    code(row.language),
+    percent(row.percent),
+    `${row.translated} / ${row.translatable}`,
+  ]
+  if (input.mode === 'ratchet') {
+    return [
+      table(['Language', 'Coverage', 'Translated'], rows.map(standing)),
+      '_Not gated: ratchet mode blocks on new issues, not on coverage._',
+    ].join('\n\n')
+  }
+
   const shortfalls = new Set(input.shortfalls.map((shortfall) => shortfall.language))
   return table(
     ['Language', 'Coverage', 'Translated', 'Threshold', 'Status'],
-    rows.map((row) => [
-      code(row.language),
-      percent(row.percent),
-      `${row.translated} / ${row.translatable}`,
-      percent(input.threshold),
-      shortfalls.has(row.language) ? '✕ below' : '✓',
-    ]),
+    rows.map((row) => {
+      if (!isGated(input, row.language)) return [...standing(row), '—', 'not gated']
+      return [
+        ...standing(row),
+        percent(input.threshold),
+        shortfalls.has(row.language) ? '✕ below' : '✓',
+      ]
+    }),
   )
 }
 
