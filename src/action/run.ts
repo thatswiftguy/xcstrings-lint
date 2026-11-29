@@ -13,7 +13,7 @@ import {
   unreadableFiles,
   type RunProblem,
 } from '../report/could-not-run.js'
-import { warningIssues, type ReportInput } from '../report/model.js'
+import { newWarningCount, pluralise, warningIssues, type ReportInput } from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
 import { readCommentInstance, stampInstance, type CommentInstance } from './comment-instance.js'
 import { readInputs, type ActionInputs } from './inputs.js'
@@ -45,8 +45,17 @@ export interface ActionRuntime {
    * Expected never to throw.
    */
   postComment(body: string, instance: string): Promise<void>
-  /** The engine call. Injected so the wiring of its options stays in `main.ts`. */
-  lint(inputs: ActionInputs): LintResult
+  /**
+   * The engine call. Injected so the wiring of its options stays in `main.ts`,
+   * which passes `hooks` on to `lint()`.
+   */
+  lint(inputs: ActionInputs, hooks: LintHooks): LintResult
+}
+
+/** What the run hands `lint()` to hear from it. */
+export interface LintHooks {
+  /** `lint()`'s `onWarning`: a base comparison that is only approximate. */
+  onWarning(message: string): void
 }
 
 /**
@@ -80,7 +89,16 @@ export async function runAction(rt: ActionRuntime): Promise<ExitCode> {
 async function check(rt: ActionRuntime): Promise<ExitCode> {
   const inputs = readInputs((name) => rt.getInput(name))
   const instance = readCommentInstance((name) => rt.getInput(name))
-  const result = rt.lint(inputs)
+  // A warning about the comparison went only to the checks UI, while the
+  // comment and the summary -- where "new" and "pre-existing" are read --
+  // presented it as exact. It goes to all three now.
+  const caveats: string[] = []
+  const result = rt.lint(inputs, {
+    onWarning: (message) => {
+      caveats.push(message)
+      rt.warning(message)
+    },
+  })
 
   if (result.parseErrors.length > 0) {
     // setFailed below is the tenth error, so nine files get an annotation.
@@ -104,6 +122,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   }
 
   const report = result.report
+  if (caveats.length > 0) report.baseCaveats = caveats
   // exitCodeFor is the single definition of the 0/1/2 contract. Parse errors
   // (2) already returned above, so this is 0 or 1 -- and because the action
   // asks the same function the tests assert on, the two cannot drift. It is
@@ -112,7 +131,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   const failing = exitCodeFor(result) !== 0
   const closing = failing ? (inputs.fail ? 'error' : 'warning') : undefined
   if (inputs.annotations) {
-    const dropped = emitAnnotations(rt, annotatedIssues(report), closing)
+    const dropped = emitAnnotations(rt, annotatedIssues(report), closing, caveats.length)
     if (dropped > 0) report.annotationsDropped = dropped
   }
 
@@ -135,7 +154,7 @@ function conclude(
   failing: boolean,
 ): ExitCode {
   if (!failing) {
-    rt.info(`No localization issues across ${report.filesScanned} file(s).`)
+    rt.info(passingLine(report))
     return 0
   }
 
@@ -146,6 +165,30 @@ function conclude(
   }
   rt.warning(`${summary} (fail: false, not blocking)`)
   return 0
+}
+
+/**
+ * The log's verdict on a run that passed.
+ *
+ * It said "No localization issues" on every pass, including a ratchet run over
+ * a backlog of errors and a run with warnings -- the log contradicting the
+ * comment and the summary beside it. A pass means nothing blocks; what it
+ * passed over is counted, as the comment counts it.
+ */
+function passingLine(report: ReportInput): string {
+  const files = pluralise(report.filesScanned, 'file')
+  // Nothing blocks on a pass, so everything found is in here.
+  const passedOver = report.nonBlocking.length
+  if (passedOver === 0) return `No localization issues across ${files}.`
+  if (report.mode === 'ratchet' && report.comparedToBase) {
+    const fresh = newWarningCount(report)
+    const parts = [
+      ...(report.preExisting.length > 0 ? [`${report.preExisting.length} pre-existing`] : []),
+      ...(fresh > 0 ? [pluralise(fresh, 'new warning')] : []),
+    ]
+    return `No new blocking localization issues across ${files}: ${parts.join(', ')} — see the job summary.`
+  }
+  return `No blocking localization issues across ${files}; ${pluralise(passedOver, 'warning')} — see the job summary.`
 }
 
 /**
@@ -173,25 +216,28 @@ export function annotatedIssues(report: ReportInput): Issue[] {
  * annotations would push that line -- the only one saying why the step ended
  * -- off the end. It gets the tenth slot instead, and the issue it displaces
  * is counted as dropped so the comment and the summary still add up.
+ *
+ * `warned` is how many warnings the check raised before this -- an
+ * approximate base comparison -- which hold slots of their own.
  */
 function emitAnnotations(
   rt: ActionRuntime,
   issues: Issue[],
   closing: Annotation['level'] | undefined,
+  warned: number,
 ): number {
   const plan = planAnnotations(issues)
-  let annotations = plan.annotations
-  let dropped = plan.totalDropped
-  if (closing) {
-    const levels = annotations.map((annotation) => annotation.level)
-    if (levels.filter((level) => level === closing).length >= DEFAULT_MAX_PER_LEVEL) {
-      // The plan fills each level in order, so its last one at this level is
-      // exactly the one a cap of nine would have left out.
-      const last = levels.lastIndexOf(closing)
-      annotations = annotations.filter((_, index) => index !== last)
-      dropped++
-    }
+  const room = {
+    error: DEFAULT_MAX_PER_LEVEL - (closing === 'error' ? 1 : 0),
+    warning: DEFAULT_MAX_PER_LEVEL - warned - (closing === 'warning' ? 1 : 0),
   }
+  // The plan fills each level in order, so the first `room` of a level are
+  // exactly the ones a smaller cap would have kept.
+  const used = { error: 0, warning: 0 }
+  const annotations = plan.annotations.filter(
+    (annotation) => used[annotation.level]++ < room[annotation.level],
+  )
+  const dropped = plan.totalDropped + plan.annotations.length - annotations.length
   for (const annotation of annotations) {
     const properties = {
       title: annotation.title,

@@ -472,6 +472,49 @@ describe('the self-check workflow', () => {
     expect(readFileSync(join(home, 'report.md'), 'utf8')).toBe(`${report}\n`)
   })
 
+  describe('the exit code of a scan that matched nothing', () => {
+    // `steps.check.outcome` is "failure" for exit 1 and exit 2 alike, so only
+    // running the bundle itself pins the 2 that means "could not run".
+    function run(exit: number) {
+      const home = sandbox()
+      const bin = join(home, 'bin')
+      stub(
+        bin,
+        'node',
+        [
+          'printf "%s\\n" "$*" > "$HOME/node-args"',
+          'printf "%s\\n" "$INPUT_CONFIG" "$INPUT_COMMENT" "$INPUT_ANNOTATIONS" "${GITHUB_STEP_SUMMARY-unset}" > "$HOME/node-env"',
+          "echo '::error::no catalog files matched'",
+          `exit ${exit}`,
+        ].join('\n'),
+      )
+      const result = runStep('self-check.yml', 'refuses-to-pass-on-nothing', 'Assert it exits 2', {
+        cwd: home,
+        home,
+        bin,
+        env: { GITHUB_STEP_SUMMARY: join(home, 'summary.md') },
+      })
+      const read = (name: string) => readFileSync(join(home, name), 'utf8').trim().split('\n')
+      return { ...result, args: read('node-args'), env: read('node-env') }
+    }
+
+    it('runs the bundle with the nothing.yml inputs and no comment', () => {
+      const result = run(2)
+      expect(result.status, result.output).toBe(0)
+      expect(result.args).toEqual(['dist/index.js'])
+      // The action step before it already wrote the summary for this job.
+      expect(result.env).toEqual(['.github/self-check/nothing.yml', 'false', 'false', 'unset'])
+      // Its workflow commands go to a log, not to the runner a second time.
+      expect(result.output).not.toContain('::error::no catalog files matched')
+    })
+
+    it.each([0, 1])('fails when the bundle exits %i', (exit) => {
+      const result = run(exit)
+      expect(result.status).not.toBe(0)
+      expect(result.output).toContain(`exited ${exit}, not 2`)
+    })
+  })
+
   it('reads the coverage JSON without letting a language code break out of its quotes', () => {
     const home = sandbox()
     const result = runStep('self-check.yml', 'finds-every-issue-class', 'Assert it caught them', {

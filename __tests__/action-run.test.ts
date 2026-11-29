@@ -68,8 +68,15 @@ describe('exit codes', () => {
       { 'App/L.xcstrings': '{ not json' },
       { 'App/L.xcstrings': translated },
       async (dir) => {
-        const { rt } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
         expect(await runAction(rt)).toBe(2)
+        // The copy here parses; every surface has to say the broken one is
+        // the base's, and none may point at a line of this one.
+        const [annotation] = seen.errors.filter((e) => e.properties?.title === 'Unreadable catalog')
+        expect(annotation?.properties).toEqual({ title: 'Unreadable catalog', file: 'App/L.xcstrings' })
+        for (const text of [annotation?.message, seen.summaries[0], seen.comments[0]]) {
+          expect(text).toMatch(/unreadable at [0-9a-f]{40}, the base this change is compared against/)
+        }
       },
     )
   })
@@ -172,6 +179,22 @@ describe('a run that cannot reach a verdict', () => {
       expect(await runAction(rt)).toBe(2)
       expect(seen.comments[0]).toMatch(/Ratchet mode/)
       expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
+  it('renders the catalog text an unreadable-file message quotes inert', async () => {
+    // Regression: the job summary escaped these messages and the comment did
+    // not, so a quoted key could ping someone, or open an HTML comment that hid
+    // the rest of the report.
+    const hostile = JSON.stringify({ sourceLanguage: 'en', strings: { '@octocat <!-- hi': 'flat' } })
+    await withProject({ 'App/L.xcstrings': hostile }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir })
+      expect(await runAction(rt)).toBe(2)
+      const comment = seen.comments[0]!
+      expect(comment).toContain('must be a JSON object')
+      expect(comment).not.toContain('@octocat')
+      expect(comment).toContain('&lt;!-- hi')
+      expect(isOurComment(comment)).toBe(true)
     })
   })
 
@@ -306,6 +329,98 @@ describe('outputs and surfaces on a completed run', () => {
     expect(seen.summaries).toHaveLength(1)
     expect(seen.summaries[0]).toContain('xcstrings-lint — failed')
   })
+
+  describe('the line that ends a passing run', () => {
+    const passingLine = (seen: Recorded) => seen.infos.filter((line) => /localization issues/.test(line))
+
+    it('says there are no issues only when there are none', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+      expect(await runAction(rt)).toBe(0)
+      expect(passingLine(seen)).toEqual(['No localization issues across 1 file.'])
+    })
+
+    it('counts the warnings a full run passed over', async () => {
+      // Regression: it said "No localization issues" above a summary of warnings.
+      const review = catalog({
+        greeting: { localizations: { en: unit('translated', 'Hi'), de: unit('needs_review', 'Hallo') } },
+      })
+      await withProject({ 'App/L.xcstrings': review }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(0)
+        expect(passingLine(seen)).toEqual([
+          'No blocking localization issues across 1 file; 1 warning — see the job summary.',
+        ])
+      })
+    })
+
+    it('names the backlog and the new warnings a ratchet run passed over', async () => {
+      // Regression: a ratchet run over a backlog of errors logged "No
+      // localization issues", which the comment beside it contradicted.
+      const strings = (extra: Record<string, unknown>) =>
+        catalog({
+          ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+          old_gap: { localizations: { en: unit('translated', 'Old') } },
+          ...extra,
+        })
+      const review = {
+        z_review: { localizations: { en: unit('translated', 'Later'), de: unit('needs_review', 'Später') } },
+      }
+      await withRepo(
+        { 'App/L.xcstrings': strings({}) },
+        { 'App/L.xcstrings': strings(review) },
+        async (dir) => {
+          const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+          expect(await runAction(rt)).toBe(0)
+          expect(passingLine(seen)).toEqual([
+            'No new blocking localization issues across 1 file: 1 pre-existing, 1 new warning — see the job summary.',
+          ])
+        },
+      )
+    })
+  })
+})
+
+describe('a comparison against the base tip instead of the merge base', () => {
+  // With no merge base -- a shallow clone that could not be deepened -- the
+  // base branch's tip stands in for it, and changes that landed there since
+  // the branch forked can be counted as this change's, either way.
+  const strings = (extra: Record<string, unknown> = {}) =>
+    catalog({
+      ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+      old_gap: { localizations: { en: unit('translated', 'Old') } },
+      ...extra,
+    })
+
+  it('says so on the comment and in the summary, not only in the log', async () => {
+    // Regression: only a core.warning said so, while the comment and the
+    // summary presented the split as exact.
+    await withRepo(
+      { 'App/L.xcstrings': strings() },
+      { 'App/L.xcstrings': strings() },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.warnings.map((w) => w.message)).toEqual([
+          expect.stringMatching(/compares against the tip of main/),
+        ])
+        for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+          expect(surface).toMatch(/Approximate comparison:\*\* no merge base between main and HEAD/)
+          expect(surface).toContain('Set fetch-depth: 0 for an exact comparison.')
+        }
+      },
+      { unrelated: true },
+    )
+  })
+
+  it('says nothing of the kind when the merge base was found', async () => {
+    await withRepo({ 'App/L.xcstrings': strings() }, { 'App/L.xcstrings': strings() }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings).toEqual([])
+      expect(seen.comments[0]).not.toContain('Approximate comparison')
+      expect(seen.summaries[0]).not.toContain('Approximate comparison')
+    })
+  })
 })
 
 describe('annotations', () => {
@@ -416,6 +531,28 @@ describe('annotations', () => {
           // Errors are not squeezed when nothing else will claim an error slot.
           expect(seen.errors).toHaveLength(1)
         },
+      )
+    })
+
+    it('counts a warning the check already raised against the cap', async () => {
+      // Regression: the approximate-base warning took a slot before any issue
+      // was annotated, so the fail: false summary came out eleventh.
+      await withRepo(
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(1) }) },
+        // Warnings are annotated when this change added them.
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(13) }) },
+        async (dir) => {
+          const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { fail: 'false' }, baseRef: 'main' })
+          expect(await runAction(rt)).toBe(0)
+          expect(seen.warnings[0]?.message).toMatch(/tip of main/)
+          expect(seen.warnings).toHaveLength(10)
+          expect(seen.warnings.at(-1)?.message).toMatch(/not blocking/)
+          // 12 new needs_review and 12 new duplicate source strings, 8 shown:
+          // the comment counts the rest, the one moved aside included.
+          expect(issueAnnotations(seen)).toHaveLength(8 + 1)
+          expect(seen.comments[0]).toContain('16 annotations not shown inline')
+        },
+        { unrelated: true },
       )
     })
 

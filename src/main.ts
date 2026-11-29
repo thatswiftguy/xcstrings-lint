@@ -2,7 +2,7 @@ import * as core from '@actions/core'
 import * as github from '@actions/github'
 import { postComment } from './action/comment.js'
 import { detectBaseRef, type ActionInputs } from './action/inputs.js'
-import { runAction } from './action/run.js'
+import { runAction, type LintHooks } from './action/run.js'
 import { lint, type LintResult } from './lint.js'
 
 /**
@@ -30,7 +30,7 @@ async function main(): Promise<void> {
   }
 }
 
-function runLint(inputs: ActionInputs): LintResult {
+function runLint(inputs: ActionInputs, hooks: LintHooks): LintResult {
   const result: LintResult = lint({
     cwd: process.cwd(),
     configPath: inputs.configPath,
@@ -47,7 +47,8 @@ function runLint(inputs: ActionInputs): LintResult {
     }),
     allowFetch: true,
     onNotice: (message) => core.info(message),
-    onWarning: (message) => core.warning(message),
+    // Through the run, which puts it on the comment and the summary as well.
+    onWarning: hooks.onWarning,
   })
   return result
 }

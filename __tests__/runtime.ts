@@ -66,7 +66,7 @@ export function fakeRuntime(options: FakeRuntimeOptions): { rt: ActionRuntime; s
       seen.commentInstances.push(instance)
       await options.postComment?.(body, instance)
     },
-    lint: (actionInputs) =>
+    lint: (actionInputs, hooks) =>
       lint({
         cwd: options.cwd,
         configPath: actionInputs.configPath,
@@ -74,6 +74,7 @@ export function fakeRuntime(options: FakeRuntimeOptions): { rt: ActionRuntime; s
         mode: actionInputs.mode,
         threshold: actionInputs.threshold,
         baseRef: options.baseRef,
+        onWarning: hooks.onWarning,
       }),
   }
   return { rt, seen }
@@ -111,11 +112,20 @@ export async function withProject(
   }
 }
 
+export interface RepoOptions {
+  /**
+   * Start the branch with no history in common with `main`, so no merge base
+   * exists -- what a shallow clone looks like to the comparison.
+   */
+  unrelated?: boolean
+}
+
 /** A throwaway git repo: `base` committed on `main`, `head` on a branch. */
 export async function withRepo(
   base: Record<string, string>,
   head: Record<string, string>,
   body: (dir: string) => Promise<void> | void,
+  options: RepoOptions = {},
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'xcstrings-lint-run-git-'))
   const git = (...args: string[]) =>
@@ -127,7 +137,7 @@ export async function withRepo(
     write(dir, base)
     git('add', '-A')
     git('commit', '-m', 'base')
-    git('checkout', '-b', 'feature')
+    git('checkout', options.unrelated ? '--orphan' : '-b', 'feature')
     write(dir, head)
     git('add', '-A')
     git('commit', '--allow-empty', '-m', 'head')

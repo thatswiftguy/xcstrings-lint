@@ -1,5 +1,6 @@
+import { posix } from 'node:path'
 import { leafPathLabel } from '../parse/value-node.js'
-import type { Leaf } from '../types.js'
+import type { DuplicateKey, Leaf } from '../types.js'
 import type { Rule } from './rule.js'
 
 /**
@@ -16,6 +17,7 @@ export const duplicateKeyRule: Rule = {
   classes: ['duplicateKey'],
 
   run({ assessment, ignoresKey, report }) {
+    const repetitions = new Map<string, number>()
     for (const duplicate of assessment.catalog.duplicateKeys) {
       if (ignoresKey(duplicate.key)) continue
 
@@ -31,9 +33,33 @@ export const duplicateKeyRule: Rule = {
           `${where}"${duplicate.key}"${what} is declared more than once; ` +
           `the declaration on line ${discarded.line} is silently discarded`,
         detail: `first declared at ${duplicate.firstLoc.file}:${duplicate.firstLoc.line}`,
+        fingerprint: fingerprint(duplicate, repetitions),
       })
     }
   },
+}
+
+/**
+ * Which duplicate this is, for the ratchet: what was repeated, and which
+ * repetition of it.
+ *
+ * Every duplicate on one key and language is the same class, so without this
+ * a second name repeated under one key -- `state` beside an old repeated
+ * `value` -- could take the old one's match, and the comment called the old
+ * one this change's doing. The path names what was repeated (the key itself
+ * when there is none, which the issue's identity already holds), the file type
+ * tells a key repeated in a table's `.strings` from one repeated in its
+ * `.stringsdict`, and the ordinal tells the third declaration of a name from
+ * the second. Counted per name rather than per key, so repeating some other
+ * name above it does not renumber an old duplicate. Never a line number:
+ * Xcode reflows the file.
+ */
+function fingerprint(duplicate: DuplicateKey, repetitions: Map<string, number>): string {
+  const what = [duplicate.path ?? null, posix.extname(duplicate.loc.file)]
+  const name = JSON.stringify([duplicate.key, duplicate.language ?? null, ...what])
+  const ordinal = repetitions.get(name) ?? 0
+  repetitions.set(name, ordinal + 1)
+  return JSON.stringify([...what, ordinal])
 }
 
 /**

@@ -614,6 +614,20 @@ describe('sticky comment', () => {
     expect(renderComment(cleanScenario())).toContain('Every language is fully translated across 1 file.')
   })
 
+  it('does not call a project with no target language fully translated', () => {
+    // Regression: with only the source language there is nothing to measure,
+    // and both surfaces still claimed every language was complete.
+    const input = reportFor({ 'App/Localizable.xcstrings': catalog({ a: { en: 'A' }, b: { en: 'B' } }) })
+    expect(input.result.coverage).toEqual({})
+    expect(input.passed).toBe(true)
+    const body = renderComment(input)
+    expect(body).not.toContain('fully translated')
+    expect(body).toContain('No target languages to check across 1 file.')
+    const summary = renderSummary(input)
+    expect(summary).not.toContain('Every language')
+    expect(summary).toContain('No target languages to check.')
+  })
+
   describe('when the run fails on issues and on the threshold', () => {
     // `Count %lld` crashes in de; fr has 2 of 4 strings. Unless missing blocks,
     // the listed issue is not why fr fails, and fixing it alone fails again.
@@ -1200,6 +1214,29 @@ describe('against a base branch', () => {
       expect(input.preExisting.length).toBeGreaterThan(0)
       expect(renderComment(input)).toContain('No new localization issues vs `origin/main`.')
       expect(renderSummary(input)).toContain('No new localization issues.')
+    })
+  })
+
+  describe('an approximate comparison', () => {
+    const caveat = 'no merge base between origin/main and HEAD, so this compares against the tip of @main'
+
+    it('qualifies the split on both surfaces, escaped', () => {
+      const backlog = rawCatalog({ Settings: settings })
+      const input = { ...comparedReport(backlog, backlog, 'ratchet'), baseCaveats: [caveat] }
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).toContain(
+          `> ⚠️ **Approximate comparison:** no merge base between origin/main and HEAD, so this ` +
+            'compares against the tip of @‍main',
+        )
+      }
+    })
+
+    it('says nothing when no comparison was made after all', () => {
+      // The base resolved to its tip with a warning, then could not be read,
+      // so full mode went on without a split; there is nothing to qualify.
+      const input = { ...cleanScenario(), baseCaveats: [caveat] }
+      expect(renderComment(input)).not.toContain('Approximate')
+      expect(renderSummary(input)).not.toContain('Approximate')
     })
   })
 
