@@ -1255,6 +1255,69 @@ describe('a substitution that is not all there', () => {
     ])
   })
 
+  describe('a plural variable with no value type', () => {
+    // Foundation shows "(null)" for every count of a stringsdict variable
+    // without NSStringFormatValueTypeKey, whatever its branches say.
+    const typeless = (en: string, de: string) =>
+      analyze(
+        assembleLegacyCatalogs([
+          { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(en)) },
+          { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(de)) },
+        ]),
+        defaultConfig(),
+      ).issues.map((i) => [i.severity, i.class, i.language, i.message, i.fingerprint])
+    const typed = format + files(forms('%d file', '%d files'))
+    const untyped = (spec: string) => format + files(forms('%d Datei', '%d Dateien'), spec)
+    const reported = (language: string) => [
+      'error',
+      'formatSpecifier',
+      language,
+      `${language} [files]: the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)`,
+      JSON.stringify(['files', 'valueType']),
+    ]
+
+    it('blocks it in a translation, absent or empty', () => {
+      expect(typeless(typed, untyped(''))).toEqual([reported('de')])
+      const empty = '<key>NSStringFormatValueTypeKey</key><string></string>'
+      expect(typeless(typed, untyped(empty))).toEqual([reported('de')])
+    })
+
+    it('blocks it in the source, once', () => {
+      const en = format + files(forms('%d file', '%d files'), '')
+      expect(typeless(en, untyped(''))).toEqual([reported('de'), reported('en')])
+      expect(typeless(en, format + files(forms('%d Datei', '%d Dateien')))).toEqual([reported('en')])
+    })
+
+    it('leaves alone a variable the format string does not use', () => {
+      const unused = '<key>NSStringLocalizedFormatKey</key><string>Dateien</string>'
+      const de = unused + files(forms('%d Datei', '%d Dateien'), '')
+      expect(typeless(typed, de).map((i) => i[3])).toEqual([
+        'de: expected %#@files@ at position 1, found nothing',
+      ])
+    })
+  })
+
+  it('blocks a catalog substitution with no formatSpecifier whose branches use %arg', () => {
+    // xcstringstool copies the source's type but leaves `%arg` as typed, so
+    // German shows "0x1p-1074rg Datei". Written as `%lld` it renders.
+    const de = (one: string, other: string) => ({
+      ...unit('%#@files@'),
+      substitutions: { files: { argNum: 1, ...plural({ one, other }) } },
+    })
+    const issues = (localization: unknown) =>
+      analyzeStrings({ files_k: { extractionState: 'manual', localizations: { en, de: localization } } })
+        .issues.filter((i) => i.class === 'formatSpecifier')
+        .map((i) => [i.severity, i.message, i.fingerprint])
+    expect(issues(de('%arg Datei', '%arg Dateien'))).toEqual([
+      [
+        'error',
+        'de [files]: the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed and it shows as a hex number',
+        JSON.stringify(['files', 'valueType']),
+      ],
+    ])
+    expect(issues(de('eine Datei', '%lld Dateien'))).toEqual([])
+  })
+
   it('blocks a dropped substitution that a change makes, in ratchet mode', () => {
     withTempDir((dir) => {
       const strings = (de: unknown) => json({ '%lld files': { localizations: { en, de } } })

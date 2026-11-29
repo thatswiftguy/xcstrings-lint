@@ -8,7 +8,7 @@ import {
   type SubstitutionTable,
 } from '../parse/format-specifiers.js'
 import { leafLabel, leafPathLabel } from '../parse/value-node.js'
-import type { CatalogEntry, CatalogFormat, LanguageCode, Leaf } from '../types.js'
+import type { CatalogEntry, CatalogFormat, LanguageCode, Leaf, Substitution } from '../types.js'
 import type { Rule } from './rule.js'
 
 /** One leaf held to a source string. */
@@ -36,6 +36,7 @@ export const formatSpecifierRule: Rule = {
   classes: ['formatSpecifier'],
 
   run({ assessment, report }) {
+    const { format } = assessment.catalog
     for (const { entry, source, pairs } of assessment.entries) {
       // Without a source string there is nothing to compare against, and
       // guessing one invents a mismatch for every key that is an identifier
@@ -74,6 +75,28 @@ export const formatSpecifierRule: Rule = {
         }
       }
 
+      // A substitution whose type the build never learns shows no number in
+      // the language that left it out, source or translation, and the
+      // comparison has no type to hold either side to.
+      const untyped = (language: LanguageCode, leaves: Leaf[], table: Substitutions): void => {
+        for (const { name, substitution } of untypedSubstitutions(format, leaves, table)) {
+          report({
+            class: 'formatSpecifier',
+            key: entry.key,
+            language,
+            loc: substitution.loc,
+            message: `${language} [${name}]: ${untypedMessage(format)}`,
+            fingerprint: JSON.stringify([name, 'valueType']),
+          })
+        }
+      }
+      // xcstringstool refuses a catalog whose source substitution has none
+      // ("Plural variation requires referencing the number"), so the build
+      // already says so there.
+      if (source.explicit && format !== 'xcstrings') {
+        untyped(assessment.sourceLanguage, source.leaves, source.substitutions)
+      }
+
       // The source language's own strings, held to the key where the key is
       // the argument list the code passes. Comparing translations with them
       // alone took an English `%@ messages` for the contract: English, which
@@ -110,6 +133,7 @@ export const formatSpecifierRule: Rule = {
 
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
+        untyped(pair.language, pair.leaves, substitutions)
 
         const compare = (leaf: Leaf): Comparison | undefined => {
           if (leaf.substitution === undefined) {
@@ -294,6 +318,60 @@ function readsTheCount(comparison: Comparison, position: number): boolean {
           parseFormatSpecifiers(`%${comparison.argument}`)[0]?.typeClass === 'integer'
         : specifier.typeClass === 'integer'),
   )
+}
+
+type Substitutions = Record<string, Substitution> | undefined
+
+/**
+ * Why an untyped substitution shows no number. A legacy table's
+ * substitutions are its stringsdict variables.
+ */
+const untypedMessage = (format: CatalogFormat): string =>
+  format === 'xcstrings'
+    ? 'the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed ' +
+      'and it shows as a hex number'
+    : 'the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)'
+
+/**
+ * The substitutions these strings' format strings use whose type the build
+ * never learns, by the name each is filed under.
+ *
+ * A stringsdict variable with no NSStringFormatValueTypeKey shows "(null)"
+ * for every count, whatever its branches say. A catalog substitution with no
+ * formatSpecifier is given the source's type, but xcstringstool leaves its
+ * `%arg` as typed, which reads as `%a`: "0x1p-1074rg Datei". With the count
+ * written out as `%lld` it renders, so only `%arg` is reported there.
+ *
+ * Not seen: a stringsdict device branch with a single plural, which is read
+ * as that branch's own plural and keeps no table entry.
+ */
+function untypedSubstitutions(
+  format: CatalogFormat,
+  leaves: Leaf[],
+  substitutions: Substitutions,
+): Array<{ name: string; substitution: Substitution }> {
+  const table = substitutions ?? {}
+  const found = new Map<string, Substitution>()
+  for (const leaf of leaves) {
+    if (leaf.substitution !== undefined) continue
+    for (const { kind, substitutionName } of parseFormatSpecifiers(leaf.unit.value)) {
+      if (kind !== 'substitution' || substitutionName === undefined) continue
+      // A stringsdict device branch files its plurals under its own label.
+      const scoped = `${substitutionName} (${leafPathLabel(leaf.path)})`
+      const name = leaf.path.length > 0 && Object.hasOwn(table, scoped) ? scoped : substitutionName
+      const substitution = Object.hasOwn(table, name) ? table[name] : undefined
+      if (substitution === undefined || substitution.formatSpecifier) continue
+      const shown =
+        format !== 'xcstrings' ||
+        leaves.some(
+          (branch) =>
+            branch.substitution === name &&
+            parseFormatSpecifiers(branch.unit.value).some((s) => s.kind === 'argument'),
+        )
+      if (shown) found.set(name, substitution)
+    }
+  }
+  return [...found].map(([name, substitution]) => ({ name, substitution }))
 }
 
 /**
