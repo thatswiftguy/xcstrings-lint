@@ -134,6 +134,105 @@ describe('the whole repository is the scope', () => {
   })
 })
 
+describe('a scan that matched files but has nothing to check', () => {
+  const thrownBy = (body: () => unknown): unknown => {
+    try {
+      body()
+    } catch (error) {
+      return error
+    }
+    return undefined
+  }
+
+  it('is a configuration error when no matched file is in an .lproj folder', () => {
+    // Regression: these were skipped one by one, and the run passed with
+    // "every language is fully translated across 2 files" -- even with the
+    // German file broken.
+    for (const german of ['"greeting" = "Hallo";\n', '"greeting" = "Hallo"\n"bye" = ;']) {
+      project(
+        {
+          'Localization/en.strings': '"greeting" = "Hello";\n"bye" = "Bye";\n',
+          'Localization/de.strings': german,
+        },
+        (dir) => {
+          const thrown = thrownBy(() => run(dir))
+          expect(thrown).toBeInstanceOf(ConfigError)
+          expect((thrown as ConfigError).message).toMatch(/none is a catalog/)
+          expect((thrown as ConfigError).message).toMatch(/<language>\.lproj/)
+          expect((thrown as ConfigError).message).toContain('Localization/de.strings')
+        },
+      )
+    }
+  })
+
+  it('is a configuration error when every table was left out by an ignore', () => {
+    project(
+      {
+        '.xcstrings-lint.yml': 'ignore:\n  files: [App/en.lproj/L.strings]\n',
+        'App/en.lproj/L.strings': '"a" = "A";\n',
+        'App/de.lproj/L.strings': '"b" = "B";\n',
+      },
+      (dir) => {
+        const thrown = thrownBy(() => run(dir))
+        expect(thrown).toBeInstanceOf(ConfigError)
+        expect((thrown as ConfigError).message).toMatch(/ignore\.files/)
+      },
+    )
+  })
+
+  it('checks the real catalogs and says which stray files it skipped', () => {
+    project(
+      {
+        'App/L.xcstrings': catalog({
+          a: { localizations: { en: unit('translated', 'A'), de: unit('translated', 'Ah') } },
+        }),
+        'Scripts/template.strings': '"x" = "y";\n',
+      },
+      (dir) => {
+        const notices: string[] = []
+        const result = run(dir, { onNotice: (message) => notices.push(message) })
+        expect(exitCodeFor(result)).toBe(0)
+        // Only what was read counts as checked.
+        expect(result.report.filesScanned).toBe(1)
+        expect(notices.join('\n')).toContain('Scripts/template.strings')
+      },
+    )
+  })
+
+  it('still reports a catalog that cannot be parsed as a parse error', () => {
+    project({ 'App/L.xcstrings': '{ not json' }, (dir) => {
+      const result = run(dir)
+      expect(exitCodeFor(result)).toBe(2)
+    })
+  })
+
+  it('does not hold the base to it: a change may add the first catalog', () => {
+    withTempDir((dir) => {
+      const first = catalog({
+        done: { localizations: { en: unit('translated', 'D'), de: unit('translated', 'De') } },
+        gap: { localizations: { en: unit('translated', 'G') } },
+      })
+      branchRepo(dir, { 'README.md': 'nothing yet' }, { 'App/L.xcstrings': first })
+      const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.newIssues.map((i) => i.key)).toEqual(['gap'])
+    })
+  })
+
+  it('rejects an empty required list', () => {
+    project(
+      {
+        '.xcstrings-lint.yml': 'required: []\n',
+        'App/L.xcstrings': catalog({ a: { localizations: { en: unit('translated', 'A') } } }),
+      },
+      (dir) => {
+        const thrown = thrownBy(() => run(dir, { configExplicit: true }))
+        expect(thrown).toBeInstanceOf(ConfigError)
+        expect((thrown as ConfigError).message).toMatch(/required: must list at least one language/)
+      },
+    )
+  })
+})
+
 describe('configuration errors surface as ConfigError', () => {
   it('when a named config file is missing', () => {
     expect(() => run(CLEAN, { configPath: 'nope.yml', configExplicit: true })).toThrowError(

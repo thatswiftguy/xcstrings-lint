@@ -98,6 +98,22 @@ export function lint(options: LintOptions): LintResult {
     )
   }
 
+  // Files that matched but cannot be catalogs: a .strings outside an .lproj
+  // folder has no language. Alongside real catalogs, a stray one is worth a
+  // line in the log; with nothing else, the run has read nothing at all,
+  // which is the same failure as matching nothing -- a green check over
+  // files it never parsed, a broken one included.
+  const stray = head.matched.filter((path) => !isReadAsCatalog(path))
+  if (head.catalogs.length === 0 && head.errors.length === 0) {
+    throw new ConfigError(nothingToCheck(head.matched, stray, config))
+  }
+  if (stray.length > 0) {
+    options.onNotice?.(
+      `${stray.length} matched file(s) are not in a <language>.lproj folder, so they have no ` +
+        `language and are not checked: ${listed(stray)}`,
+    )
+  }
+
   const sparse = sparseCheckoutExclusions(options.cwd)
   if (sparse) noticeSparseCheckout(sparse, config, options.onNotice)
 
@@ -123,7 +139,7 @@ export function lint(options: LintOptions): LintResult {
       config,
       mode,
       threshold,
-      filesScanned: head.matched.length,
+      filesScanned: head.matched.length - stray.length,
       ...(comparison ? { comparison } : {}),
     }),
   }
@@ -132,6 +148,34 @@ export function lint(options: LintOptions): LintResult {
 interface Baseline {
   label: string
   scan: ReturnType<typeof scan>
+}
+
+/** A file the scan reads as (part of) a catalog, rather than skipping. */
+function isReadAsCatalog(path: string): boolean {
+  return path.endsWith('.xcstrings') || legacyFileInfo(path) !== undefined
+}
+
+function listed(paths: string[]): string {
+  const more = paths.length > 10 ? `, and ${paths.length - 10} more` : ''
+  return `${paths.slice(0, 10).join(', ')}${more}`
+}
+
+/** Why a scan that matched files has no catalog to check. */
+function nothingToCheck(matched: string[], stray: string[], config: ResolvedConfig): string {
+  const where = config.source ? ` in ${config.source}` : ''
+  if (stray.length === matched.length) {
+    return (
+      `matched ${matched.length} file(s), but none is a catalog: .strings and .stringsdict ` +
+      'files are only read from inside a <language>.lproj folder, such as ' +
+      `de.lproj/Localizable.strings. Matched: ${listed(stray)}.\n\n` +
+      `Check the "paths" option${where}.`
+    )
+  }
+  return (
+    `matched ${matched.length} catalog file(s), but no catalog was left to check: a legacy ` +
+    "table whose source language's file is ignored is not checked at all.\n\n" +
+    `Check the "ignore.files" option${where}.`
+  )
 }
 
 /**

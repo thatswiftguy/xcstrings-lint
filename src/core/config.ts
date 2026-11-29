@@ -111,7 +111,12 @@ const fileSchema = z
       })
       .optional(),
     sourceLanguage: nonEmptyString.optional(),
-    required: z.array(nonEmptyString).optional(),
+    // Empty would gate nothing and still pass every run; leaving the option
+    // out is how to gate every language found.
+    required: z
+      .array(nonEmptyString)
+      .min(1, 'must list at least one language (leave it out to gate every language found)')
+      .optional(),
     failOn: z.array(stateClassSchema).optional(),
     warnOn: z.array(stateClassSchema).optional(),
     ignore: z
