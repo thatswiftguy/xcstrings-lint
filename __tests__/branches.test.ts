@@ -1205,6 +1205,44 @@ describe('a substitution that is not all there', () => {
     }
   })
 
+  it('blocks a substitution without other that is used only inside another one', () => {
+    // Regression: only references in the format string itself were followed.
+    // xcstringstool compiles `%2$#@folders@` inside the branches of `files`,
+    // and Foundation shows "5 Dateien in (null)": a plural-coverage warning,
+    // or nothing at all in a language with no plural data, at 100%.
+    const nested = (files: [string, string], folders: Forms) => ({
+      ...unit('%#@files@'),
+      substitutions: {
+        files: {
+          argNum: 1,
+          formatSpecifier: 'lld',
+          ...plural({ one: `%arg ${files[0]} in %#@folders@`, other: `%arg ${files[1]} in %#@folders@` }),
+        },
+        folders: { argNum: 2, formatSpecifier: 'lld', ...plural(folders) },
+      },
+    })
+    const english = nested(['file', 'files'], { one: '%arg folder', other: '%arg folders' })
+    for (const en of [english, undefined]) {
+      const result = analyzeStrings({
+        k: {
+          extractionState: 'manual',
+          localizations: {
+            ...(en ? { en } : {}),
+            de: nested(['Datei', 'Dateien'], { one: '%arg Ordner' }),
+            xx: nested(['xx', 'xx'], { one: '%arg xx' }),
+            fr: nested(['fichier', 'fichiers'], { one: '%arg dossier', other: '%arg dossiers' }),
+          },
+        },
+      })
+      expect(described(result.issues).filter((i) => !i.includes('orphanKey'))).toEqual([
+        'error missing k de missing folders / plural.other',
+        'error missing k xx missing folders / plural.other',
+      ])
+      expect(result.coverage.de).toMatchObject({ translated: 0 })
+      expect(result.coverage.fr).toMatchObject({ translated: 1 })
+    }
+  })
+
   it('leaves alone a substitution the translation defines and does not use', () => {
     const { issues } = analyzeStrings({
       '%lld files': {
@@ -1815,6 +1853,29 @@ describe('a substitution that is not all there', () => {
       expect(coverage.de).toMatchObject({ translated: 0 })
       expect(coverage.fr).toMatchObject({ translated: 1 })
     }
+  })
+
+  it('blocks a stringsdict variable without other used only inside another variable', () => {
+    // "%d Dateien in %#@folders@" with folders {one} shows "5 Dateien in (null)".
+    const nested = (folders: string, file: string, many: string) =>
+      format +
+      files(forms(`%1$d ${file} in %2$#@folders@`, `%1$d ${many} in %2$#@folders@`)) +
+      '<key>folders</key><dict>' +
+      '<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+      `<key>NSStringFormatValueTypeKey</key><string>d</string>${folders}</dict>`
+    const table = (de: string) => [
+      {
+        path: 'App/en.lproj/L.stringsdict',
+        buffer: Buffer.from(stringsdict(nested(forms('%d folder', '%d folders'), 'file', 'files'))),
+      },
+      { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(de)) },
+    ]
+    const short = nested('<key>one</key><string>%d Ordner</string>', 'Datei', 'Dateien')
+    const { issues, coverage } = analyze(assembleLegacyCatalogs(table(short)), defaultConfig())
+    expect(described(issues)).toEqual(['error missing file_count de missing folders / plural.other'])
+    expect(coverage.de).toMatchObject({ translated: 0 })
+    const complete = nested(forms('%d Ordner', '%d Ordnern'), 'Datei', 'Dateien')
+    expect(described(analyze(assembleLegacyCatalogs(table(complete)), defaultConfig()).issues)).toEqual([])
   })
 
   it('blocks a dropped substitution that a change makes, in ratchet mode', () => {

@@ -452,14 +452,21 @@ function absentSubstitutionBranches(
 ): string[] {
   const translating = new Map<string, string>()
   for (const [target, from] of substitutionSources) translating.set(from, target)
-  const references = referencedSubstitutions(direct, localization.substitutions)
+  const references = reachedSubstitutions(direct, localization.substitutions)
   const referenced = new Set(references.map(({ name }) => name))
 
   const absent: string[] = []
   const checked = new Set<string>()
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
-  for (const { name: from } of referencedSubstitutions(sourceRoot, source.substitutions)) {
+  const atRoot = new Set(
+    referencedSubstitutions(sourceRoot, source.substitutions).map(({ name }) => name),
+  )
+  for (const { name: from } of reachedSubstitutions(sourceRoot, source.substitutions)) {
     const name = translating.get(from)
+    // One the source shows only inside another's branches is held to the
+    // translation's of the same name. A translation without one may say
+    // that count another way, which the format check reads.
+    if (name === undefined && !atRoot.has(from)) continue
     // Referenced but not defined: reported as such, not branch by branch.
     if (name === undefined && referenced.has(from)) continue
     if (name !== undefined) checked.add(name)
@@ -476,8 +483,10 @@ function absentSubstitutionBranches(
     }
   }
 
-  // Only the ones the format string uses: a substitution nothing references
-  // is never shown, so its forms cannot be missing from anything.
+  // Only the ones a format string reaches: a substitution nothing references
+  // is never shown, so its forms cannot be missing from anything. One named
+  // only in another's branches is shown all the same, and without `other`
+  // "5 Dateien in (null)".
   for (const { name, defined } of references) {
     if (!defined || checked.has(name)) continue
     const node = localization.substitutions?.[name]
@@ -576,6 +585,31 @@ function referencedSubstitutions(
     }
   }
   return [...seen.values()]
+}
+
+/**
+ * Every substitution these strings reach: each one they reference, and each
+ * one referenced in the branches of one reached -- `%arg files in
+ * %#@folders@` reaches `folders`. A reference in a branch is looked up where
+ * the substitution itself was: a stringsdict device branch files both of its
+ * plurals under its own label.
+ */
+function reachedSubstitutions(
+  leaves: Leaf[],
+  substitutions: Record<string, Substitution> | undefined,
+): SubstitutionReference[] {
+  const table = substitutions ?? {}
+  const reached = new Map<string, SubstitutionReference>()
+  const queue = referencedSubstitutions(leaves, substitutions)
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    if (reached.has(next.name)) continue
+    reached.set(next.name, next)
+    const node = Object.hasOwn(table, next.name) ? table[next.name] : undefined
+    const at = next.leaf.path
+    const branches = collectLeaves(node).map((leaf) => ({ ...leaf, path: at }))
+    queue.push(...referencedSubstitutions(branches, substitutions))
+  }
+  return [...reached.values()]
 }
 
 /** A substitution some format string references. */
