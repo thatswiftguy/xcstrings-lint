@@ -45,7 +45,7 @@ inputs:
 
 outputs:
   passed:
-    description: 'true | false'
+    description: 'true | false. Also false when the check could not run (exit 2)'
   coverage:
     description: 'JSON object of language -> coverage percent'
   issue-count:
