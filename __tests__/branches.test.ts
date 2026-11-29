@@ -1131,6 +1131,82 @@ describe('a substitution that is not all there', () => {
     ])
   })
 
+  describe('a plural said with the substitution on one side and without it on the other', () => {
+    // xcstringstool compiles each language on its own, and a plural on the
+    // localization varies by the one number its string reads: German
+    // `variations.plural` against an English `%#@files@` prints "1 Datei" and
+    // "5 Dateien", and so does the mirror image.
+    const de = plural({ one: '%lld Datei', other: '%lld Dateien' })
+
+    it('accepts a translation that varies by plural itself', () => {
+      // Regression: German was held to `[[]]`, a plain string, and was
+      // "missing files / plural.one, files / plural.other" at 0% coverage.
+      const { issues, coverage } = check({
+        de,
+        fr: plural({ one: '%lld fichier', other: '%lld fichiers' }),
+        ru: plural({ one: '%lld файл', few: '%lld файла', many: '%lld файлов', other: '%lld файла' }),
+      })
+      expect(issues).toEqual([])
+      for (const language of ['de', 'fr', 'ru']) {
+        expect(coverage[language]).toMatchObject({ translated: 1 })
+      }
+    })
+
+    it('accepts it where the source says more around the one number', () => {
+      for (const [key, root, argNum, translation] of [
+        ['Found %lld files', 'Found %#@files@', 1, plural({ one: '%lld Datei gefunden', other: '%lld Dateien gefunden' })],
+        [
+          '%@ uploaded %lld photos',
+          '%1$@ uploaded %2$#@files@',
+          2,
+          plural({ one: '%1$@ hat %2$lld Foto hochgeladen', other: '%1$@ hat %2$lld Fotos hochgeladen' }),
+        ],
+      ] as const) {
+        const source = withFiles(root, { argNum, forms: { one: '%arg file', other: '%arg files' } })
+        const { issues } = analyzeStrings({ [key]: { localizations: { en: source, de: translation } } })
+        expect(described(issues)).toEqual([])
+      }
+    })
+
+    it('still wants the forms its language uses, and other', () => {
+      expect(check({ de: plural({ other: '%lld Dateien' }) }).issues).toEqual([
+        'error missing %lld files de missing plural.one',
+      ])
+      expect(check({ de: plural({ one: '%lld Datei' }) }).issues).toEqual([
+        'error missing %lld files de missing plural.other',
+      ])
+    })
+
+    it('does not guess which of two numbers a plural varies by', () => {
+      // xcstringstool cannot infer it either, and asks for a substitution.
+      const source = withFiles('%1$lld of %2$#@files@', { argNum: 2, forms: { one: '%arg file', other: '%arg files' } })
+      const translation = plural({ one: '%1$lld von %2$lld Datei', other: '%1$lld von %2$lld Dateien' })
+      const { issues } = analyzeStrings({
+        '%lld of %lld files': { localizations: { en: source, de: translation } },
+      })
+      expect(described(issues)).toEqual([
+        'error missing %lld of %lld files de missing files / plural.one, files / plural.other',
+      ])
+    })
+
+    it('accepts a substitution in a translation of a plural the source varies by itself', () => {
+      // The mirror image, which main blocked too.
+      const en = plural({ one: '%lld file', other: '%lld files' })
+      const files = (forms: Forms) => withFiles('%#@files@', { forms })
+      const result = analyzeStrings({
+        '%lld files': {
+          localizations: {
+            en,
+            de: files({ one: '%arg Datei', other: '%arg Dateien' }),
+            fr: files({ other: '%arg fichiers' }),
+          },
+        },
+      })
+      expect(described(result.issues)).toEqual(['error missing %lld files fr missing files / plural.one'])
+      expect(result.coverage.de).toMatchObject({ translated: 1 })
+    })
+  })
+
   it('blocks a substitution that reads another argument than the source’s', () => {
     const photos = (root: string, argNum: number, one: string, other: string) => ({
       ...unit(root),

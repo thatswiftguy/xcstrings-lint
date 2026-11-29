@@ -180,9 +180,18 @@ function assessPair(
   // The branches it does have are still read: with `missing` switched off,
   // one of them marked new is what there is to report.
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
+  const counted = pluralThroughSubstitution(sourceRoot, localization, direct, substitutionSources)
+  const rootAbsent = counted
+    ? absentBranches(sourceRoot, counted.paths, counted.node, language).map(
+        (label) => `${counted.name} / ${label}`,
+      )
+    : absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language)
+  // One set: a plural short of `other` is short of it whichever way it is read.
   const absent = [
-    ...absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language),
-    ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+    ...new Set([
+      ...rootAbsent,
+      ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+    ]),
   ]
   // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
   // forms and nothing to put them in: Foundation throws when it is looked up.
@@ -386,7 +395,12 @@ function absentBranches(
  * warning -- with no warning at all in a language we have no plural data for.
  *
  * A translation whose format string does not use the substitution at all said
- * it another way; that is a plain string, as far as this goes.
+ * it another way; that is a plain string, as far as this goes -- unless it
+ * varies by plural itself where the substitution is the only number the
+ * source reads. Then its own plural is the substitution's, and its own
+ * branches are held to the substitution's: German `variations.plural` for an
+ * English `%#@files@` compiles and prints "1 Datei" and "5 Dateien", and was
+ * "missing files / plural.one, files / plural.other".
  *
  * A substitution the translation uses and the source does not -- under a
  * plain source string, or in a table with no source file -- has no source
@@ -413,9 +427,14 @@ function absentSubstitutionBranches(
     // Referenced but not defined: reported as such, not branch by branch.
     if (name === undefined && referenced.has(from)) continue
     if (name !== undefined) checked.add(name)
+    const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from)
+    if (name === undefined && soleCount(sourceRoot) === from && variesByPlural(direct)) {
+      const paths = direct.map((leaf) => leaf.path)
+      absent.push(...absentBranches(sourceLeaves, paths, localization, language))
+      continue
+    }
     const node = name === undefined ? undefined : localization.substitutions?.[name]
     const paths = node ? collectLeaves(node).map((leaf) => leaf.path) : [[]]
-    const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from)
     for (const label of absentBranches(sourceLeaves, paths, node, language)) {
       absent.push(`${name ?? from} / ${label}`)
     }
@@ -429,6 +448,58 @@ function absentSubstitutionBranches(
     for (const label of absentBranches([], [], node, language)) absent.push(`${name} / ${label}`)
   }
   return absent
+}
+
+/**
+ * The substitution a translation says a source plural through: German
+ * `%#@files@` with `one` and `other` for an English `variations.plural`. It
+ * is held to the source's plural branches in place of its own format string,
+ * which was "missing plural.one, plural.other" -- though it compiles and
+ * prints "1 Datei" and "5 Dateien". The mirror image of the translation
+ * that varies by plural where the source uses a substitution.
+ */
+function pluralThroughSubstitution(
+  sourceRoot: Leaf[],
+  localization: Localization,
+  direct: Leaf[],
+  substitutionSources: ReadonlyMap<string, string>,
+): { name: string; node: Substitution; paths: VariationStep[][] } | undefined {
+  if (!variesByPlural(sourceRoot)) return undefined
+  const name = soleCount(direct)
+  // One the source has too is checked against the source's own.
+  if (name === undefined || substitutionSources.has(name)) return undefined
+  const table = localization.substitutions ?? {}
+  const node = Object.hasOwn(table, name) ? table[name] : undefined
+  const paths = collectLeaves(node).map((leaf) => leaf.path)
+  // With nothing in it, it names no substitution, and is reported as that.
+  return node && paths.length > 0 ? { name, node, paths } : undefined
+}
+
+/**
+ * The substitution a string is a plural through, when it is the only number
+ * the string reads: `%#@files@`, `Found %#@files@` or
+ * `%1$@ uploaded %2$#@photos@`, never `%1$lld of %2$#@files@`. A plural on a
+ * localization varies by the one number its string reads -- xcstringstool
+ * infers it, and with two numbers refuses to guess -- so for these the
+ * substitution and a plural on the localization say the same thing.
+ */
+function soleCount(root: Leaf[]): string | undefined {
+  const [only, ...rest] = root
+  if (!only || rest.length > 0 || only.path.length > 0) return undefined
+  let name: string | undefined
+  for (const specifier of parseFormatSpecifiers(only.unit.value)) {
+    if (specifier.kind === 'substitution' && name === undefined) {
+      name = specifier.substitutionName
+      continue
+    }
+    const text = specifier.typeClass === 'object' || specifier.typeClass === 'string'
+    if (specifier.kind !== 'conversion' || !text || specifier.consumesExtraArgs) return undefined
+  }
+  return name
+}
+
+function variesByPlural(leaves: Leaf[]): boolean {
+  return leaves.some((leaf) => leaf.path.some((step) => step.kind === 'plural'))
 }
 
 /**
