@@ -228,8 +228,11 @@ function madeWorse(
     if (!INCOMPLETE_CLASSES.has(issue.class)) continue
     const pair = issuePair(issue)
     const rank = SEVERITY_RANK[issue.severity]
-    if (fresh.has(issue)) untranslated.set(pair, Math.max(untranslated.get(pair) ?? 0, rank))
-    else if (rank > (stillUntranslated.get(pair)?.rank ?? 0)) stillUntranslated.set(pair, { rank, issue })
+    if (fresh.has(issue)) {
+      untranslated.set(pair, Math.max(untranslated.get(pair) ?? 0, rank))
+    } else if (rank > (stillUntranslated.get(pair)?.rank ?? 0)) {
+      stillUntranslated.set(pair, { rank, issue })
+    }
   }
   const texts = headTexts(head)
   for (const issue of leftOver) {
@@ -245,9 +248,8 @@ function madeWorse(
     if (kept === undefined || severity > kept.rank) continue
     const left = texts(kept.issue)
     const branch = mismatchBranch(issue)
-    const gone =
-      left.length === 0 || (branch !== undefined && !left.some((leaf) => leafLabel(leaf) === branch))
-    if (gone) worse.add(issue)
+    const emptied = branch !== undefined && !left.some((leaf) => leafLabel(leaf) === branch)
+    if (left.length === 0 || emptied) worse.add(issue)
   }
   return worse
 }
@@ -284,7 +286,8 @@ function mismatchBranch(issue: Issue): string | undefined {
   }
   if (!Array.isArray(parsed) || parsed.length !== 3) return undefined
   const [label, position, kind] = parsed as unknown[]
-  const mismatch = typeof position === 'number' && typeof kind === 'string' && MISMATCH_KINDS.has(kind)
+  const mismatch =
+    typeof position === 'number' && typeof kind === 'string' && MISMATCH_KINDS.has(kind)
   return mismatch && typeof label === 'string' ? label : undefined
 }
 

@@ -78,7 +78,8 @@ export const formatSpecifierRule: Rule = {
           table: Substitutions,
           translates: ReadonlyMap<string, string> = new Map(),
         ): void => {
-          for (const { name, raw, position, argNum, substitution } of writtenAgainstArgNum(leaves, table)) {
+          for (const written of writtenAgainstArgNum(leaves, table)) {
+            const { name, raw, position, argNum, substitution } = written
             const from = translates.get(name) ?? name
             if ((source.substitutions?.[from]?.argNum ?? argNum) !== argNum) continue
             if (!(sourceReads.get(from)?.includes(position) ?? true)) continue
@@ -95,7 +96,9 @@ export const formatSpecifierRule: Rule = {
             })
           }
         }
-        if (source.explicit) contradicted(assessment.sourceLanguage, source.leaves, source.substitutions)
+        if (source.explicit) {
+          contradicted(assessment.sourceLanguage, source.leaves, source.substitutions)
+        }
         for (const pair of pairs) {
           const table = entry.localizations[pair.language]?.substitutions
           contradicted(pair.language, pair.leaves, table, pair.substitutionSources)
@@ -157,7 +160,8 @@ export const formatSpecifierRule: Rule = {
             formatted: true,
           }).flatMap((mismatch) => {
             if (mismatch.kind !== 'missing') return [mismatch]
-            return reread === undefined ? [] : [{ ...mismatch, message: `${mismatch.message}; ${reread}` }]
+            if (reread === undefined) return []
+            return [{ ...mismatch, message: `${mismatch.message}; ${reread}` }]
           })
           if (mismatches.some((mismatch) => mismatch.kind !== 'width')) broken.add(leaf)
 
@@ -457,12 +461,14 @@ function untypedSubstitutions(
 }
 
 /** The arguments each `%#@name@` in these strings reads, as the format check reads them. */
-function substitutionPositions(leaves: Leaf[], substitutions: Substitutions): Map<string, number[]> {
+function substitutionPositions(
+  leaves: Leaf[],
+  substitutions: Substitutions,
+): Map<string, number[]> {
   const reads = new Map<string, number[]>()
   for (const leaf of leaves) {
-    for (const { kind, substitutionName: name, position } of parseFormatSpecifiers(leaf.unit.value, {
-      substitutions,
-    })) {
+    for (const specifier of parseFormatSpecifiers(leaf.unit.value, { substitutions })) {
+      const { kind, substitutionName: name, position } = specifier
       if (kind !== 'substitution' || name === undefined) continue
       reads.set(name, [...(reads.get(name) ?? []), position])
     }
@@ -504,7 +510,7 @@ function writtenAgainstArgNum(leaves: Leaf[], substitutions: Substitutions): Wri
       const shows = leaves.some(
         (branch) =>
           branch.substitution === name &&
-          parseFormatSpecifiers(branch.unit.value).some((specifier) => specifier.kind === 'argument'),
+          parseFormatSpecifiers(branch.unit.value).some((other) => other.kind === 'argument'),
       )
       const id = `${name}\u0000${position}`
       if (shows && !found.has(id)) found.set(id, { name, raw, position, argNum, substitution })
