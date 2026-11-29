@@ -1,10 +1,11 @@
 import type { AnnotationProperties } from '@actions/core'
 import { ConfigError } from '../core/config.js'
 import { BaseRefError } from '../core/revision.js'
-import { CatalogParseError } from '../core/types.js'
+import { CatalogParseError, type Issue } from '../core/types.js'
 import { exitCodeFor, type LintResult } from '../lint.js'
 import { planAnnotations } from '../report/annotations.js'
 import { renderComment, truncate } from '../report/comment.js'
+import { warningIssues, type ReportInput } from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
 import { readInputs, type ActionInputs } from './inputs.js'
 
@@ -79,7 +80,7 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
 
   const report = result.report
   if (inputs.annotations) {
-    const dropped = emitAnnotations(rt, [...report.blocking, ...report.nonBlocking])
+    const dropped = emitAnnotations(rt, annotatedIssues(report))
     if (dropped > 0) report.annotationsDropped = dropped
   }
 
@@ -106,8 +107,24 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
   return 0
 }
 
+/**
+ * The issues worth an inline annotation: what blocks, and the warnings this
+ * change is responsible for.
+ *
+ * Not every non-blocking issue. In ratchet mode the backlog is non-blocking but
+ * keeps its error severity, and planAnnotations levels by severity -- so the
+ * backlog came out as red errors that took all ten slots ahead of the one new
+ * issue that actually failed the step, and showed up on passing runs too. The
+ * backlog has its own section in the comment and the summary; it does not
+ * need to be in the checks UI as well. With this set every error annotation is
+ * a blocking issue, and errors sort first, so what blocks always gets a slot.
+ */
+export function annotatedIssues(report: ReportInput): Issue[] {
+  return [...report.blocking, ...warningIssues(report)]
+}
+
 /** Emit inline annotations and return how many the per-level cap discarded. */
-function emitAnnotations(rt: ActionRuntime, issues: Parameters<typeof planAnnotations>[0]): number {
+function emitAnnotations(rt: ActionRuntime, issues: Issue[]): number {
   const plan = planAnnotations(issues)
   for (const annotation of plan.annotations) {
     const properties = {

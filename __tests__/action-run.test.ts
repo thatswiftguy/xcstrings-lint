@@ -2,7 +2,15 @@ import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action/run.js'
 import { COMMENT_MARKER } from '../src/report/comment.js'
 import { fixturePath } from './helpers.js'
-import { catalog, fakeRuntime, unit, withProject, withRepo } from './runtime.js'
+import {
+  catalog,
+  fakeRuntime,
+  issueAnnotations,
+  unit,
+  withProject,
+  withRepo,
+  type Recorded,
+} from './runtime.js'
 
 /**
  * `runAction` is everything the step does between reading its inputs and
@@ -148,5 +156,90 @@ describe('outputs and surfaces on a completed run', () => {
     await runAction(rt)
     expect(seen.summaries).toHaveLength(1)
     expect(seen.summaries[0]).toContain('xcstrings-lint — failed')
+  })
+})
+
+describe('annotations', () => {
+  /** `count` keys with no German, and one that has it so German is a target. */
+  function backlog(count: number, extra: Record<string, unknown> = {}): string {
+    const strings: Record<string, unknown> = {
+      ok_translated: {
+        localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') },
+      },
+    }
+    for (let i = 0; i < count; i++) {
+      const key = `a_backlog_${String(i).padStart(2, '0')}`
+      strings[key] = { localizations: { en: unit('translated', key) } }
+    }
+    return catalog({ ...strings, ...extra })
+  }
+  const newGap = { z_new_pay_button: { localizations: { en: unit('translated', 'Pay') } } }
+  const errorTitles = (seen: Recorded) =>
+    seen.errors.filter((a) => a.properties?.file).map((a) => a.properties?.title)
+
+  it('annotates the issue that blocks in ratchet mode, not the backlog ahead of it', async () => {
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(25) },
+      { 'App/Localizable.xcstrings': backlog(25, newGap) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(1)
+        // The comment calls the backlog "not introduced by this change"; the
+        // checks UI must not file it as the reason the step failed.
+        expect(errorTitles(seen)).toEqual(['Missing translation: z_new_pay_button'])
+      },
+    )
+  })
+
+  it('shows no error annotations on a passing ratchet run with a backlog', async () => {
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(3) },
+      { 'App/Localizable.xcstrings': backlog(3) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.errors).toEqual([])
+        // The counts are still the whole truth; only the annotations narrow.
+        expect(seen.outputs['warning-count']).toBe('3')
+        expect(seen.outputs['pre-existing-count']).toBe('3')
+      },
+    )
+  })
+
+  it('still annotates the backlog as errors in full mode, where it blocks', async () => {
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(3) },
+      { 'App/Localizable.xcstrings': backlog(3, newGap) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(1)
+        expect(errorTitles(seen)).toEqual([
+          'Missing translation: a_backlog_00',
+          'Missing translation: a_backlog_01',
+          'Missing translation: a_backlog_02',
+          'Missing translation: z_new_pay_button',
+        ])
+      },
+    )
+  })
+
+  it('still annotates a new warning in ratchet mode', async () => {
+    const review = {
+      z_review: {
+        localizations: { en: unit('translated', 'Later'), de: unit('needs_review', 'Später') },
+      },
+    }
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(2) },
+      { 'App/Localizable.xcstrings': backlog(2, review) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.errors).toEqual([])
+        expect(issueAnnotations(seen).map((a) => a.properties?.title)).toEqual([
+          'Translation needs review: z_review',
+        ])
+      },
+    )
   })
 })
