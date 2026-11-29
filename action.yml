@@ -24,6 +24,12 @@ inputs:
     description: 'Post a sticky PR comment'
     required: false
     default: 'true'
+  comment-tag:
+    # Jobs with different `config` inputs already get a comment each; this is
+    # for jobs that share a config, e.g. a matrix over `mode`.
+    description: 'Gives this job its own sticky comment, apart from other jobs that run the action on the same PR (letters, digits, . _ / -). Defaults to the config path'
+    required: false
+    default: ''
   annotations:
     description: 'Emit inline file annotations'
     required: false
@@ -39,7 +45,7 @@ inputs:
 
 outputs:
   passed:
-    description: 'true | false'
+    description: 'true | false. Also false when the check could not run (exit 2)'
   coverage:
     description: 'JSON object of language -> coverage percent'
   issue-count:

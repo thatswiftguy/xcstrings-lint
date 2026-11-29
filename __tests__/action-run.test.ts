@@ -1,0 +1,482 @@
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { runAction } from '../src/action/run.js'
+import { ConfigError } from '../src/core/config.js'
+import { COMMENT_MARKER, isOurComment } from '../src/report/comment.js'
+import { fixturePath } from './helpers.js'
+import {
+  catalog,
+  fakeRuntime,
+  issueAnnotations,
+  unit,
+  withProject,
+  withRepo,
+  type Recorded,
+} from './runtime.js'
+
+/**
+ * `runAction` is everything the step does between reading its inputs and
+ * exiting. `lint.test.ts` pins what the engine decides; this pins what the
+ * action then *does* with it -- the exit code a workflow sees, the outputs it
+ * reads and what it posts -- which used to be reachable only from a runner.
+ */
+
+const CLEAN = fixturePath('project-clean')
+const BROKEN = fixturePath('project-broken')
+
+const translated = catalog({
+  greeting: { localizations: { en: unit('translated', 'Hi'), de: unit('translated', 'Hallo') } },
+})
+
+describe('exit codes', () => {
+  it('0 when the project is clean', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    expect(await runAction(rt)).toBe(0)
+    expect(seen.failed).toEqual([])
+    expect(seen.outputs.passed).toBe('true')
+  })
+
+  it('1 when there are blocking issues', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: BROKEN })
+    expect(await runAction(rt)).toBe(1)
+    expect(seen.failed).toHaveLength(1)
+    expect(seen.failed[0]).toMatch(/localization issues found/)
+    expect(seen.outputs.passed).toBe('false')
+  })
+
+  it('0 with a warning when fail is false', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: BROKEN, inputs: { fail: 'false' } })
+    expect(await runAction(rt)).toBe(0)
+    expect(seen.failed).toEqual([])
+    expect(seen.warnings.map((w) => w.message)).toContainEqual(
+      expect.stringContaining('(fail: false, not blocking)'),
+    )
+  })
+
+  it('2, not 1, when a catalog cannot be parsed', async () => {
+    await withProject({ 'App/L.xcstrings': '<<<<<<< HEAD\n{}\n' }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/Could not read 1 catalog file/)
+      expect(seen.errors.some((e) => e.properties?.title === 'Unreadable catalog')).toBe(true)
+    })
+  })
+
+  it('2 when the base branch cannot be parsed', async () => {
+    await withRepo(
+      { 'App/L.xcstrings': '{ not json' },
+      { 'App/L.xcstrings': translated },
+      async (dir) => {
+        const { rt } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(2)
+      },
+    )
+  })
+
+  it.each([
+    ['threshold', '90%'],
+    ['mode', 'foo'],
+    ['comment', 'yes'],
+    ['fail', 'maybe'],
+  ])('2 when the %s input is invalid (%s)', async (name, value) => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs: { [name]: value } })
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.failed.join('\n')).toContain(name)
+  })
+
+  it('2 when the globs match nothing', async () => {
+    await withProject({ 'README.md': 'no catalogs here' }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/no catalog files matched/)
+    })
+  })
+
+  it('2 when a named config file is missing', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs: { config: 'nope.yml' } })
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.failed.join('\n')).toMatch(/nope\.yml/)
+  })
+
+  it('2 when ratchet mode has no base to compare against', async () => {
+    await withRepo({ 'App/L.xcstrings': translated }, {}, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/Ratchet mode/)
+    })
+  })
+
+  it('1 for an unexpected crash, with the stack in the log', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    rt.lint = () => {
+      throw new TypeError('boom')
+    }
+    expect(await runAction(rt)).toBe(1)
+    expect(seen.failed.join('\n')).toMatch(/TypeError: boom/)
+  })
+})
+
+describe('a run that cannot reach a verdict', () => {
+  const conflicted = '{\n<<<<<<< HEAD\n  "sourceLanguage": "en"\n=======\n}\n'
+
+  it('replaces the previous verdict in the sticky comment', async () => {
+    await withProject({ 'App/L.xcstrings': translated }, async (dir) => {
+      // One comment, edited in place, as postComment does on a real PR.
+      let sticky = ''
+      const post = async (body: string) => void (sticky = body)
+
+      expect(await runAction(fakeRuntime({ cwd: dir, postComment: post }).rt)).toBe(0)
+      expect(sticky).toContain('**passed**')
+
+      writeFileSync(join(dir, 'App/L.xcstrings'), conflicted)
+      const { rt, seen } = fakeRuntime({ cwd: dir, postComment: post })
+      expect(await runAction(rt)).toBe(2)
+      expect(sticky).not.toContain('passed')
+      expect(sticky).toContain('could not run')
+      expect(sticky).toContain('App/L.xcstrings')
+      // The next good run must find this comment rather than post a second one.
+      expect(isOurComment(sticky)).toBe(true)
+      expect(seen.outputs).toMatchObject({ passed: 'false', 'files-scanned': '1' })
+      expect(seen.outputs.report).toBe(sticky)
+    })
+  })
+
+  it.each([
+    ['an invalid input', { threshold: '90%' }, /threshold must be a number/],
+    ['an invalid comment input itself', { comment: 'yes' }, /comment must be true or false/],
+    ['a missing named config', { config: 'nope.yml' }, /config file not found/],
+  ])('reports %s on the comment and in the summary', async (_, inputs, message) => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs })
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.comments).toHaveLength(1)
+    expect(seen.comments[0]).toContain('could not run')
+    expect(seen.comments[0]).toMatch(message)
+    expect(seen.summaries[0]).toMatch(message)
+    expect(seen.outputs.passed).toBe('false')
+    // Nothing was scanned, so that output stays unset rather than claiming 0.
+    expect(seen.outputs['files-scanned']).toBeUndefined()
+  })
+
+  it('reports globs that match nothing', async () => {
+    await withProject({ 'README.md': 'no catalogs here' }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.comments[0]).toMatch(/no catalog files matched/)
+    })
+  })
+
+  it('reports ratchet mode without a base', async () => {
+    await withRepo({ 'App/L.xcstrings': translated }, {}, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.comments[0]).toMatch(/Ratchet mode/)
+      expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
+  it('still respects comment: false', async () => {
+    await withProject({ 'App/L.xcstrings': conflicted }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { comment: 'false' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.comments).toEqual([])
+      expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
+  it('keeps exit 2 when the comment cannot be posted', async () => {
+    await withProject({ 'App/L.xcstrings': conflicted }, async (dir) => {
+      const { rt, seen } = fakeRuntime({
+        cwd: dir,
+        postComment: async () => {
+          throw new Error('HTTP 500')
+        },
+      })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed).toHaveLength(1)
+    })
+  })
+
+  it('reports a crash too, and keeps it at exit 1', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    rt.lint = () => {
+      throw new TypeError('boom')
+    }
+    expect(await runAction(rt)).toBe(1)
+    expect(seen.comments[0]).toContain('failed unexpectedly')
+    expect(seen.comments[0]).toContain('```\nboom\n```')
+    expect(seen.outputs.passed).toBe('false')
+  })
+
+  it('fences an error message that itself contains backticks', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    rt.lint = () => {
+      throw new ConfigError('bad `paths`:\n```\n- x\n```')
+    }
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.comments[0]).toContain('````\nbad `paths`')
+  })
+})
+
+describe('outputs and surfaces on a completed run', () => {
+  it('sets every documented output', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: BROKEN, inputs: { fail: 'false' } })
+    await runAction(rt)
+    expect(Object.keys(seen.outputs).sort()).toEqual([
+      'coverage',
+      'files-scanned',
+      'issue-count',
+      'passed',
+      'pre-existing-count',
+      'report',
+      'warning-count',
+    ])
+    expect(Number(seen.outputs['issue-count'])).toBeGreaterThan(0)
+    expect(Number(seen.outputs['files-scanned'])).toBe(4)
+    expect(JSON.parse(seen.outputs.coverage!)).toHaveProperty('de')
+    expect(seen.outputs.report).toContain(COMMENT_MARKER)
+  })
+
+  it('posts the comment it reports, and only when asked to', async () => {
+    const on = fakeRuntime({ cwd: CLEAN })
+    await runAction(on.rt)
+    expect(on.seen.comments).toHaveLength(1)
+    expect(on.seen.comments[0]).toContain('**passed**')
+
+    const off = fakeRuntime({ cwd: CLEAN, inputs: { comment: 'false' } })
+    await runAction(off.rt)
+    expect(off.seen.comments).toEqual([])
+  })
+
+  describe('says which job the comment belongs to', () => {
+    it('stamps the default instance without changing what the comment shows', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+      await runAction(rt)
+      expect(seen.commentInstances).toEqual(['config=.xcstrings-lint.yml'])
+      expect(seen.comments[0]).toMatch(
+        /<sub>1 file checked · <!-- xcstrings-lint:config=\.xcstrings-lint\.yml --><!-- xcstrings-lint --><\/sub>$/,
+      )
+      expect(seen.outputs.report).toBe(seen.comments[0])
+    })
+
+    it('gives a job with its own config its own comment, and names the config', async () => {
+      await withProject({ 'App/L.xcstrings': translated, 'ci/app.yml': '' }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { config: 'ci/app.yml' } })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.commentInstances).toEqual(['config=ci/app.yml'])
+        expect(seen.comments[0]).toContain('`ci/app.yml` · <!-- xcstrings-lint:config=ci/app.yml -->')
+      })
+    })
+
+    it('uses comment-tag when given', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs: { 'comment-tag': 'ratchet' } })
+      await runAction(rt)
+      expect(seen.commentInstances).toEqual(['tag=ratchet'])
+    })
+
+    it('stamps a could-not-run comment too, so the next good run replaces it', async () => {
+      await withProject({ 'App/L.xcstrings': '{ nope', 'ci/app.yml': '' }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { config: 'ci/app.yml' } })
+        expect(await runAction(rt)).toBe(2)
+        expect(seen.commentInstances).toEqual(['config=ci/app.yml'])
+        expect(seen.comments[0]).toContain('<!-- xcstrings-lint:config=ci/app.yml -->')
+      })
+    })
+
+    it('exits 2 on a tag that cannot be stamped, and touches no comment', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs: { 'comment-tag': 'a b' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/comment-tag/)
+      // Without a valid instance there is no knowing which comment is ours.
+      expect(seen.comments).toEqual([])
+      expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
+  it('emits no issue annotations when annotations are off', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: BROKEN, inputs: { annotations: 'false' } })
+    await runAction(rt)
+    expect(seen.errors.filter((e) => e.properties?.file)).toEqual([])
+    expect(seen.warnings.filter((w) => w.properties?.file)).toEqual([])
+  })
+
+  it('writes the job summary', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: BROKEN })
+    await runAction(rt)
+    expect(seen.summaries).toHaveLength(1)
+    expect(seen.summaries[0]).toContain('xcstrings-lint — failed')
+  })
+})
+
+describe('annotations', () => {
+  /** `count` keys with no German, and one that has it so German is a target. */
+  function backlog(count: number, extra: Record<string, unknown> = {}): string {
+    const strings: Record<string, unknown> = {
+      ok_translated: {
+        localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') },
+      },
+    }
+    for (let i = 0; i < count; i++) {
+      const key = `a_backlog_${String(i).padStart(2, '0')}`
+      strings[key] = { localizations: { en: unit('translated', key) } }
+    }
+    return catalog({ ...strings, ...extra })
+  }
+  const newGap = { z_new_pay_button: { localizations: { en: unit('translated', 'Pay') } } }
+  const errorTitles = (seen: Recorded) =>
+    seen.errors.filter((a) => a.properties?.file).map((a) => a.properties?.title)
+
+  it('annotates the issue that blocks in ratchet mode, not the backlog ahead of it', async () => {
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(25) },
+      { 'App/Localizable.xcstrings': backlog(25, newGap) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(1)
+        // The comment calls the backlog "not introduced by this change"; the
+        // checks UI must not file it as the reason the step failed.
+        expect(errorTitles(seen)).toEqual(['Missing translation: z_new_pay_button'])
+      },
+    )
+  })
+
+  it('shows no error annotations on a passing ratchet run with a backlog', async () => {
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(3) },
+      { 'App/Localizable.xcstrings': backlog(3) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.errors).toEqual([])
+        // The counts are still the whole truth; only the annotations narrow.
+        expect(seen.outputs['warning-count']).toBe('3')
+        expect(seen.outputs['pre-existing-count']).toBe('3')
+      },
+    )
+  })
+
+  it('still annotates the backlog as errors in full mode, where it blocks', async () => {
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(3) },
+      { 'App/Localizable.xcstrings': backlog(3, newGap) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(1)
+        expect(errorTitles(seen)).toEqual([
+          'Missing translation: a_backlog_00',
+          'Missing translation: a_backlog_01',
+          'Missing translation: a_backlog_02',
+          'Missing translation: z_new_pay_button',
+        ])
+      },
+    )
+  })
+
+  describe('leave room for the line that ends the step', () => {
+    // GitHub keeps ten annotations of each level per step and drops the rest.
+    // setFailed is an error annotation and the fail: false summary a warning
+    // one, and each is the only line that says why the step ended -- so it
+    // must not be the eleventh.
+    const missing = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => [
+          `m_${String(i).padStart(2, '0')}`,
+          { localizations: { en: unit('translated', 'M') } },
+        ]),
+      )
+    const review = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: n }, (_, i) => [
+          `r_${String(i).padStart(2, '0')}`,
+          { localizations: { en: unit('translated', 'R'), de: unit('needs_review', 'R') } },
+        ]),
+      )
+
+    it('keeps an error slot for setFailed', async () => {
+      await withProject({ 'App/L.xcstrings': backlog(12) }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(1)
+        expect(errorTitles(seen)).toHaveLength(9)
+        expect(seen.errors).toHaveLength(10)
+        expect(seen.errors.at(-1)?.message).toMatch(/12 localization issues found/)
+        // The reports say how many were left out, and count the one moved aside.
+        expect(seen.comments[0]).toContain('3 annotations not shown inline')
+        expect(seen.infos).toContain('+ 3 more — see the job summary')
+      })
+    })
+
+    it('keeps a warning slot for the fail: false summary', async () => {
+      await withProject(
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(12) }) },
+        async (dir) => {
+          const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { fail: 'false' } })
+          expect(await runAction(rt)).toBe(0)
+          expect(seen.warnings).toHaveLength(10)
+          expect(seen.warnings.at(-1)?.message).toMatch(/not blocking/)
+          // Errors are not squeezed when nothing else will claim an error slot.
+          expect(seen.errors).toHaveLength(1)
+        },
+      )
+    })
+
+    it('posts the comment after the closing line, so its warning cannot take that slot', async () => {
+      await withProject(
+        { 'App/L.xcstrings': catalog({ ...missing(1), ...review(12) }) },
+        async (dir) => {
+          const fake = fakeRuntime({
+            cwd: dir,
+            inputs: { fail: 'false' },
+            postComment: async () => fake.rt.warning('Could not post the comment: boom'),
+          })
+          expect(await runAction(fake.rt)).toBe(0)
+          expect(fake.seen.warnings[9]?.message).toMatch(/not blocking/)
+          expect(fake.seen.warnings[10]?.message).toMatch(/Could not post/)
+        },
+      )
+    })
+
+    it('reserves nothing on a passing run', async () => {
+      await withProject({ 'App/L.xcstrings': catalog(review(12)) }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.warnings).toHaveLength(10)
+        expect(seen.errors).toEqual([])
+      })
+    })
+
+    it('caps unreadable-catalog annotations the same way', async () => {
+      const broken = Object.fromEntries(
+        Array.from({ length: 11 }, (_, i) => [`App/Bad${i}.xcstrings`, '{ not json']),
+      )
+      await withProject(broken, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir })
+        expect(await runAction(rt)).toBe(2)
+        expect(seen.errors).toHaveLength(10)
+        expect(seen.errors.at(-1)?.message).toMatch(/Could not read 11 catalog file/)
+        expect(seen.infos.join('\n')).toMatch(/\+ 2 more/)
+        // The summary is the full list, so nothing is lost by the cap.
+        expect(seen.summaries[0]!.match(/Bad\d+\.xcstrings/g)).toHaveLength(11)
+      })
+    })
+  })
+
+  it('still annotates a new warning in ratchet mode', async () => {
+    const review = {
+      z_review: {
+        localizations: { en: unit('translated', 'Later'), de: unit('needs_review', 'Später') },
+      },
+    }
+    await withRepo(
+      { 'App/Localizable.xcstrings': backlog(2) },
+      { 'App/Localizable.xcstrings': backlog(2, review) },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.errors).toEqual([])
+        expect(issueAnnotations(seen).map((a) => a.properties?.title)).toEqual([
+          'Translation needs review: z_review',
+        ])
+      },
+    )
+  })
+})
