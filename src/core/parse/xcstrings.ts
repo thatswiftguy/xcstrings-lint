@@ -46,6 +46,10 @@ function readCatalog(filePath: string, raw: string): Catalog {
     const { line, column } = index.locate(offset)
     return { file: filePath, line, column }
   }
+  const fail = (offset: number, message: string): never => {
+    const { line, column } = index.locate(offset)
+    throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column)
+  }
 
   const errors: ParseError[] = []
   const root = parseTree(text, errors, {
@@ -101,7 +105,7 @@ function readCatalog(filePath: string, raw: string): Catalog {
     const previous = byKey.get(prop.key)
     if (previous) duplicateKeys.push({ key: prop.key, loc, firstLoc: previous.loc })
 
-    byKey.set(prop.key, parseEntry(prop.key, prop.value, loc, at))
+    byKey.set(prop.key, parseEntry(prop.value, loc, { key: prop.key, at, fail }))
   }
 
   const entries = [...byKey.values()]
@@ -121,25 +125,29 @@ function readCatalog(filePath: string, raw: string): Catalog {
   }
 }
 
-function parseEntry(
-  key: string,
-  node: Node,
-  keyLoc: SourceLocation,
-  at: (offset: number) => SourceLocation,
-): CatalogEntry {
+/** What every read below an entry needs: where things are, and how to object. */
+interface EntryReader {
+  /** The entry being read, for messages. */
+  key: string
+  at: (offset: number) => SourceLocation
+  fail: (offset: number, message: string) => never
+}
+
+function parseEntry(node: Node, keyLoc: SourceLocation, r: EntryReader): CatalogEntry {
   const localizationsNode = propValue(node, 'localizations')
   const localizations = dictionary<Localization>()
 
   for (const prop of objectProps(localizationsNode)) {
-    if (prop.key === '' || !prop.value || prop.value.type !== 'object') continue
-    localizations[prop.key] = parseLocalization(prop.value, at(prop.keyNode.offset), at)
+    if (prop.key === '') continue
+    const path = `localizations.${prop.key}`
+    localizations[prop.key] = parseLocalization(objectAt(prop, path, r), locOf(prop, r), r, path)
   }
 
   const comment = stringProp(node, 'comment')
   const extractionState = stringProp(node, 'extractionState')
 
   return {
-    key,
+    key: r.key,
     ...(comment === undefined ? {} : { comment }),
     // Xcode omits the field when it is true; only an explicit false opts out.
     shouldTranslate: boolProp(node, 'shouldTranslate') ?? true,
@@ -152,20 +160,26 @@ function parseEntry(
 function parseLocalization(
   node: Node,
   loc: SourceLocation,
-  at: (offset: number) => SourceLocation,
+  r: EntryReader,
+  path: string,
 ): Localization {
-  const base = parseValueNode(node, loc, at)
+  const base = parseValueNode(node, loc, r, path)
   const substitutionsNode = propValue(node, 'substitutions')
   if (!substitutionsNode || substitutionsNode.type !== 'object') return base
+  // Substitutions with no format string to put them in: xcstringstool refuses
+  // the catalog ("Missing required key 'stringUnit'"), so the language has no
+  // string here, and its substitution branches must not pass for one.
+  if (!saysSomething(node)) return base
 
   const substitutions = dictionary<Substitution>()
   for (const prop of objectProps(substitutionsNode)) {
-    if (prop.key === '' || !prop.value || prop.value.type !== 'object') continue
-    const subLoc = at(prop.keyNode.offset)
-    const argNum = numberProp(prop.value, 'argNum')
-    const formatSpecifier = stringProp(prop.value, 'formatSpecifier')
+    if (prop.key === '') continue
+    const subPath = `${path}.substitutions.${prop.key}`
+    const subNode = objectAt(prop, subPath, r)
+    const argNum = numberProp(subNode, 'argNum')
+    const formatSpecifier = stringProp(subNode, 'formatSpecifier')
     substitutions[prop.key] = {
-      ...parseValueNode(prop.value, subLoc, at),
+      ...parseRequiredValueNode(subNode, locOf(prop, r), r, subPath),
       ...(argNum === undefined ? {} : { argNum }),
       ...(formatSpecifier === undefined ? {} : { formatSpecifier }),
     }
@@ -176,36 +190,37 @@ function parseLocalization(
 function parseValueNode(
   node: Node,
   loc: SourceLocation,
-  at: (offset: number) => SourceLocation,
+  r: EntryReader,
+  path: string,
 ): ValueNode {
   const result: ValueNode = { loc }
 
   const unitNode = propValue(node, 'stringUnit')
   if (unitNode && unitNode.type === 'object') {
     result.unit = parseStringUnit(unitNode)
-    result.loc = at(unitNode.offset)
+    result.loc = r.at(unitNode.offset)
   }
 
   // App Shortcuts phrases. Without this an AppShortcuts.xcstrings, which the
   // default glob picks up, read as untranslated in every language.
   const setNode = propValue(node, 'stringSet')
   if (setNode && setNode.type === 'object') {
-    result.set = parseStringSet(setNode, at)
-    result.loc = at(setNode.offset)
+    result.set = parseStringSet(setNode, r.at)
+    result.loc = r.at(setNode.offset)
   }
 
   const variationsNode = propValue(node, 'variations')
   const groups: VariationNode[] = []
   for (const prop of objectProps(variationsNode)) {
-    if (!VARIATION_KINDS.has(prop.key) || !prop.value || prop.value.type !== 'object') continue
+    if (!VARIATION_KINDS.has(prop.key)) continue
+    const groupPath = `${path}.variations.${prop.key}`
     const branches = dictionary<ValueNode>()
-    for (const branchProp of objectProps(prop.value)) {
-      if (branchProp.key === '' || !branchProp.value || branchProp.value.type !== 'object') continue
-      branches[branchProp.key] = parseValueNode(
-        branchProp.value,
-        at(branchProp.keyNode.offset),
-        at,
-      )
+    for (const branchProp of objectProps(objectAt(prop, groupPath, r))) {
+      if (branchProp.key === '') continue
+      const branchPath = `${groupPath}.${branchProp.key}`
+      const branchNode = objectAt(branchProp, branchPath, r)
+      const branchLoc = locOf(branchProp, r)
+      branches[branchProp.key] = parseRequiredValueNode(branchNode, branchLoc, r, branchPath)
     }
     if (Object.keys(branches).length > 0) {
       groups.push({ kind: prop.key as VariationKind, branches })
@@ -216,11 +231,63 @@ function parseValueNode(
   return result
 }
 
+/**
+ * A variation branch or a substitution, which has to say something.
+ *
+ * xcstringstool refuses one with neither a `stringUnit` nor `variations`
+ * ("Missing required key 'stringUnit'"). Read as nothing, a Polish
+ * `"few": {}` counted as a supplied plural category and the language read
+ * 100% translated; read as an empty, untranslated string, it is reported
+ * where it is, like a `stringUnit` with no value.
+ */
+function parseRequiredValueNode(
+  node: Node,
+  loc: SourceLocation,
+  r: EntryReader,
+  path: string,
+): ValueNode {
+  const value = parseValueNode(node, loc, r, path)
+  return saysSomething(node) ? value : { ...value, unit: { state: 'new', value: '' } }
+}
+
+/** Whether a node has any of the things a string can be made of. */
+function saysSomething(node: Node): boolean {
+  return (
+    propValue(node, 'stringUnit')?.type === 'object' ||
+    propValue(node, 'stringSet')?.type === 'object' ||
+    // Even `"variations": {}` compiles, so its mere presence counts.
+    propValue(node, 'variations') !== undefined
+  )
+}
+
+/**
+ * The value of a property xcstringstool requires to be an object.
+ *
+ * Skipping one that is not -- `"de": "Hallo"`, `"few": "x"` -- made it
+ * vanish: a language with nothing else in the catalog disappeared from the
+ * run with every gap in it. It is a parse error instead, exactly like an
+ * entry that is not an object.
+ */
+function objectAt(prop: ObjectProp, path: string, r: EntryReader): Node {
+  if (prop.value?.type === 'object') return prop.value
+  return r.fail(
+    prop.keyNode.offset,
+    `entry "${r.key}": ${path} must be a JSON object, found ${prop.value?.type ?? 'nothing'}`,
+  )
+}
+
+/** Where a property's name is: what an annotation about its value points at. */
+function locOf(prop: ObjectProp, r: EntryReader): SourceLocation {
+  return r.at(prop.keyNode.offset)
+}
+
 function parseStringUnit(node: Node): StringUnit {
   return {
-    // Xcode always writes a state; if one is missing, assume the translator
-    // meant it. An empty `value` is caught by the `empty` check regardless.
-    state: stringProp(node, 'state') ?? 'translated',
+    // Xcode always writes a state, and xcstringstool refuses a unit without
+    // one, so a missing state is never a translator's sign-off: read it as
+    // untranslated rather than wave it through. An empty `value` is caught by
+    // the `empty` check regardless.
+    state: stringProp(node, 'state') ?? 'new',
     value: stringProp(node, 'value') ?? '',
   }
 }
@@ -229,7 +296,8 @@ function parseStringSet(node: Node, at: (offset: number) => SourceLocation): Str
   const valuesNode = propValue(node, 'values')
   const items = valuesNode?.type === 'array' ? (valuesNode.children ?? []) : []
   return {
-    state: stringProp(node, 'state') ?? 'translated',
+    // As for a stringUnit: no state is no sign-off.
+    state: stringProp(node, 'state') ?? 'new',
     // Anything but a string is not a phrase the device can say; keep it as an
     // empty one so it is reported rather than silently dropped.
     values: items.map((item) => ({

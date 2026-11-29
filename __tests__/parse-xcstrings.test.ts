@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
-import { defaultConfig } from '../src/core/config.js'
+import { defaultConfig, parseConfig } from '../src/core/config.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { collectLeaves, leafPathLabel, leafShape } from '../src/core/parse/value-node.js'
 import { CatalogParseError } from '../src/core/types.js'
@@ -243,9 +243,11 @@ describe('tolerated edge cases', () => {
     expect(byKey('empty.localizations')!.localizations).toEqual({})
   })
 
-  it('defaults a missing state to translated and a missing value to empty', () => {
+  it('reads a missing state as untranslated and a missing value as empty', () => {
+    // xcstringstool refuses a unit with no state ("Missing required key
+    // 'state'"), so it is no translator's sign-off.
     expect(byKey('unit.without.state')!.localizations.de!.unit).toEqual({
-      state: 'translated',
+      state: 'new',
       value: 'Zustand fehlt',
     })
     expect(byKey('unit.without.value')!.localizations.de!.unit).toEqual({
@@ -299,6 +301,115 @@ describe('failure modes', () => {
     }
     expect(thrown).toBeInstanceOf(CatalogParseError)
     expect((thrown as CatalogParseError).file).toBe('App/Deep.xcstrings')
+  })
+})
+
+describe('shapes xcstringstool refuses to compile', () => {
+  // Each of these is a hard error in `xcrun xcstringstool compile`, quoted
+  // beside it. None may read as a finished translation.
+  const unit = (value: string, state = 'translated') => ({ stringUnit: { state, value } })
+  const plural = (branches: Record<string, unknown>) => ({ variations: { plural: branches } })
+  const catalog = (localizations: Record<string, unknown>) =>
+    parseXcstrings(
+      'App/L.xcstrings',
+      JSON.stringify({ sourceLanguage: 'en', strings: { items: { localizations } } }, null, 2),
+    )
+  const lint = (localizations: Record<string, unknown>, yaml = '') =>
+    analyze([catalog(localizations)], parseConfig(yaml))
+  const issuesOf = (localizations: Record<string, unknown>, yaml = '') =>
+    lint(localizations, yaml).issues.map((i) => [i.class, i.language, i.severity, i.detail])
+  const en = plural({ one: unit('%lld item'), other: unit('%lld items') })
+
+  it('reports an empty branch object instead of counting it as a plural category', () => {
+    // "Missing required key 'stringUnit' inside ... 'pl' -> 'variations' -> 'plural' -> 'few'"
+    const pl = plural({ one: unit('%lld rzecz'), few: {}, many: {}, other: unit('%lld rzeczy') })
+    for (const yaml of ['', 'pluralCoverage: error']) {
+      const result = lint({ en, pl }, yaml)
+      expect(result.issues.map((i) => [i.class, i.severity, i.detail])).toEqual([
+        ['empty', 'error', 'plural.few'],
+      ])
+      expect(result.coverage.pl).toMatchObject({ translated: 0 })
+    }
+  })
+
+  it('reads an empty branch or substitution as an untranslated empty string', () => {
+    const de = catalog({ de: plural({ one: {}, other: unit('x') }) }).entries[0]!.localizations.de!
+    expect(de.variations![0]!.branches.one!.unit).toEqual({ state: 'new', value: '' })
+  })
+
+  it('reports a localization whose substitutions have no format string as missing', () => {
+    // "Missing required key 'stringUnit' inside 'strings' -> 'items' -> 'localizations' -> 'de'"
+    const forms = plural({ one: unit('%arg item'), other: unit('%arg items') })
+    const substitutions = { n: { formatSpecifier: 'lld', ...forms } }
+    const source = { ...unit('%#@n@ items'), substitutions }
+    expect(issuesOf({ en: source, de: { substitutions } })).toEqual([
+      ['missing', 'de', 'error', undefined],
+    ])
+  })
+
+  it('reports an empty substitution, and an empty branch inside one', () => {
+    // "Missing required key 'stringUnit' inside ... 'substitutions' -> 'n'"
+    const withSub = (n: unknown) => ({ ...unit('%#@n@'), substitutions: { n } })
+    const forms = plural({ one: unit('%arg item'), other: unit('%arg items') })
+    const source = withSub({ formatSpecifier: 'lld', ...forms })
+    expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld' }) })).toEqual([
+      ['empty', 'de', 'error', undefined],
+    ])
+    const emptyBranch = plural({ one: {}, other: unit('%arg') })
+    expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld', ...emptyBranch }) })).toEqual([
+      ['empty', 'de', 'error', 'plural.one'],
+    ])
+  })
+
+  it('blocks on a unit with no state', () => {
+    // "Missing required key 'state' inside ... 'de' -> 'stringUnit'"
+    const issues = issuesOf({ en: unit('Items'), de: { stringUnit: { value: 'Artikel' } } })
+    expect(issues).toEqual([['new', 'de', 'error', undefined]])
+  })
+
+  it('rejects a branch or localization that is not an object, naming where it is', () => {
+    // "Expected dictionary for key 'few' inside ... 'plural'"
+    const branch = () => catalog({ en, pl: plural({ one: unit('x'), few: 'y', other: unit('z') }) })
+    expect(branch).toThrow(CatalogParseError)
+    expect(branch).toThrow(
+      /entry "items": localizations\.pl\.variations\.plural\.few must be a JSON object, found string/,
+    )
+    expect(branch).toThrow(/at line \d+/)
+    // "Expected dictionary for key 'de' inside ... 'localizations'". Skipped,
+    // this one made German vanish from the run when it had nothing else.
+    expect(() => catalog({ en: unit('Items'), de: 'Artikel' })).toThrow(
+      /localizations\.de must be a JSON object, found string/,
+    )
+    expect(() => catalog({ en: { ...unit('%#@n@'), substitutions: { n: 'x' } } })).toThrow(
+      /localizations\.en\.substitutions\.n must be a JSON object/,
+    )
+  })
+
+  it('leaves alone every shape that does compile', () => {
+    const device = {
+      variations: {
+        device: {
+          iphone: plural({ one: unit('%lld Ding'), other: unit('%lld Dinge') }),
+          mac: unit('Dinge: %lld'),
+        },
+      },
+    }
+    const source = {
+      variations: {
+        device: {
+          iphone: plural({ one: unit('%lld item'), other: unit('%lld items') }),
+          mac: unit('Items: %lld'),
+        },
+      },
+    }
+    // A branch that only varies further has no unit of its own, and that is fine.
+    expect(issuesOf({ en: source, de: device })).toEqual([])
+    // A state Xcode does not use still compiles.
+    expect(issuesOf({ en: unit('Items'), de: unit('Artikel', 'reviewed') })).toEqual([])
+    // As does an empty variations object -- it still says nothing in German.
+    expect(issuesOf({ en: unit('Items'), de: { variations: {} } })).toEqual([
+      ['missing', 'de', 'error', undefined],
+    ])
   })
 })
 
