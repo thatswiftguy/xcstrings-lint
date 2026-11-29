@@ -17,7 +17,7 @@ Every snippet is real code from `src/`.
 | `tsconfig.json` | compiler / build settings |
 | `.nvmrc` | `.swift-version` (pins Node 24.4.1) |
 | `vitest` | XCTest |
-| `dist/index.js` | the shipped binary (committed, see §7) |
+| `dist/index.js` | the shipped binary (committed, see §14) |
 
 ```bash
 npm ci               # install exactly the lockfile
@@ -112,11 +112,12 @@ Union subsetting is free: an `Issue.severity` (never `'off'`) flows into anythin
 **Structural typing.** If the shape fits, it's compatible — no conformance declaration:
 
 ```ts
-interface Substitution extends ValueNode { argNum?: number }
+interface Substitution extends ValueNode { argNum?: number; formatSpecifier?: string }
 ```
 
-Anything with `{ unit?, variations?, loc }` *is* a `ValueNode`, so `collectLeaves(node: ValueNode)`
-is one small walker used by four unrelated callers.
+Anything with `{ unit?, variations?, loc }` *is* a `ValueNode`, so
+`collectLeaves(node: ValueNode | undefined)` is one small walker that serves a localization, a
+substitution and a single variation branch alike.
 
 **Built-in type transforms** (no Swift equivalent):
 
@@ -126,7 +127,15 @@ Partial<T>  Pick<T,K>  Record<K,V>  Readonly<T>
 ```
 
 `rules/rule.ts` uses `Omit` to make the architecture unrepresentable to violate — a rule literally
-*cannot* set its own severity, because the field doesn't exist on the type it returns.
+*cannot* set its own severity, because the field doesn't exist on the type it returns:
+
+```ts
+export type PendingIssue = Omit<Issue, 'severity' | 'catalog'> & { forceWarn?: boolean }
+```
+
+The most a rule can do is ask for a downgrade with `forceWarn`. The severity itself comes from the
+config, in `analyze.ts`, which is also where `required` turns an ungated language's issues into
+warnings.
 
 ---
 
@@ -138,7 +147,8 @@ replaces `if let` is **narrowing**: the compiler tracks what a check proved.
 ```ts
 const localization = entry.localizations[language]   // Localization | undefined
 if (!localization) return []                          // early return narrows
-return collectLeaves(localization)                    // here it's Localization
+return [...collectLeaves(localization), ...substitutionLeaves(localization.substitutions)]
+//                       ^ here it's Localization
 ```
 
 Same shape as `guard let`, no new binding. Works through `if`, `&&`, `return`, `throw`, `typeof`,
@@ -178,10 +188,17 @@ nonBlocking: result.issues.filter((issue) => !blockingSet.has(issue)),
 `result.issues` and `.has()` correctly answers yes with no equality implementation. It also means a
 single `{...issue}` anywhere in that path would silently break the partitioning.
 
-When content equality is actually needed, build an explicit key:
+When content equality is actually needed, build an explicit key. This is how the ratchet decides
+that an issue at head is the same one the base branch had (`compare.ts`):
 
 ```ts
-return JSON.stringify([issue.catalog, issue.key, issue.language ?? null, group])
+return JSON.stringify([
+  catalog,
+  issue.key,
+  issue.language ?? null,
+  identityGroup(issue.class),
+  issue.fingerprint ?? null,
+])
 ```
 
 `JSON.stringify` of an array, not string concatenation, because `"a/b" + ":" + "c"` and
@@ -232,9 +249,11 @@ the parser.
 **Exhaustive switches** are checked indirectly:
 
 ```ts
-function stateMessage(stateClass: StateIssueClass): string {
+function stateMessage(stateClass: StateIssueClass, language: LanguageCode, detail?: string): string {
+  const where = detail ? ` (${detail})` : ''
   switch (stateClass) {
-    case 'missing': return `...`
+    case 'missing':
+      return `no ${language} translation${where}`
     // ... all five, no default
   }
 }
@@ -256,33 +275,52 @@ try {
 } catch (error) {                                       // error is `unknown`, not Error
   const code = (error as NodeJS.ErrnoException).code    // you narrow it yourself
   if (code === 'ENOENT' && !explicit) return defaultConfig()
-  throw new ConfigError(`could not read ${path}: ${(error as Error).message}`)
+  if (code === 'ENOENT') throw new ConfigError(`config file not found: ${path}`)
+  throw new ConfigError(`could not read config file ${path}: ${(error as Error).message}`)
 }
 ```
 
 Since the compiler gives you nothing, the discipline is structural: **catch in one place, let types
-decide the outcome.** A `class` gives you `instanceof`, which is nominal, and `main.ts` switches on
-it:
+decide the outcome.** A `class` gives you `instanceof`, which is nominal, and `runAction` in
+`action/run.ts` switches on it to pick the exit code:
 
 ```ts
-try { await runAction() }
-catch (error) {
-  if (error instanceof ConfigError || error instanceof BaseRefError) return misconfigured(error.message)
-  if (error instanceof CatalogParseError) return misconfigured(`${error.file}: ${error.message}`)
-  core.setFailed(error instanceof Error ? error.stack || error.message : String(error))
+try {
+  return await check(rt)
+} catch (error) {
+  if (error instanceof ConfigError || error instanceof BaseRefError) {
+    return couldNotRun(rt, { code: 2, failure: error.message, problem: stoppedBy(error.message) })
+  }
+  if (error instanceof CatalogParseError) {
+    const message = `${error.file}: ${error.message}`
+    return couldNotRun(rt, { code: 2, failure: message, problem: stoppedBy(message) })
+  }
+  // A bug in the action, not in the code under review, so not exit 2
+  return couldNotRun(rt, { code: 1, /* ... */ })
 }
 ```
+
+`couldNotRun` also replaces the sticky comment and the job summary with a "could not run" report, so
+every failure path ends the same way.
 
 ```ts
 export class CatalogParseError extends Error {
   readonly file: string
-  constructor(file: string, message: string) {
+  readonly line?: number
+  readonly column?: number
+  constructor(file: string, message: string, line?: number, column?: number) {
     super(message)
     this.name = 'CatalogParseError'   // JS does not set this for you; stack traces read it
     this.file = file
+    this.line = line
+    this.column = column
   }
 }
 ```
+
+A subclass carries more meaning without a new code path: `BaseCatalogParseError` in `lint.ts` is a
+`CatalogParseError` (so it is still exit 2) whose broken copy is the base branch's, and `run.ts`
+checks for that class to title the annotation *Unreadable on the base*.
 
 **`unknown` vs `any`:** `any` means "stop checking" and spreads through everything it touches.
 `unknown` means "I don't know yet" and forces you to narrow (Swift's `Any`). This repo uses
@@ -297,24 +335,32 @@ gives you `unknown` and the type system cannot help. **zod** is the answer: a sc
 runtime, from which the static type is derived.
 
 ```ts
-const fileSchema = z.object({
-  paths: z.array(nonEmptyString).min(1, 'must list at least one glob').optional(),
-  failOn: z.array(stateClassSchema).optional(),
-  formatSpecifiers: severitySchema.optional(),
-}).strict()
+const fileSchema = z
+  .object({
+    required: z
+      .array(nonEmptyString)
+      .min(1, 'must list at least one language (leave it out to gate every language found)')
+      .optional(),
+    failOn: z.array(stateClassSchema).optional(),
+    formatSpecifiers: severitySchema.optional(),
+    // ...
+  })
+  .strict()
 
 export type ConfigFile = z.infer<typeof fileSchema>   // static type, derived from the value
 ```
 
 One declaration, both a validator and a type, and they cannot disagree. `.strict()` rejects unknown
-keys, so a typo like `failon:` is an error rather than a silently ignored setting.
+keys, so a typo like `failon:` is an error rather than a silently ignored setting. Rules that a type
+can't express go in the schema too: `paths` uses `superRefine` to reject absolute globs and `..`.
+The repo is on zod 4.
 
 ---
 
 ## 10. Async
 
 ```ts
-async function postComment(body: string, token: string): Promise<void> { await octokit... }
+export async function postComment(body: string, options: PostCommentOptions): Promise<void>
 void main()   // "I know this returns a promise and I'm deliberately not awaiting it"
 ```
 
@@ -333,13 +379,15 @@ write. All the linting is synchronous, which is what makes it testable as a plai
 | `yaml` | parse the config | typed `YAMLParseError.linePos` gives error line numbers |
 | `jsonc-parser` | JSON to a syntax tree **with byte offsets** | `JSON.parse` throws positions away, and annotations that point at line 1 are useless |
 | `fast-glob` | `**/*.xcstrings` on disk | correct glob semantics + skipping `node_modules` |
-| `picomatch` | glob matching with **no filesystem** | needed for `git ls-tree` output, which is just strings |
+| `picomatch` | glob matching with **no filesystem** | the one path filter that both the working tree and `git ls-tree` output go through, so the two sides select the same files |
 | `@actions/core` | inputs, outputs, annotations, job summary | the protocol is stdout magic strings; escaping is easy to get wrong |
 | `@actions/github` | authenticated Octokit + event payload | pagination, auth, rate limits |
 | `@vercel/ncc` (dev) | bundles everything into one file | see below |
 
 Deliberately *not* a dependency: CLDR plural data. `cldr-plurals.ts` is a hand-maintained ~60-line
-table, because a real CLDR package would be megabytes in the bundle for one lookup.
+table, because a real CLDR package would be megabytes in the bundle for one lookup. Which numbers
+fall into each category comes from the runtime's own ICU through `Intl.PluralRules`, and a test
+holds every row of the table to it.
 
 ---
 
@@ -350,15 +398,15 @@ readFileSync(path, 'utf8')            // sync file read; returns string with enc
 Buffer                                // byte array, ~ Data. Used for UTF-16 detection in .strings
 buffer.subarray(2).toString('utf16le')
 Buffer.from(x).swap16()               // big-endian to little-endian
-execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', rev], { cwd, encoding: 'utf8' })
-process.exitCode = 2                  // NOT process.exit(2)
+execFileSync('git', ['ls-tree', '-r', '-z', revision], { cwd, encoding: 'utf8', maxBuffer: Infinity })
+process.exitCode = await runAction({ /* ... */ })   // NOT process.exit(code)
 ```
 
 Two things worth knowing:
 
 - **`execFileSync`, not `exec`.** It takes an argv array and spawns **no shell**, so a branch name
   containing `;` is data, not code. Same idea as parameterised SQL.
-- **`process.exitCode = 2`, not `process.exit(2)`.** Setting the property lets stdout flush and
+- **`process.exitCode = ...`, not `process.exit(...)`.** Setting the property lets stdout flush and
   pending work finish before exiting; `process.exit()` terminates immediately and can truncate your
   output.
 
@@ -381,7 +429,16 @@ export type InputReader = (name: string) => string
 export function readInputs(get: InputReader): ActionInputs   // never imports @actions/core
 
 analyze(catalogs, config, { rules?: readonly Rule[] })       // "injected by tests"
+
+export async function runAction(rt: ActionRuntime): Promise<ExitCode>
 ```
+
+`ActionRuntime` is everything a run needs from the runner: inputs, annotations, outputs, the summary
+and the comment. `main.ts` wires it to `@actions/core`; tests pass a fake that records every call
+(`__tests__/runtime.ts`), so the 0/1/2 contract is asserted without a runner. The sticky comment
+goes through the real Octokit against a small fake GitHub API served on 127.0.0.1
+(`__tests__/github-api.ts`), so a dependency bump that changes pagination or error mapping fails a
+test instead of losing the comment.
 
 **Real files when the code reads files.** A temp dir, a callback, `finally` cleanup — no `fs` mock,
 because encoding detection and glob behaviour are exactly the things most likely to be wrong:
@@ -404,13 +461,19 @@ dependency into one 2.2 MB `dist/index.js`, and that file is committed. Conceptu
 linking.
 
 The failure mode with no iOS analogue is **`dist/` drifting from `src/`**, so the action silently
-runs yesterday's code. CI guards it by rebuilding and diffing:
+runs yesterday's code. CI guards it by rebuilding and checking that nothing changed:
 
 ```bash
-git diff --quiet --exit-code dist/ || exit 1
+changes="$(git status --porcelain --untracked-files=all -- dist/)"
+if [ -n "$changes" ]; then exit 1; fi
 ```
 
-**So: after changing `src/`, run `npm run build` and commit `dist/` in the same commit.**
+`git status`, not `git diff`: a diff only sees files git already tracks, and a new file is drift
+too. ncc writes a separate `dist/<id>.index.js` chunk for every dynamic `import()`, and a bundle
+whose chunk was never committed crashes with `ERR_MODULE_NOT_FOUND`.
+
+**So: after changing `src/`, run `npm run build` and commit everything it writes to `dist/`, new
+files included, in the same commit.**
 
 Also in `.gitattributes`:
 
