@@ -98,8 +98,8 @@ function cleanScenario(): ReportInput {
   })
 }
 
-/** Coverage below the threshold, with every issue class switched off. */
-function thresholdScenario(): ReportInput {
+/** `fr` at 50%, with every issue class switched off. Below the default threshold. */
+function thresholdScenario(threshold = 100): ReportInput {
   return reportFor(
     {
       'App/Localizable.xcstrings': catalog({
@@ -107,7 +107,10 @@ function thresholdScenario(): ReportInput {
         b: { en: 'B', de: 'Be', fr: null },
       }),
     },
-    { config: parseConfig('failOn: []\nwarnOn: []\nformatSpecifiers: off\norphanKeys: off') },
+    {
+      config: parseConfig('failOn: []\nwarnOn: []\nformatSpecifiers: off\norphanKeys: off'),
+      threshold,
+    },
   )
 }
 
@@ -468,6 +471,40 @@ describe('sticky comment', () => {
     expect(input.blocking).toEqual([])
     expect(input.passed).toBe(false)
     expect(renderComment(input)).toContain('`fr` at 50%')
+  })
+
+  it('does not call a passing run below 100% fully translated', () => {
+    // Regression: with a threshold under 100 and the gaps not blocking, the run
+    // passed and the comment claimed every language was fully translated.
+    const input = thresholdScenario(50)
+    expect(input.passed).toBe(true)
+    const body = renderComment(input)
+    expect(body).not.toContain('fully translated')
+    expect(body).toContain('Every language meets the 50% threshold — the lowest is `fr` at 50%.')
+  })
+
+  it('names the lowest language when its gaps are only warnings', () => {
+    const strings: Record<string, unknown> = {}
+    for (let i = 0; i < 20; i++) {
+      strings[`k${i}`] = {
+        extractionState: 'manual',
+        localizations: { en: unit(`K${i}`), de: unit(`D${i}`, i === 0 ? 'new' : 'translated') },
+      }
+    }
+    const input = reportFor(
+      { 'App/Localizable.xcstrings': rawCatalog(strings) },
+      { config: parseConfig('failOn: [missing, empty]\nwarnOn: [new]'), threshold: 90 },
+    )
+    expect(input.passed).toBe(true)
+    const body = renderComment(input)
+    expect(body).toContain('Every language meets the 90% threshold — the lowest is `de` at 95%.')
+    // The warning that explains the number is still listed.
+    expect(body).toContain('**Untranslated (new)** · 1')
+    expect(body).toContain('| `k0` | `de` |')
+  })
+
+  it('still says fully translated when every string is', () => {
+    expect(renderComment(cleanScenario())).toContain('Every language is fully translated across 1 file.')
   })
 
   it('counts keys and languages rather than percentages when issues exist', () => {

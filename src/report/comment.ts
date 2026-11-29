@@ -1,6 +1,7 @@
 import {
   carriedIssues,
   code,
+  percent,
   pluralise,
   renderIssueBreakdown,
   renderKeySections,
@@ -89,7 +90,7 @@ function headline(input: ReportInput): string {
       )
     }
     if (input.mode === 'ratchet') return `No new localization issues vs ${base}.`
-    return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
+    return passingCoverage(input)
   }
 
   const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size
@@ -101,6 +102,24 @@ function headline(input: ReportInput): string {
   const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''
 
   return `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
+}
+
+/**
+ * A pass is not the same as complete. With a threshold under 100, or with
+ * `missing` moved to warnOn, a run passes with strings still untranslated, and
+ * "fully translated" would be a claim the job summary's coverage table -- and
+ * the comment's own Warnings section -- contradicts.
+ */
+function passingCoverage(input: ReportInput): string {
+  // Counts, not the rounded percentage, for the same reason the gate uses them.
+  const lowest = Object.values(input.result.coverage)
+    .filter((coverage) => coverage.translated < coverage.translatable)
+    .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
+  if (!lowest) return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
+  return (
+    `Every language meets the ${percent(input.threshold)} threshold — ` +
+    `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
+  )
 }
 
 function footer(input: ReportInput): string {
