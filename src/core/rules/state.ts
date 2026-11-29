@@ -1,3 +1,4 @@
+import { leafPathLabel } from '../parse/value-node.js'
 import { STATE_ISSUE_CLASSES, type LanguageCode, type StateIssueClass } from '../types.js'
 import type { Rule } from './rule.js'
 
@@ -14,7 +15,7 @@ export const stateRule: Rule = {
   classes: STATE_ISSUE_CLASSES,
 
   run({ assessment, report }) {
-    for (const { entry, pairs } of assessment.entries) {
+    for (const { entry, pairs, sourceEmpty } of assessment.entries) {
       // Xcode telling us the key is gone from source is a fact about the key,
       // not about any one language. Fanning it out across 30 locales would bury
       // everything else in the report.
@@ -24,6 +25,22 @@ export const stateRule: Rule = {
           key: entry.key,
           loc: entry.loc,
           message: `"${entry.key}" is no longer referenced in source (extractionState: stale)`,
+        })
+      }
+
+      // An empty source string ships as "" too -- to the people using the
+      // app in the source language -- and with a semantic key nothing else
+      // stands in for it. Only emptiness: a source unit marked `new` is how
+      // Xcode writes every extracted_with_value key, and its value ships fine.
+      if (sourceEmpty && entry.extractionState !== 'stale') {
+        const where = sourceEmpty.path.length > 0 ? leafPathLabel(sourceEmpty.path) : undefined
+        report({
+          class: 'empty',
+          key: entry.key,
+          language: assessment.sourceLanguage,
+          loc: sourceEmpty.loc,
+          message: `${assessment.sourceLanguage} source string is empty${where ? ` (${where})` : ''}`,
+          ...(where === undefined ? {} : { detail: where }),
         })
       }
 

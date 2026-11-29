@@ -25,13 +25,17 @@ export const formatSpecifierRule: Rule = {
       // names none of them, so whether a `%` is prose is decided per entry:
       // `100 % sicher` in a plural `one` branch still reads an argument.
       const formatted = source.leaves.some((leaf) => isFormatString(leaf.unit.value))
+      // An empty source string is the source's own problem, reported as such
+      // by the state rule. Compared against it, a correct German string read
+      // as "found %lld, which the source does not have".
+      const references = source.leaves.filter((leaf) => leaf.unit.value !== '')
 
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
 
         for (const leaf of pair.leaves) {
           if (leaf.unit.value === '') continue
-          const reference = referenceLeafFor(source.leaves, leaf.path)
+          const reference = referenceLeafFor(references, leaf.path)
           if (!reference) continue
 
           const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {

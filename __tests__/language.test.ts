@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { analyze } from '../src/core/analyze.js'
 import { parseConfig } from '../src/core/config.js'
 import { canonicalLanguage, developmentLanguage } from '../src/core/language.js'
 import { assembleLegacyCatalogs, legacyFileInfo } from '../src/core/parse/strings.js'
@@ -566,6 +567,152 @@ describe('required gates languages, and never hides one', () => {
       const result = run(dir, 'required: [de]', { baseRef: 'main', mode: 'ratchet' })
       expect(classes(result.report.newIssues)).toEqual(['warn formatSpecifier ja'])
       expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
+describe('an empty source string', () => {
+  const issuesOf = (strings: Record<string, unknown>, yaml = '') =>
+    analyze([parseXcstrings('App/L.xcstrings', catalog(strings))], parseConfig(yaml))
+      .issues.map(
+        (i) => `${i.severity} ${i.class} ${i.key} ${i.language ?? '-'}${i.detail ? ` ${i.detail}` : ''}`,
+      )
+      .sort()
+  const plural = (one: string, other: string) => ({
+    variations: { plural: { one: unit('translated', one), other: unit('translated', other) } },
+  })
+
+  it('is reported under the source language, whatever its state', () => {
+    // Regression: nothing reported it, while xcstringstool shipped "" to
+    // English users.
+    expect(
+      issuesOf({
+        'settings.title': {
+          extractionState: 'manual',
+          localizations: { en: unit('translated', ''), de: unit('translated', 'Einstellungen') },
+        },
+        'settings.privacy.title': {
+          extractionState: 'manual',
+          localizations: { en: unit('new', ''), de: unit('translated', 'Datenschutz') },
+        },
+      }),
+    ).toEqual(['error empty settings.privacy.title en', 'error empty settings.title en'])
+  })
+
+  it('stays out of coverage', () => {
+    const result = analyze(
+      [
+        parseXcstrings(
+          'App/L.xcstrings',
+          catalog({ k: { localizations: { en: unit('translated', ''), de: unit('translated', 'X') } } }),
+        ),
+      ],
+      parseConfig(''),
+    )
+    expect(Object.keys(result.coverage)).toEqual(['de'])
+    expect(result.coverage.de).toMatchObject({ translatable: 1, translated: 1 })
+  })
+
+  it('is not blamed on a correct translation', () => {
+    // Regression: German was told it had a %lld the source did not have.
+    expect(
+      issuesOf({
+        'inbox.count': {
+          extractionState: 'manual',
+          localizations: {
+            en: plural('%lld message', ''),
+            de: plural('%lld Nachricht', '%lld Nachrichten'),
+          },
+        },
+        greeting: {
+          extractionState: 'manual',
+          localizations: { en: unit('translated', ''), de: unit('translated', 'Hallo %@') },
+        },
+      }),
+    ).toEqual(['error empty greeting en', 'error empty inbox.count en plural.other'])
+  })
+
+  it('still compares a branch with the source branch that has text', () => {
+    expect(
+      issuesOf({
+        'inbox.count': {
+          extractionState: 'manual',
+          localizations: {
+            en: plural('', '%lld messages'),
+            de: plural('%@ Nachricht', '%lld Nachrichten'),
+          },
+        },
+      }),
+    ).toEqual([
+      'error empty inbox.count en plural.one',
+      'error formatSpecifier inbox.count de source: %lld messages',
+    ])
+  })
+
+  it('says nothing about a source unit marked new that has a value', () => {
+    // How Xcode writes every extracted_with_value key.
+    expect(
+      issuesOf({
+        'settings.privacy.title': {
+          extractionState: 'extracted_with_value',
+          localizations: { en: unit('new', 'Privacy'), de: unit('translated', 'Datenschutz') },
+        },
+      }),
+    ).toEqual([])
+  })
+
+  it('finds one in a substitution branch', () => {
+    const substituted = (other: string) => ({
+      stringUnit: { state: 'translated', value: '%#@n@' },
+      substitutions: {
+        n: {
+          argNum: 1,
+          formatSpecifier: 'lld',
+          variations: {
+            plural: { one: unit('translated', '%arg file'), other: unit('translated', other) },
+          },
+        },
+      },
+    })
+    expect(
+      issuesOf({
+        files: {
+          extractionState: 'manual',
+          localizations: { en: substituted(''), de: substituted('%arg Dateien') },
+        },
+      }),
+    ).toContain('error empty files en plural.other')
+  })
+
+  it('is reported in a legacy table too, and blocks', () => {
+    check(
+      {
+        'App/en.lproj/L.strings': strings({ 'settings.privacy.title': '' }),
+        'App/de.lproj/L.strings': strings({ 'settings.privacy.title': 'Datenschutz' }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual(['error empty App/L.strings settings.privacy.title en'])
+        expect(result.report.result.coverage.de).toMatchObject({ translated: 1 })
+        expect(exitCodeFor(result)).toBe(1)
+      },
+    )
+  })
+
+  it('is new in ratchet mode when a change empties it, and old news when it was empty already', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      const table = (title: string, help: string) =>
+        strings({ 'settings.title': title, 'help.title': help })
+      commit(dir, {
+        'App/en.lproj/L.strings': table('Settings', ''),
+        'App/de.lproj/L.strings': table('Einstellungen', 'Hilfe'),
+      })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, { 'App/en.lproj/L.strings': table('', '') })
+      const result = run(dir, '', { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.newIssues.map((i) => `${i.key} ${i.language}`)).toEqual(['settings.title en'])
+      expect(result.report.preExisting.map((i) => `${i.key} ${i.language}`)).toEqual(['help.title en'])
     })
   })
 })

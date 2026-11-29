@@ -56,6 +56,13 @@ export interface EntryAssessment {
   source: SourceReference
   /** One per target language, in the order the targets were given. */
   pairs: PairAssessment[]
+  /**
+   * The first empty string in the source language's own localization,
+   * substitution branches included. It ships as "" to the people using the
+   * app in that language, so it is an `empty` issue of the source language --
+   * kept apart from `pairs` because the source is never a coverage target.
+   */
+  sourceEmpty?: Leaf
 }
 
 export interface CatalogAssessment {
@@ -83,10 +90,14 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
     if (!entry.shouldTranslate || ignoresKey(entry.key)) continue
 
     const source = sourceReference(entry, sourceLanguage)
+    const sourceEmpty = localizationLeaves(entry, sourceLanguage).find(
+      (leaf) => leaf.unit.value === '',
+    )
     entries.push({
       entry,
       source,
       pairs: targets.map((language) => assessPair(entry, language, source.leaves)),
+      ...(sourceEmpty ? { sourceEmpty } : {}),
     })
   }
 
