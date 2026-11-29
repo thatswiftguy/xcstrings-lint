@@ -1,0 +1,194 @@
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { parseConfig } from '../src/core/config.js'
+import { gitRevisionFiles } from '../src/core/revision.js'
+import { exitCodeFor, lint } from '../src/lint.js'
+import {
+  branchRepo,
+  catalog,
+  commit,
+  git,
+  initRepo,
+  translated,
+  unit,
+  withTempDir,
+  writeFiles,
+} from './git-fixture.js'
+
+/**
+ * Reading the base branch the way a checkout would.
+ *
+ * The base is never checked out: it is listed with `git ls-tree` and read with
+ * `git cat-file`. Everything a checkout does to a file on the way to disk --
+ * resolving symlinks, smudging LFS pointers, recursing into submodules,
+ * leaving out what a sparse checkout excludes -- has to happen here too, or
+ * the two sides of the comparison are not the same files.
+ */
+
+const run = (cwd: string, options: Partial<Parameters<typeof lint>[0]> = {}) => {
+  const notices: string[] = []
+  const result = lint({
+    cwd,
+    configPath: '.xcstrings-lint.yml',
+    onNotice: (message) => notices.push(message),
+    ...options,
+  })
+  return { ...result, notices }
+}
+
+const gap = catalog({
+  Hello: translated('en', 'de'),
+  Bye: { localizations: { en: unit('translated', 'Bye') } },
+})
+
+describe('symlinked catalogs', () => {
+  it('reads a symlinked catalog at the base as the file it points to', () => {
+    withTempDir((dir) => {
+      branchRepo(
+        dir,
+        {
+          'Shared/Localizable.xcstrings': gap,
+          'Widget/Localizable.xcstrings': { link: '../Shared/Localizable.xcstrings' },
+        },
+        { 'notes.txt': 'docs only' },
+      )
+      for (const mode of ['full', 'ratchet'] as const) {
+        const result = run(dir, { mode, baseRef: 'main' })
+        // `git show` handed the link's target text to the JSON parser.
+        expect(result.parseErrors, mode).toEqual([])
+        expect(result.report.newIssues, mode).toEqual([])
+      }
+      const ratchet = run(dir, { mode: 'ratchet', baseRef: 'main' })
+      expect(exitCodeFor(ratchet)).toBe(0)
+      // One catalog, checked once, at its real path -- not once per link.
+      expect(ratchet.report.result.catalogs.map((c) => c.path)).toEqual(['Shared/Localizable.xcstrings'])
+      expect(ratchet.report.preExisting.map((i) => [i.catalog, i.key])).toEqual([
+        ['Shared/Localizable.xcstrings', 'Bye'],
+      ])
+    })
+  })
+
+  it('checks a language whose .lproj file is a symlink', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, {
+        'App/en.lproj/Localizable.strings': '"a" = "A";\n"b" = "B";\n',
+        'App/de.lproj/Localizable.strings': { link: '../../Shared/de.strings' },
+        'Shared/de.strings': '"a" = "A";\n',
+      })
+      const result = run(dir)
+      expect(result.report.blocking.map((i) => [i.class, i.key, i.language])).toEqual([
+        ['missing', 'b', 'de'],
+      ])
+    })
+  })
+
+  it('compares a symlinked .lproj file against the base without failing on it', () => {
+    withTempDir((dir) => {
+      branchRepo(
+        dir,
+        {
+          'App/en.lproj/Localizable.strings': '"a" = "A";\n"b" = "B";\n',
+          'App/de.lproj/Localizable.strings': { link: '../../Shared/de.strings' },
+          'Shared/de.strings': '"a" = "A";\n',
+        },
+        { 'notes.txt': 'docs only' },
+      )
+      const result = run(dir, { mode: 'ratchet', baseRef: 'main' })
+      expect(result.parseErrors).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['b', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('does not report a language missing because its file is a link to Base', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, {
+        'App/Base.lproj/Main.strings': '"title" = "Title";\n',
+        'App/en.lproj/Main.strings': { link: '../Base.lproj/Main.strings' },
+        'App/de.lproj/Main.strings': '"title" = "Titel";\n',
+        'App/en.lproj/Other.strings': '"x" = "X";\n',
+        'App/de.lproj/Other.strings': '"x" = "X";\n',
+      })
+      const { report } = run(dir)
+      const main = report.issues.filter((i) => i.catalog === 'App/Main.strings')
+      expect(main.filter((i) => i.class === 'missing' && i.language === 'en')).toEqual([])
+    })
+  })
+
+  it('never reads through a symlink that leaves the repository', () => {
+    withTempDir((root) => {
+      const dir = join(root, 'repo')
+      writeFiles(root, { 'outside/de.strings': '"internal.codename" = "X";\n' })
+      writeFiles(dir, {
+        'App/en.lproj/Localizable.strings': '"a" = "A";\n',
+        'App/de.lproj/Localizable.strings': '"a" = "A";\n',
+        'App/fr.lproj/Localizable.strings': { link: '../../../outside/de.strings' },
+      })
+      const result = run(dir)
+      expect(JSON.stringify(result.report)).not.toContain('internal.codename')
+      expect(result.report.result.languages).toEqual(['de'])
+      expect(result.notices.join('\n')).toMatch(/fr\.lproj\/Localizable\.strings is a symlink to a file outside/)
+    })
+  })
+
+  it('lists a submodule as neither a file nor a failure', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      const first = commit(dir, { 'App/Localizable.xcstrings': gap })
+      // A gitlink whose name happens to look like a catalog.
+      git(dir, 'update-index', '--add', '--cacheinfo', `160000,${first},Vendor/Kit.xcstrings`)
+      git(dir, 'commit', '--quiet', '-m', 'gitlink')
+      expect(gitRevisionFiles('HEAD', dir).list()).toEqual(['App/Localizable.xcstrings'])
+    })
+  })
+})
+
+describe('Git LFS', () => {
+  it('reads the base through the smudge filter, as a checkout does', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      // A reversible stand-in for git-lfs: the repository stores something
+      // that is not JSON, and only the filter turns it back into the catalog.
+      git(dir, 'config', 'filter.fakelfs.clean', 'base64')
+      git(dir, 'config', 'filter.fakelfs.smudge', 'base64 --decode')
+      commit(dir, { '.gitattributes': '*.xcstrings filter=fakelfs\n', 'App/Localizable.xcstrings': gap })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, { 'notes.txt': 'docs only' })
+      expect(git(dir, 'show', 'main:App/Localizable.xcstrings')).not.toContain('{')
+
+      for (const mode of ['full', 'ratchet'] as const) {
+        const result = run(dir, { mode, baseRef: 'main' })
+        expect(result.parseErrors, mode).toEqual([])
+        expect(result.report.preExisting.map((i) => i.key), mode).toEqual(['Bye'])
+      }
+    })
+  })
+
+  const pointer =
+    'version https://git-lfs.github.com/spec/v1\n' +
+    'oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n' +
+    'size 12345\n'
+
+  it('treats a base pointer it cannot smudge as no baseline, not as a broken catalog', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/Localizable.xcstrings': pointer }, { 'App/Localizable.xcstrings': gap })
+      for (const mode of ['full', 'ratchet'] as const) {
+        const result = run(dir, { mode, baseRef: 'main' })
+        expect(result.parseErrors, mode).toEqual([])
+        expect(result.notices.join('\n'), mode).toMatch(/Git LFS pointer/)
+        expect(result.report.newIssues.map((i) => i.key), mode).toEqual(['Bye'])
+      }
+    })
+  })
+
+  it('says so when the working tree has the pointer instead of the catalog', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { 'App/Localizable.xcstrings': pointer })
+      const result = run(dir)
+      expect(result.parseErrors.map((e) => e.message)).toEqual([
+        expect.stringMatching(/Git LFS pointer.*lfs: true/),
+      ])
+      expect(exitCodeFor(result)).toBe(2)
+    })
+  })
+})

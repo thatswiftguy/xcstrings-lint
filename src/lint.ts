@@ -66,7 +66,7 @@ export function lint(options: LintOptions): LintResult {
   const mode = options.mode ?? 'full'
   const threshold = options.threshold ?? 100
 
-  const head = scanWorkingTree(options.cwd, config)
+  const head = scanWorkingTree(options.cwd, config, { onNotice: options.onNotice })
 
   // Finding nothing is a configuration error, not a pass. A linter that reports
   // "every language is fully translated" because its globs match no files is
@@ -147,7 +147,8 @@ function resolveBaseline(
     return undefined
   }
 
-  return { label: revision, scan: scan(gitRevisionFiles(revision, options.cwd), config) }
+  const files = gitRevisionFiles(revision, options.cwd, { onNotice: options.onNotice })
+  return { label: revision, scan: scan(files, config) }
 }
 
 export interface BuildReportOptions {

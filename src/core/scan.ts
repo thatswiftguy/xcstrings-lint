@@ -7,7 +7,12 @@ import {
   legacyFileInfo,
   type LegacyFile,
 } from './parse/strings.js'
-import { workingTreeFiles, type RevisionFiles } from './revision.js'
+import {
+  isLfsPointer,
+  workingTreeFiles,
+  type RevisionFiles,
+  type RevisionOptions,
+} from './revision.js'
 import { CatalogParseError, type Catalog } from './types.js'
 
 export interface ScanResult {
@@ -42,6 +47,7 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
   const catalogs: Catalog[] = []
   const errors: CatalogParseError[] = []
   const legacy: LegacyFile[] = []
+  const matchedSet = new Set(matched)
 
   for (const path of matched) {
     // A .strings file outside an .lproj directory has no language to attach it
@@ -49,7 +55,13 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     const isXcstrings = path.endsWith('.xcstrings')
     if (!isXcstrings && !legacyFileInfo(path)) continue
 
-    let buffer: Buffer
+    // A catalog symlinked into several targets is one catalog: check it once,
+    // at its real path. Not so for a legacy file, whose language comes from
+    // the `.lproj` the link sits in.
+    const target = source.linkTarget?.(path)
+    if (isXcstrings && target !== undefined && matchedSet.has(target)) continue
+
+    let buffer: Buffer | undefined
     try {
       buffer = source.read(path)
     } catch (error) {
@@ -59,6 +71,18 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
         error instanceof CatalogParseError
           ? error
           : new CatalogParseError(path, `could not read this file: ${describeError(error)}`),
+      )
+      continue
+    }
+    if (buffer === undefined) continue
+
+    if (isLfsPointer(buffer)) {
+      errors.push(
+        new CatalogParseError(
+          path,
+          'is a Git LFS pointer, not the catalog it stands for. ' +
+            'Check out with `lfs: true` so the file has its contents.',
+        ),
       )
       continue
     }
@@ -92,6 +116,10 @@ function describeError(error: unknown): string {
 }
 
 /** Scan the checkout on disk. */
-export function scanWorkingTree(cwd: string, config: ResolvedConfig): ScanResult {
-  return scan(workingTreeFiles(cwd, config), config)
+export function scanWorkingTree(
+  cwd: string,
+  config: ResolvedConfig,
+  options: RevisionOptions = {},
+): ScanResult {
+  return scan(workingTreeFiles(cwd, config, options), config)
 }

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import fastGlob from 'fast-glob'
 import { ALWAYS_IGNORED, ConfigError, pathGlobs, type ResolvedConfig } from './config.js'
@@ -9,8 +9,14 @@ import { CatalogParseError } from './types.js'
  * A set of files at one revision.
  *
  * Reading the base branch must not touch the working tree, so file access sits
- * behind this interface: one implementation shells out to `git show`, the other
- * reads from disk, and the scanner is shared.
+ * behind this interface: one implementation asks git, the other reads from
+ * disk, and the scanner is shared.
+ *
+ * The two have to agree on what a file is, or the comparison is between two
+ * different sets. A symlink is listed under its own path when it leads to a
+ * regular file inside the repository -- that is where the build sees it, and
+ * for an `.lproj` file the link's directory is what names the language -- and
+ * is left out on both sides otherwise. A submodule is not a file.
  */
 export interface RevisionFiles {
   /** Repo-relative POSIX paths of every file at this revision. */
@@ -19,22 +25,42 @@ export interface RevisionFiles {
    * The contents of a file list() returned. Throws when it cannot be read:
    * the file is known to exist, so a failure is never "absent" -- treating it
    * that way skipped the catalog and reported everything in it as translated,
-   * or, on the base side, as new.
+   * or, on the base side, as new. Undefined only when the revision has nothing
+   * to compare by design: a Git LFS pointer on the base side whose object this
+   * clone does not have.
    */
-  read: (path: string) => Buffer
+  read: (path: string) => Buffer | undefined
+  /**
+   * Where a listed symlink leads, as a path in list()'s terms; undefined for a
+   * regular file. Lets the scanner check a catalog that is linked into several
+   * targets once, instead of reporting everything in it once per link.
+   */
+  linkTarget?: (path: string) => string | undefined
   /** Human-readable name for messages, e.g. `origin/main`. */
   label: string
 }
 
-export function workingTreeFiles(cwd: string, config: ResolvedConfig): RevisionFiles {
+export interface RevisionOptions {
+  onNotice?: ((message: string) => void) | undefined
+}
+
+export function workingTreeFiles(
+  cwd: string,
+  config: ResolvedConfig,
+  options: RevisionOptions = {},
+): RevisionFiles {
+  const links = new Map<string, string>()
   return {
     label: 'the working tree',
     list: () => {
       const found = fastGlob.sync(pathGlobs(config).include, {
         cwd,
         dot: true,
-        onlyFiles: true,
+        // Directories and symlinks are told apart below rather than dropped
+        // here: a symlinked catalog is still a catalog the app ships.
+        onlyFiles: false,
         followSymbolicLinks: false,
+        objectMode: true,
         // Only vendored directories are pruned during the walk. Everything the
         // user excludes is left to the path filter in scan(), which is also
         // what filters the base branch's list, so both sides agree by
@@ -42,37 +68,38 @@ export function workingTreeFiles(cwd: string, config: ResolvedConfig): RevisionF
         ignore: [...ALWAYS_IGNORED],
       })
 
-      const inside = insideRepository(cwd)
+      const repository = workingTreeRoot(cwd)
       const files = new Set<string>()
-      for (const match of found) {
+      links.clear()
+      for (const entry of found) {
         // fast-glob echoes a pattern's leading `./` onto what it returns. The
         // patterns have it stripped already; this keeps the promise above even
         // so, because paths from git never have one, and a catalog's path is
         // its identity when the two sides are compared.
-        const path = posix.normalize(match)
-        if (!inside(path)) {
+        const path = posix.normalize(entry.path)
+        if (!repository.contains(path)) {
           throw new ConfigError(
             `"paths" matched ${path}, which is outside the repository. ` +
               'Globs must only match files inside the checkout.',
           )
+        }
+        if (entry.dirent.isSymbolicLink()) {
+          const target = repository.resolveLink(path, options.onNotice)
+          if (target === undefined) continue
+          links.set(path, target)
+        } else if (!entry.dirent.isFile()) {
+          continue
         }
         files.add(path)
       }
       return [...files]
     },
     read: (path) => readFileSync(join(cwd, path)),
+    linkTarget: (path) => links.get(path),
   }
 }
 
-/**
- * A test for whether a path the walk returned is really inside the repository.
- *
- * Checked on the paths, not on the globs. Brace expansion can spell `..`
- * without ever writing the segment, and a glob that starts in a committed
- * symlink to a directory elsewhere walks straight out of the checkout -- the
- * walk only declines to follow links it meets on the way down.
- */
-function insideRepository(cwd: string): (path: string) => boolean {
+function workingTreeRoot(cwd: string) {
   const root = realpathSync(cwd)
   const realDirectories = new Map<string, string>()
   const realDirectory = (directory: string): string => {
@@ -83,11 +110,45 @@ function insideRepository(cwd: string): (path: string) => boolean {
     }
     return real
   }
-  return (path) =>
-    path !== '..' &&
-    !path.startsWith('../') &&
-    !posix.isAbsolute(path) &&
-    isWithin(root, realDirectory(posix.dirname(path)))
+
+  return {
+    /**
+     * Whether a path the walk returned is really inside the repository.
+     *
+     * Checked on the paths, not on the globs. Brace expansion can spell `..`
+     * without ever writing the segment, and a glob that starts in a committed
+     * symlink to a directory elsewhere walks straight out of the checkout --
+     * the walk only declines to follow links it meets on the way down.
+     */
+    contains: (path: string): boolean =>
+      path !== '..' &&
+      !path.startsWith('../') &&
+      !posix.isAbsolute(path) &&
+      isWithin(root, realDirectory(posix.dirname(path))),
+
+    /**
+     * Where a symlink leads, repo-relative, when that is a regular file inside
+     * the repository -- the same rule `followLink` applies to the base.
+     */
+    resolveLink: (path: string, onNotice: RevisionOptions['onNotice']): string | undefined => {
+      let real: string
+      try {
+        real = realpathSync(join(root, path))
+      } catch {
+        onNotice?.(`${path} is a symlink to a file that does not exist; skipping it`)
+        return undefined
+      }
+      // Never read through a link out of the checkout: on a pull request it
+      // could point at anything on the runner.
+      if (!isWithin(root, real)) {
+        onNotice?.(`${path} is a symlink to a file outside the repository; skipping it`)
+        return undefined
+      }
+      // A link to a directory is a directory, which is not a catalog.
+      if (!statSync(real).isFile()) return undefined
+      return relative(root, real).split(sep).join('/')
+    },
+  }
 }
 
 function isWithin(root: string, real: string): boolean {
@@ -95,23 +156,35 @@ function isWithin(root: string, real: string): boolean {
   return fromRoot === '' || (fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot))
 }
 
-export function gitRevisionFiles(revision: string, cwd: string): RevisionFiles {
+const LFS_POINTER = Buffer.from('version https://git-lfs.github.com/spec/')
+
+/** Whether a file is a Git LFS pointer rather than the content it stands for. */
+export function isLfsPointer(content: Buffer): boolean {
+  return content.subarray(0, LFS_POINTER.length).equals(LFS_POINTER)
+}
+
+export function gitRevisionFiles(
+  revision: string,
+  cwd: string,
+  options: RevisionOptions = {},
+): RevisionFiles {
+  let index: Map<string, RevisionFile> | undefined
+  const files = (): Map<string, RevisionFile> => (index ??= indexRevision(revision, cwd))
+
   return {
     label: revision,
-    list: () => {
-      const out = execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', revision], {
-        cwd,
-        encoding: 'utf8',
-        maxBuffer: 256 * 1024 * 1024,
-      })
-      return out.split('\0').filter((line) => line.length > 0)
-    },
+    list: () => [...files().keys()],
     read: (path) => {
+      const file = files().get(path) ?? { path }
+      let content: Buffer
       try {
-        // `./` resolves the path from `cwd`, as ls-tree lists it, rather than
-        // from the repository root. No size cap: the working tree has none, and
-        // a base that silently fails to load reads as "every issue is new".
-        return execFileSync('git', ['show', `${revision}:./${path}`], {
+        // --filters applies the smudge filter (Git LFS) and line-ending
+        // conversion, exactly as checking the file out would. `git show` gave
+        // the raw blob: for an LFS-tracked catalog that is the pointer, which
+        // failed every pull request as "invalid JSON". `./` resolves the path
+        // from `cwd`, as ls-tree lists it, rather than from the repository
+        // root. No size cap: the working tree has none either.
+        content = execFileSync('git', ['cat-file', '--filters', `${revision}:./${file.path}`], {
           cwd,
           maxBuffer: Infinity,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -119,8 +192,90 @@ export function gitRevisionFiles(revision: string, cwd: string): RevisionFiles {
       } catch (error) {
         throw new CatalogParseError(path, `could not read this file at ${revision}: ${gitFailure(error)}`)
       }
+      if (isLfsPointer(content)) {
+        options.onNotice?.(
+          `${path} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
+            'so there is nothing to compare it against: every issue in it is reported as new',
+        )
+        return undefined
+      }
+      return content
     },
+    linkTarget: (path) => files().get(path)?.target,
   }
+}
+
+/** A file at a revision, and where its content is. */
+interface RevisionFile {
+  /** The path to read. For a symlink, where it leads rather than the link. */
+  path: string
+  /** Set for a symlink: where it leads. */
+  target?: string
+}
+
+interface TreeEntry {
+  mode: string
+  /** `blob`, or `commit` for a submodule. */
+  type: string
+  object: string
+}
+
+const SYMLINK_MODE = '120000'
+const MAX_LINK_HOPS = 8
+
+function indexRevision(revision: string, cwd: string): Map<string, RevisionFile> {
+  const tree = listTree(revision, cwd)
+  const files = new Map<string, RevisionFile>()
+  for (const [path, entry] of tree) {
+    // A submodule is listed as a commit, not as its files.
+    if (entry.type !== 'blob') continue
+    if (entry.mode !== SYMLINK_MODE) {
+      files.set(path, { path })
+      continue
+    }
+    const target = followLink(path, tree, cwd)
+    if (target !== undefined) files.set(path, { path: target, target })
+  }
+  return files
+}
+
+/** Every entry of a revision's tree, by path relative to `cwd`. */
+function listTree(revision: string, cwd: string): Map<string, TreeEntry> {
+  const out = execFileSync('git', ['ls-tree', '-r', '-z', revision], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: Infinity,
+  })
+  const tree = new Map<string, TreeEntry>()
+  for (const record of out.split('\0')) {
+    // `<mode> SP <type> SP <object> TAB <path>`
+    const tab = record.indexOf('\t')
+    if (tab === -1) continue
+    const [mode = '', type = '', object = ''] = record.slice(0, tab).split(' ')
+    tree.set(record.slice(tab + 1), { mode, type, object })
+  }
+  return tree
+}
+
+/**
+ * Where a symlink in a tree leads, when that is a regular file in the same
+ * tree. The base is never checked out, so its links are followed through the
+ * tree itself, under the rule the working tree uses on disk: a link that
+ * leaves the repository, dangles, or names a directory is not a catalog. Its
+ * blob is the target, as text -- which `git show` used to hand to the parser.
+ */
+function followLink(path: string, tree: Map<string, TreeEntry>, cwd: string): string | undefined {
+  let current = path
+  for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+    const entry = tree.get(current)
+    if (entry?.type !== 'blob') return undefined
+    if (entry.mode !== SYMLINK_MODE) return current
+    const target = git(['cat-file', 'blob', entry.object], cwd)
+    if (!target || posix.isAbsolute(target)) return undefined
+    current = posix.normalize(posix.join(posix.dirname(current), target))
+    if (current === '..' || current.startsWith('../')) return undefined
+  }
+  return undefined
 }
 
 /** The useful part of a failed git command: its last line of stderr. */
