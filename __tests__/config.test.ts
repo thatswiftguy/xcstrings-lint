@@ -228,6 +228,28 @@ ignore:
     expect(ignoresFile('App/Tests/Localizable.xcstrings')).toBe(true)
     expect(ignoresFile('App/Sources/Localizable.xcstrings')).toBe(false)
   })
+
+  it('lets * in a key pattern match across a slash, because a key is not a path', () => {
+    // Regression: `debug_*` skipped debug_flags and kept reporting
+    // debug_menu/title, because picomatch stopped `*` at the `/`.
+    const keys = createIgnoreMatchers(
+      parseConfig("ignore:\n  patterns: ['debug_*', '*.debug', 'internal.**']"),
+    )
+    expect(keys.ignoresKey('debug_flags')).toBe(true)
+    expect(keys.ignoresKey('debug_menu/title')).toBe(true)
+    expect(keys.ignoresKey('debug_url/staging')).toBe(true)
+    expect(keys.ignoresKey('feature/x.debug')).toBe(true)
+    expect(keys.ignoresKey('internal.tools.reset')).toBe(true)
+    // Still anchored at both ends.
+    expect(keys.ignoresKey('xdebug_y')).toBe(false)
+    expect(keys.ignoresKey('payment/debug_x')).toBe(false)
+  })
+
+  it('keeps path semantics for file patterns', () => {
+    const files = createIgnoreMatchers(parseConfig("ignore:\n  files: ['*.xcstrings']"))
+    expect(files.ignoresFile('Root.xcstrings')).toBe(true)
+    expect(files.ignoresFile('App/Root.xcstrings')).toBe(false)
+  })
 })
 
 describe('path selection', () => {

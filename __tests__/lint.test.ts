@@ -256,6 +256,27 @@ describe('configuration is applied', () => {
     )
   })
 
+  it('ignores a key with a slash in it by a prefix pattern', () => {
+    project(
+      {
+        '.xcstrings-lint.yml': "ignore:\n  patterns: ['debug_*']\n",
+        'App/L.xcstrings': catalog({
+          'debug_menu/title': { localizations: { en: unit('translated', 'Debug') } },
+          'menu/title': { localizations: { en: unit('translated', 'Menu') } },
+          keeper: {
+            localizations: { en: unit('translated', 'Z'), de: unit('translated', 'Z') },
+          },
+        }),
+      },
+      (dir) => {
+        const result = run(dir)
+        const keys = result.report.issues.map((i) => i.key)
+        expect(keys).not.toContain('debug_menu/title')
+        expect(keys).toContain('menu/title')
+      },
+    )
+  })
+
   it('runs with no config file at all', () => {
     project(
       {

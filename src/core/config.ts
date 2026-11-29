@@ -317,12 +317,17 @@ export interface IgnoreMatchers {
  * Key patterns are globs, not regexes -- `debug_*` is what a user writes and
  * expects to work, and using one syntax for both key and file patterns means
  * there is only one thing to learn.
+ *
+ * The syntax is shared, the path model is not. A key is not a path, and keys
+ * such as `debug_menu/title` or "Yes/No" are common, so in a key pattern `*`
+ * matches any run of characters, `/` included. Path mode let `debug_*` skip
+ * `debug_flags` and keep reporting `debug_menu/title`.
  */
 export function createIgnoreMatchers(config: ResolvedConfig): IgnoreMatchers {
   const exactKeys = new Set(config.ignoreKeys)
   const keyMatcher =
     config.ignoreKeyPatterns.length > 0
-      ? picomatch(config.ignoreKeyPatterns, { dot: true })
+      ? picomatch(config.ignoreKeyPatterns, { dot: true, bash: true })
       : undefined
   const fileMatcher = matchesOrUnder(config.ignoreFiles.map(normalizeGlob))
 
