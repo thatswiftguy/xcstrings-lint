@@ -1,3 +1,4 @@
+import { BASE } from '../language.js'
 import type { CatalogEntry, CatalogFormat, LanguageCode } from '../types.js'
 import type { Rule } from './rule.js'
 
@@ -25,6 +26,10 @@ export const orphanKeyRule: Rule = {
 
   run({ assessment, report }) {
     const { sourceLanguage, catalog } = assessment
+    // A legacy table with no file in its source language -- storyboard and
+    // InfoPlist strings, whose source is the .storyboard or Info.plist --
+    // gives no evidence either way: every key in it lacks a source string.
+    if (catalog.format !== 'xcstrings' && !catalog.languages.includes(sourceLanguage)) return
 
     for (const { entry, source } of assessment.entries) {
       if (source.explicit) continue
@@ -51,7 +56,9 @@ export const orphanKeyRule: Rule = {
 
 function translatedLanguages(entry: CatalogEntry, sourceLanguage: LanguageCode): LanguageCode[] {
   return Object.keys(entry.localizations)
-    .filter((language) => language !== sourceLanguage)
+    // Base.lproj is never a translation, even when a configured source
+    // language with a file of its own stands in for it.
+    .filter((language) => language !== sourceLanguage && language !== BASE)
     .sort()
 }
 

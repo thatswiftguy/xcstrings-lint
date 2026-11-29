@@ -15,7 +15,7 @@ import {
   type VariationStep,
 } from '../types.js'
 import { type PluralCategory } from '../cldr-plurals.js'
-import { canonicalLanguage } from '../language.js'
+import { BASE, canonicalLanguage } from '../language.js'
 import { leafPathLabel } from './value-node.js'
 
 const PLURAL_CATEGORIES = new Set<string>(['zero', 'one', 'two', 'few', 'many', 'other'])
@@ -733,8 +733,17 @@ export interface LegacyFile {
 }
 
 export interface AssembleOptions {
-  /** Overrides the per-table source language detection. */
+  /**
+   * The configured source language. A table with a file for it uses that
+   * file; one without falls back to Base.lproj -- see `legacySourceLanguage`.
+   */
   sourceLanguage?: string | undefined
+  /**
+   * The development language of the whole scan (see `developmentLanguage`):
+   * the source of a table with no Base.lproj, whether it has a file for it
+   * or not. Defaults to `sourceLanguage`, else `en`.
+   */
+  developmentLanguage?: string | undefined
   /**
    * Called for each file that fails to parse. When supplied, that one file is
    * skipped and the rest of the tables still assemble, so a single broken file
@@ -742,6 +751,33 @@ export interface AssembleOptions {
    * When omitted, the error propagates.
    */
   onError?: ((error: CatalogParseError) => void) | undefined
+}
+
+/**
+ * Which language a legacy table is translated from.
+ *
+ * The configured source language when the table has a file for it; else
+ * Base.lproj, which holds the development language's strings by definition;
+ * else the development language -- whether or not the table has a file for
+ * it.
+ *
+ * Never a translation. Tables with no development-language file are common:
+ * a storyboard's strings live in Base.lproj/Main.storyboard, and InfoPlist's
+ * in Info.plist, neither of them a table. Taking the alphabetically first
+ * language as the source in that case exempted it from every check -- a
+ * German storyboard missing a button passed, because German was "the
+ * source", even with `required: [de]`. With a source the table has no file
+ * for, every language it does have is a target, against every key any of
+ * them declares.
+ */
+export function legacySourceLanguage(
+  languages: readonly string[],
+  options: Pick<AssembleOptions, 'sourceLanguage' | 'developmentLanguage'> = {},
+): string {
+  const configured = options.sourceLanguage === BASE ? undefined : options.sourceLanguage
+  if (configured !== undefined && languages.includes(configured)) return configured
+  if (languages.includes(BASE)) return BASE
+  return options.developmentLanguage ?? configured ?? 'en'
 }
 
 /**
@@ -838,11 +874,7 @@ export function assembleLegacyCatalogs(
   return [...tables.values()]
     .map((table): Catalog => {
       const languages = [...table.languages].sort()
-      const sourceLanguage =
-        options.sourceLanguage ??
-        // Base.lproj is the development language by definition, so it is the
-        // source rather than a target that looks perpetually untranslated.
-        (languages.includes('Base') ? 'Base' : languages.includes('en') ? 'en' : (languages[0] ?? 'en'))
+      const sourceLanguage = legacySourceLanguage(languages, options)
 
       const entries: CatalogEntry[] = table.order.map((key) => ({
         key,

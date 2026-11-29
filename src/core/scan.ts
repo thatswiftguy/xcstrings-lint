@@ -2,10 +2,12 @@ import { posix } from 'node:path'
 import type { ResolvedConfig } from './config.js'
 import { createPathFilter } from './config.js'
 import { parseXcstrings } from './parse/xcstrings.js'
+import { developmentLanguage } from './language.js'
 import {
   assembleLegacyCatalogs,
   decodeTextFile,
   legacyFileInfo,
+  legacySourceLanguage,
   type LegacyFile,
 } from './parse/strings.js'
 import {
@@ -106,12 +108,18 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     }
   }
 
-  const tables = assembleLegacyCatalogs(legacy, {
+  // From the String Catalogs, the only files that declare it; analyze()
+  // works it out from the same ones.
+  const sources = {
     sourceLanguage: config.sourceLanguage,
+    developmentLanguage: developmentLanguage(catalogs, config.sourceLanguage),
+  }
+  const tables = assembleLegacyCatalogs(legacy, {
+    ...sources,
     onError: (error) => errors.push(error),
   })
   const keptLegacy = matched.filter((path) => !path.endsWith('.xcstrings'))
-  catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, keptLegacy, config))
+  catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, keptLegacy, sources))
 
   return {
     catalogs: catalogs.sort((a, b) => a.path.localeCompare(b.path)),
@@ -131,8 +139,8 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
  *
  * The language goes on the catalog as `excludedLanguages`, for the analyzer
  * to skip. A table whose source language has no file left is dropped
- * altogether: there is nothing to compare it against, and keeping it would
- * promote another language to source and report the real one as missing.
+ * altogether: ignoring the file the table is translated from leaves nothing
+ * to hold the translations to.
  *
  * What counts is whether a language's files were cut the way the source's
  * were. Ignoring `**\/Localizable.strings` takes the `.strings` half out of
@@ -148,7 +156,7 @@ function withIgnoredLanguages(
   tables: Catalog[],
   ignored: string[],
   kept: string[],
-  config: ResolvedConfig,
+  sources: Parameters<typeof legacySourceLanguage>[1],
 ): Catalog[] {
   /** table path -> language -> which kinds of file were ignored, and which kept. */
   const byTable = new Map<string, Map<LanguageCode, { ignored: Set<string>; kept: Set<string> }>>()
@@ -174,7 +182,7 @@ function withIgnoredLanguages(
       continue
     }
     const every = [...new Set([...table.languages, ...(files?.keys() ?? [])])].sort()
-    const source = files?.get(config.sourceLanguage ?? legacySourceLanguage(every))
+    const source = files?.get(legacySourceLanguage(every, sources))
     // Every file of the source ignored: nothing left to compare against. A
     // source with no file in the table at all had nothing of it cut.
     if (source && source.kept.size === 0) continue
@@ -189,13 +197,6 @@ function withIgnoredLanguages(
     result.push(excluded.length > 0 ? { ...table, excludedLanguages: excluded } : table)
   }
   return result
-}
-
-/** The source of a legacy table, chosen as assembleLegacyCatalogs chooses it. */
-function legacySourceLanguage(languages: LanguageCode[]): LanguageCode {
-  if (languages.includes('Base')) return 'Base'
-  if (languages.includes('en')) return 'en'
-  return languages[0] ?? 'en'
 }
 
 function describeError(error: unknown): string {

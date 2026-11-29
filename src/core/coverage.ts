@@ -1,4 +1,5 @@
 import type { CatalogAssessment } from './assess.js'
+import { BASE } from './language.js'
 import type { LanguageCode, LanguageCoverage } from './types.js'
 
 /**
@@ -102,9 +103,10 @@ export function belowThreshold(
 
     if (!entry) {
       // Never assessed. Either it is the source language -- in which case there
-      // is nothing to translate and nothing to report -- or the user named a
-      // language no catalog has, which is worth saying out loud.
-      if (sourceLanguages.has(language)) continue
+      // is nothing to translate and nothing to report; Base.lproj, which only
+      // ever holds the source, included -- or the user named a language no
+      // catalog has, which is worth saying out loud.
+      if (sourceLanguages.has(language) || language === BASE) continue
       shortfalls.push({ language, percent: 0, threshold, translatable: 0, translated: 0 })
       continue
     }

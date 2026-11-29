@@ -17,3 +17,39 @@ import type { LanguageCode } from './types.js'
 export function canonicalLanguage(language: string): LanguageCode {
   return language.replace(/_/g, '-')
 }
+
+/**
+ * `Base.lproj` is not a language. It holds the development language's
+ * strings for every locale without a file of its own, so it is only ever a
+ * source -- never a translation target, in any catalog.
+ */
+export const BASE = 'Base'
+
+/**
+ * The one language a scan is developed in.
+ *
+ * Every catalog has to agree on it. When each legacy table picked its own --
+ * Base here, en there, the alphabetically first translation where it had
+ * neither -- one catalog's source became a gap in every other: each key next
+ * to an en InfoPlist.strings read "no Base translation", and each String
+ * Catalog key next to a Base.lproj table did too.
+ *
+ * The configured `sourceLanguage` if there is one (`Base` names no language,
+ * so it does not count), else the language the String Catalogs declare --
+ * the most common, `en` winning a tie -- else `en`, Xcode's default.
+ */
+export function developmentLanguage(
+  catalogs: ReadonlyArray<{ format: string; sourceLanguage: LanguageCode }>,
+  configured?: LanguageCode,
+): LanguageCode {
+  if (configured !== undefined && configured !== BASE) return configured
+  const declared = new Map<LanguageCode, number>()
+  for (const catalog of catalogs) {
+    if (catalog.format !== 'xcstrings') continue
+    declared.set(catalog.sourceLanguage, (declared.get(catalog.sourceLanguage) ?? 0) + 1)
+  }
+  const ranked = [...declared].sort(
+    ([a, m], [b, n]) => n - m || Number(b === 'en') - Number(a === 'en') || a.localeCompare(b),
+  )
+  return ranked[0]?.[0] ?? 'en'
+}

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseConfig } from '../src/core/config.js'
-import { canonicalLanguage } from '../src/core/language.js'
-import { legacyFileInfo } from '../src/core/parse/strings.js'
+import { canonicalLanguage, developmentLanguage } from '../src/core/language.js'
+import { assembleLegacyCatalogs, legacyFileInfo } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { exitCodeFor, lint, type LintResult } from '../src/lint.js'
 import {
@@ -134,6 +134,292 @@ describe('one spelling per language', () => {
       expect(result.report.fixed).toEqual([])
       expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['bye', 'pt-BR']])
       expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
+describe('one development language, and Base as its other name', () => {
+  const de = (entries: Record<string, string>) => strings(entries)
+
+  it('passes Xcode default split of Base.lproj and en.lproj tables', () => {
+    // Regression: every Localizable key read "no en translation" and every
+    // InfoPlist key "no Base translation", with Base and en both at 0%.
+    check(
+      {
+        'App/Base.lproj/Localizable.strings': strings({ welcome: 'Welcome', logout: 'Log out' }),
+        'App/de.lproj/Localizable.strings': de({ welcome: 'Willkommen', logout: 'Abmelden' }),
+        'App/en.lproj/InfoPlist.strings': strings({ NSCameraUsageDescription: 'Camera' }),
+        'App/de.lproj/InfoPlist.strings': de({ NSCameraUsageDescription: 'Kamera' }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual([])
+        expect(Object.keys(result.report.result.coverage)).toEqual(['de'])
+        expect(result.report.result.sourceLanguages).toEqual(['Base', 'en'])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+
+  it('never makes Base a target of a String Catalog beside a Base.lproj table', () => {
+    check(
+      {
+        'App/Base.lproj/InfoPlist.strings': strings({ CFBundleDisplayName: 'App' }),
+        'App/de.lproj/InfoPlist.strings': de({ CFBundleDisplayName: 'App DE' }),
+        'App/Localizable.xcstrings': catalog({
+          'Save card': translated('de'),
+          'Cancel order': translated('de'),
+        }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual([])
+        expect(result.report.result.languages).toEqual(['de'])
+      },
+    )
+  })
+
+  it('still checks an en.lproj file a Base.lproj table has, as a localization', () => {
+    check(
+      {
+        'App/Base.lproj/L.strings': strings({ a: 'A', b: 'B' }),
+        'App/en.lproj/L.strings': strings({ a: 'A' }),
+        'App/de.lproj/L.strings': de({ a: 'Ah', b: 'Be' }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual(['error missing App/L.strings b en'])
+      },
+    )
+  })
+
+  it('still reports en missing from a String Catalog developed in German', () => {
+    check(
+      {
+        'A/A.xcstrings': JSON.stringify({ sourceLanguage: 'de', strings: { Hallo: translated('de') } }),
+        'B/B.xcstrings': catalog({ Hello: translated('en', 'de') }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual(['error missing A/A.xcstrings Hallo en'])
+      },
+    )
+  })
+
+  it('skips en in required when Base.lproj holds it, and still reports a language nobody has', () => {
+    const files = {
+      'App/Base.lproj/L.strings': strings({ greeting: 'Hello' }),
+      'App/de.lproj/L.strings': de({ greeting: 'Hallo' }),
+    }
+    check(files, 'required: [en, de]', (result) => {
+      expect(result.report.shortfalls).toEqual([])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+    check(files, 'required: [Base, de]', (result) => {
+      expect(result.report.shortfalls).toEqual([])
+    })
+    check(files, 'required: [fr]', (result) => {
+      expect(result.report.shortfalls.map((s) => [s.language, s.percent])).toEqual([['fr', 0]])
+    })
+  })
+
+  it('keeps a configured sourceLanguage from turning Base into a target', () => {
+    // Regression: with `sourceLanguage: en`, the README's own example, a
+    // Base.lproj table had no en source, so a %lld read as %@ -- a crash --
+    // passed, Base became a target and every key an orphan.
+    const files = {
+      'App/Base.lproj/Localizable.strings': strings({
+        items_count: 'You have %lld items',
+        title: 'Welcome',
+      }),
+      'App/de.lproj/Localizable.strings': de({
+        items_count: 'Sie haben %@ Artikel',
+        title: 'Willkommen',
+      }),
+    }
+    for (const yaml of ['sourceLanguage: en', 'sourceLanguage: en\nrequired: [de]', '']) {
+      check(files, yaml, (result) => {
+        expect(problems(result), yaml).toEqual([
+          'error formatSpecifier App/Localizable.strings items_count de',
+        ])
+        expect(Object.keys(result.report.result.coverage), yaml).toEqual(['de'])
+        expect(exitCodeFor(result), yaml).toBe(1)
+      })
+    }
+  })
+
+  it('reads the configured language from its own file when the table has one', () => {
+    check(
+      {
+        'App/Base.lproj/L.strings': strings({ a: 'Base A' }),
+        'App/en.lproj/L.strings': strings({ a: 'A', b: 'B' }),
+        'App/de.lproj/L.strings': de({ a: 'Ah' }),
+      },
+      'sourceLanguage: en',
+      (result) => {
+        expect(problems(result)).toEqual(['error missing App/L.strings b de'])
+        expect(Object.keys(result.report.result.coverage)).toEqual(['de'])
+      },
+    )
+  })
+
+  it('compares translations with a Base source under a configured sourceLanguage', () => {
+    check(
+      {
+        'App/Base.lproj/L.strings': strings({ brand: 'Acme', ok: 'OK', fine: 'OK' }),
+        'App/de.lproj/L.strings': de({ brand: 'Acme', ok: 'OK', fine: 'OK', extra: 'Mehr' }),
+      },
+      'sourceLanguage: en\nidenticalToSource: warn',
+      (result) => {
+        expect(problems(result)).toEqual([
+          'warn identicalToSource App/L.strings brand de',
+          'warn identicalToSource App/L.strings ok de',
+          'warn duplicateValue App/L.strings fine -',
+          'warn identicalToSource App/L.strings fine de',
+          // A key German has and Base does not: an orphan, never "no Base".
+          'warn orphanKey App/L.strings extra -',
+        ])
+      },
+    )
+  })
+
+  it('works out the development language from the String Catalogs', () => {
+    const xcstrings = (sourceLanguage: string) => ({ format: 'xcstrings', sourceLanguage })
+    const legacy = { format: 'strings', sourceLanguage: 'Base' }
+    expect(developmentLanguage([])).toBe('en')
+    expect(developmentLanguage([legacy])).toBe('en')
+    expect(developmentLanguage([xcstrings('de'), legacy])).toBe('de')
+    expect(developmentLanguage([xcstrings('de'), xcstrings('en')])).toBe('en')
+    expect(developmentLanguage([xcstrings('de'), xcstrings('de'), xcstrings('en')])).toBe('de')
+    expect(developmentLanguage([xcstrings('de')], 'fr')).toBe('fr')
+    expect(developmentLanguage([xcstrings('de')], 'Base')).toBe('de')
+  })
+})
+
+describe('a table with no development-language file', () => {
+  const storyboard = (german: Record<string, string>): Files => ({
+    'App/Base.lproj/Main.storyboard': '<document/>',
+    'App/de.lproj/Main.strings': strings(german),
+    'App/fr.lproj/Main.strings': strings({ 'abc-12-xyz.text': 'Bonjour', 'pay-34-btn.normalTitle': 'Payer' }),
+    'App/ja.lproj/Main.strings': strings({ 'abc-12-xyz.text': 'こんにちは', 'pay-34-btn.normalTitle': '支払う' }),
+    'App/Localizable.xcstrings': catalog({ Hello: translated('en', 'de', 'fr', 'ja') }),
+  })
+
+  it('checks every language it has, the alphabetically first included', () => {
+    // Regression: de sorted first, so it became the table's "source": its
+    // missing button was a mere orphan warning and it vanished from
+    // coverage, even with `required: [de, fr, ja]`.
+    check(storyboard({ 'abc-12-xyz.text': 'Hallo' }), 'required: [de, fr, ja]', (result) => {
+      expect(problems(result)).toEqual(['error missing App/Main.strings pay-34-btn.normalTitle de'])
+      expect(result.report.result.coverage.de).toMatchObject({ translatable: 3, translated: 2 })
+      expect(result.report.shortfalls.map((s) => s.language)).toEqual(['de'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('passes it when every language has every key, with no orphan warnings', () => {
+    check(
+      storyboard({ 'abc-12-xyz.text': 'Hallo', 'pay-34-btn.normalTitle': 'Bezahlen' }),
+      '',
+      (result) => {
+        expect(problems(result)).toEqual([])
+        expect(result.report.result.languages).toEqual(['de', 'fr', 'ja'])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+
+  it('reports German missing a camera prompt French has, in an InfoPlist with no en', () => {
+    check(
+      {
+        'App/de.lproj/InfoPlist.strings': strings({ CFBundleDisplayName: 'App' }),
+        'App/fr.lproj/InfoPlist.strings': strings({
+          CFBundleDisplayName: 'App',
+          NSCameraUsageDescription: 'Caméra',
+        }),
+        'App/en.lproj/Localizable.strings': strings({ hi: 'Hi' }),
+        'App/de.lproj/Localizable.strings': strings({ hi: 'Hallo' }),
+        'App/fr.lproj/Localizable.strings': strings({ hi: 'Salut' }),
+      },
+      'required: [de, fr]',
+      (result) => {
+        expect(problems(result)).toEqual([
+          'error missing App/InfoPlist.strings NSCameraUsageDescription de',
+        ])
+      },
+    )
+  })
+
+  it('checks a table of long-name folders in every one of them', () => {
+    check(
+      {
+        'App/English.lproj/L.strings': strings({ hello: 'Hello', bye: 'Bye' }),
+        'App/Dutch.lproj/L.strings': strings({ hello: 'Hallo' }),
+        'App/German.lproj/L.strings': strings({ hello: 'Hallo', bye: 'Tschüss' }),
+      },
+      '',
+      (result) => {
+        expect(problems(result)).toEqual(['error missing App/L.strings bye Dutch'])
+      },
+    )
+  })
+
+  it('takes the development language as the source, never a translation', () => {
+    const tables = (languages: string[]) =>
+      assembleLegacyCatalogs(
+        languages.map((language) => ({
+          path: `App/${language}.lproj/Main.strings`,
+          buffer: Buffer.from('"a" = "A";'),
+        })),
+      )
+    expect(tables(['de', 'fr'])[0]!.sourceLanguage).toBe('en')
+    expect(tables(['de', 'fr'])[0]!.languages).toEqual(['de', 'fr'])
+    expect(
+      assembleLegacyCatalogs(
+        [{ path: 'App/de.lproj/T.strings', buffer: Buffer.from('"a" = "A";') }],
+        { developmentLanguage: 'fr' },
+      )[0]!.sourceLanguage,
+    ).toBe('fr')
+  })
+
+  it('blocks a change that deletes a German storyboard string, in both modes', () => {
+    withTempDir((dir) => {
+      const complete = storyboard({ 'abc-12-xyz.text': 'Hallo', 'pay-34-btn.normalTitle': 'Bezahlen' })
+      initRepo(dir)
+      commit(dir, complete)
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, { 'App/de.lproj/Main.strings': strings({ 'abc-12-xyz.text': 'Hallo' }) })
+      for (const mode of ['full', 'ratchet'] as const) {
+        const result = run(dir, 'required: [de, fr, ja]', { baseRef: 'main', mode })
+        expect(result.report.newIssues.map((i) => `${i.class} ${i.key} ${i.language}`), mode).toEqual([
+          'missing pay-34-btn.normalTitle de',
+        ])
+        expect(exitCodeFor(result), mode).toBe(1)
+      }
+    })
+  })
+
+  it('passes a change that adds a fully translated key to a Base.lproj table', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, {
+        'App/Base.lproj/L.strings': strings({ welcome: 'Welcome' }),
+        'App/de.lproj/L.strings': strings({ welcome: 'Willkommen' }),
+        'App/en.lproj/InfoPlist.strings': strings({ NSCameraUsageDescription: 'Camera' }),
+        'App/de.lproj/InfoPlist.strings': strings({ NSCameraUsageDescription: 'Kamera' }),
+      })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, {
+        'App/Base.lproj/L.strings': strings({ welcome: 'Welcome', logout: 'Log out' }),
+        'App/de.lproj/L.strings': strings({ welcome: 'Willkommen', logout: 'Abmelden' }),
+      })
+      expect(exitCodeFor(run(dir, '', { baseRef: 'main', mode: 'ratchet' }))).toBe(0)
+
+      commit(dir, { 'App/Base.lproj/L.strings': strings({ welcome: 'Welcome', logout: 'Log out', help: 'Help' }) })
+      const result = run(dir, '', { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.newIssues.map((i) => `${i.class} ${i.key} ${i.language}`)).toEqual([
+        'missing help de',
+      ])
     })
   })
 })

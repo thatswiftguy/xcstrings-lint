@@ -1,6 +1,8 @@
 import { assessCatalog, type CatalogAssessment } from './assess.js'
 import { createIgnoreMatchers, type ResolvedConfig } from './config.js'
 import { computeCoverage } from './coverage.js'
+import { BASE, developmentLanguage } from './language.js'
+import { legacySourceLanguage } from './parse/strings.js'
 import { ALL_RULES, type PendingIssue, type Rule } from './rules/index.js'
 import type { Catalog, Issue, LanguageCode, LanguageCoverage } from './types.js'
 
@@ -11,7 +13,11 @@ export interface AnalysisResult {
   coverage: Record<LanguageCode, LanguageCoverage>
   /** Target languages actually assessed, sorted. */
   languages: LanguageCode[]
-  /** Every language that is the source of at least one catalog, sorted. */
+  /**
+   * Every language that is the source of at least one catalog, sorted -- and
+   * the development language, when a catalog is translated from Base.lproj
+   * in its place.
+   */
   sourceLanguages: LanguageCode[]
 }
 
@@ -51,10 +57,17 @@ export function analyze(
   )
 
   // Default is every language found anywhere, not per-catalog: a module that is
-  // simply absent from one locale is exactly the gap worth surfacing.
+  // simply absent from one locale is exactly the gap worth surfacing. Never
+  // Base, which is the development language under another name.
   const discovered = new Set<LanguageCode>()
   for (const catalog of inScope) for (const language of catalog.languages) discovered.add(language)
-  const candidates = (config.required ?? options.languages ?? [...discovered]).slice().sort()
+  const candidates = (config.required ?? options.languages ?? [...discovered])
+    .filter((language) => language !== BASE)
+    .sort()
+
+  // Worked out from every catalog given, as scan() worked it out for the
+  // legacy tables it assembled, so the two agree.
+  const development = developmentLanguage(catalogs, config.sourceLanguage)
 
   const rules = (options.rules ?? ALL_RULES).filter((rule) =>
     rule.classes.some((issueClass) => config.severity[issueClass] !== 'off'),
@@ -65,14 +78,28 @@ export function analyze(
   const sourceLanguages = new Set<LanguageCode>()
 
   for (const catalog of inScope) {
-    const sourceLanguage = config.sourceLanguage ?? catalog.sourceLanguage
+    const sourceLanguage = sourceLanguageOf(catalog, config, development)
     sourceLanguages.add(sourceLanguage)
+
+    // A table translated from Base.lproj has its development-language strings
+    // there, so with no file of its own for that language it is not missing
+    // one: Xcode's default split, Base.lproj/Localizable.strings next to
+    // en.lproj/InfoPlist.strings, read "no en translation" on every key. With
+    // an en.lproj file of its own, that file is a localization like any other.
+    const developedInBase =
+      sourceLanguage === BASE && !catalog.languages.includes(development)
+    if (developedInBase) sourceLanguages.add(development)
 
     const assessment = assessCatalog(catalog, {
       sourceLanguage,
-      // A language whose file of this table the user ignored is not checked
-      // in it, even when `required` names it: the ignore is about this file.
-      targets: candidates.filter((language) => !catalog.excludedLanguages?.includes(language)),
+      targets: candidates.filter(
+        (language) =>
+          // A language whose file of this table the user ignored is not
+          // checked in it, even when `required` names it: the ignore is
+          // about this file.
+          !catalog.excludedLanguages?.includes(language) &&
+          !(developedInBase && language === development),
+      ),
       ignoresKey,
     })
     assessments.push(assessment)
@@ -100,6 +127,33 @@ export function analyze(
     languages: Object.keys(coverage).sort(),
     sourceLanguages: [...sourceLanguages].sort(),
   }
+}
+
+/**
+ * The language a catalog is translated from, in this scan.
+ *
+ * A configured `sourceLanguage` overrides what a String Catalog declares. A
+ * legacy table declares nothing, so it is chosen the way scan() assembled it
+ * -- the configured language if the table has a file for it, else Base.lproj,
+ * else the development language -- and redone here so a table assembled
+ * without the config is held to it all the same.
+ */
+function sourceLanguageOf(
+  catalog: Catalog,
+  config: ResolvedConfig,
+  development: LanguageCode,
+): LanguageCode {
+  if (catalog.format !== 'xcstrings') {
+    return legacySourceLanguage(catalog.languages, {
+      sourceLanguage: config.sourceLanguage,
+      developmentLanguage: development,
+    })
+  }
+  // `sourceLanguage: Base` names the folder legacy tables keep their source
+  // in; a String Catalog has none, so it keeps its own.
+  return config.sourceLanguage === undefined || config.sourceLanguage === BASE
+    ? catalog.sourceLanguage
+    : config.sourceLanguage
 }
 
 const SEVERITY_ORDER = { error: 0, warn: 1 } as const
