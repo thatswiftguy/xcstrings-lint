@@ -135,11 +135,13 @@ export function compareIssues(
 }
 
 /**
- * The union of every language either side knows about.
+ * The union of every language either side knows about: what head is assessed
+ * against, so that removing a language reads as a gap in every key rather than
+ * as the whole locale vanishing from the report.
  *
- * Both sides have to be assessed against the same set, or adding a language
- * makes every one of its keys look like a fresh regression and removing one
- * makes the whole locale look fixed.
+ * Only head. The base is assessed against the languages it has, so a language
+ * a change adds has no backlog there, and every key still untranslated in it
+ * counts as new -- the change is what ships the language half done.
  */
 export function unifiedLanguages(...groups: Array<{ languages: string[] }[]>): string[] {
   const languages = new Set<string>()

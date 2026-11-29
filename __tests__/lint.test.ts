@@ -443,6 +443,34 @@ describe('comparing against a base branch', () => {
     })
   })
 
+  it('blocks a branch that adds a language and leaves keys untranslated in it', () => {
+    const de = (en: string) => ({
+      localizations: { en: unit('translated', en), de: unit('translated', `${en} (de)`) },
+    })
+    const app = (hello: Record<string, unknown>) =>
+      catalog({
+        Hello: { localizations: { ...de('Hello').localizations, ...hello } },
+        Bye: de('Bye'),
+      })
+    const settings = catalog({ 'Sign out': de('Sign out'), 'Delete account': de('Delete account') })
+    withRepo(
+      { 'App/L.xcstrings': app({}), 'Settings/S.xcstrings': settings },
+      { 'App/L.xcstrings': app({ it: unit('translated', 'Ciao') }) },
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        // The base never shipped Italian: every gap in it is this branch's.
+        expect(result.report.newIssues.map((i) => [i.catalog, i.key, i.language])).toEqual([
+          ['App/L.xcstrings', 'Bye', 'it'],
+          ['Settings/S.xcstrings', 'Delete account', 'it'],
+          ['Settings/S.xcstrings', 'Sign out', 'it'],
+        ])
+        expect(result.report.preExisting).toEqual([])
+        expect(result.report.fixed).toEqual([])
+        expect(exitCodeFor(result)).toBe(1)
+      },
+    )
+  })
+
   it('degrades to no comparison in full mode when the base cannot be resolved', () => {
     withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
       const notices: string[] = []

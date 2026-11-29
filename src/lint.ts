@@ -99,8 +99,12 @@ export function lint(options: LintOptions): LintResult {
   const languages = unifiedLanguages(head.catalogs, baseline?.scan.catalogs ?? [])
   const result = analyze(head.catalogs, config, { languages })
 
+  // The base is held to its own languages, not the union: a language this
+  // change adds has no backlog to inherit. Assessing the base against it gave
+  // every one of its gaps a base twin, so a pull request adding Italian to one
+  // key passed ratchet with the rest filed as "not introduced by this change".
   const comparison = baseline
-    ? compareIssues(result, analyze(baseline.scan.catalogs, config, { languages }), {
+    ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
         baseLabel: baseline.label,
         baseErrors: baseline.scan.errors,
       })

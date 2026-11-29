@@ -42,9 +42,10 @@ function compare(sides: Sides, resolved: ResolvedConfig = config) {
 function compareText(sides: { base: string; head: string }, resolved: ResolvedConfig = config) {
   const baseCatalogs = [parseXcstrings('App/L.xcstrings', sides.base)]
   const headCatalogs = [parseXcstrings('App/L.xcstrings', sides.head)]
+  // As lint() does it: head against both sides' languages, the base its own.
   const languages = unifiedLanguages(headCatalogs, baseCatalogs)
   const head = analyze(headCatalogs, resolved, { languages })
-  const base = analyze(baseCatalogs, resolved, { languages })
+  const base = analyze(baseCatalogs, resolved)
   return {
     head,
     comparison: compareIssues(head, base, { baseLabel: 'origin/main' }),
@@ -95,9 +96,10 @@ describe('what counts as new', () => {
   })
 
   it('credits what this change fixed', () => {
+    // `done` makes German a language the base had, so `a` was a gap there.
     const { comparison } = compare({
-      base: { a: { en: 'A', de: null } },
-      head: { a: { en: 'A', de: 'Ah' } },
+      base: { done: { en: 'D', de: 'De' }, a: { en: 'A', de: null } },
+      head: { done: { en: 'D', de: 'De' }, a: { en: 'A', de: 'Ah' } },
     })
     expect(keysOf(comparison.fixed)).toEqual(['a'])
     expect(comparison.newIssues).toEqual([])
@@ -154,7 +156,7 @@ describe('what counts as new', () => {
     )
   })
 
-  it('assesses both sides against the same language set', () => {
+  it('assesses head against every language the base had', () => {
     // Deleting the last German string must not make German vanish from head's
     // discovered set and read as "everything fixed".
     const { comparison } = compare({
@@ -163,6 +165,45 @@ describe('what counts as new', () => {
     })
     expect(keysOf(comparison.newIssues)).toEqual(['a', 'b'])
     expect(comparison.fixed).toEqual([])
+  })
+
+  it('counts the gaps of a language this change adds as new', () => {
+    // The base never had Italian, so it had no Italian backlog to inherit.
+    const untouched = { b: { en: 'B', de: 'Be' }, c: { en: 'C', de: 'Ce' } }
+    const { comparison } = compare({
+      base: { a: { en: 'A', de: 'Ah' }, ...untouched },
+      head: { a: { en: 'A', de: 'Ah', it: 'Ai' }, ...untouched },
+    })
+    expect(comparison.newIssues.map(describeIssue)).toEqual([
+      'error:missing:b:it',
+      'error:missing:c:it',
+    ])
+    expect(comparison.preExisting).toEqual([])
+    expect(comparison.fixed).toEqual([])
+  })
+
+  it('still calls a language the base had elsewhere pre-existing', () => {
+    // Italian was a target already: the keys that lacked it were gaps then.
+    const { comparison } = compare({
+      base: { a: { en: 'A', it: 'Ai' }, b: { en: 'B' } },
+      head: { a: { en: 'A', it: 'Ai' }, b: { en: 'B' }, c: { en: 'C', it: 'Ci' } },
+    })
+    expect(comparison.newIssues).toEqual([])
+    expect(comparison.preExisting.map(describeIssue)).toEqual(['error:missing:b:it'])
+  })
+
+  it('holds both sides to the required languages when they are listed', () => {
+    // `required` is the team saying Italian is owed everywhere, base included.
+    const { comparison } = compare(
+      {
+        base: { a: { en: 'A', de: 'Ah' }, b: { en: 'B', de: 'Be' } },
+        head: { a: { en: 'A', de: 'Ah', it: 'Ai' }, b: { en: 'B', de: 'Be' } },
+      },
+      parseConfig('required: [de, it]\n'),
+    )
+    expect(comparison.newIssues).toEqual([])
+    expect(comparison.preExisting.map(describeIssue)).toEqual(['error:missing:b:it'])
+    expect(comparison.fixed.map(describeIssue)).toEqual(['error:missing:a:it'])
   })
 })
 
