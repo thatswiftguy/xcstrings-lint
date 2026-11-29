@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { join, posix } from 'node:path'
+import { readFileSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, posix, relative, sep } from 'node:path'
 import fastGlob from 'fast-glob'
-import { ALWAYS_IGNORED, pathGlobs, type ResolvedConfig } from './config.js'
+import { ALWAYS_IGNORED, ConfigError, pathGlobs, type ResolvedConfig } from './config.js'
 
 /**
  * A set of files at one revision.
@@ -35,11 +35,24 @@ export function workingTreeFiles(cwd: string, config: ResolvedConfig): RevisionF
         // construction rather than by two matchers happening to concur.
         ignore: [...ALWAYS_IGNORED],
       })
-      // fast-glob echoes a pattern's leading `./` onto what it returns. The
-      // patterns have it stripped already; this keeps the promise above even
-      // so, because paths from git never have one, and a catalog's path is its
-      // identity when the two sides are compared.
-      return [...new Set(found.map((path) => posix.normalize(path)))]
+
+      const inside = insideRepository(cwd)
+      const files = new Set<string>()
+      for (const match of found) {
+        // fast-glob echoes a pattern's leading `./` onto what it returns. The
+        // patterns have it stripped already; this keeps the promise above even
+        // so, because paths from git never have one, and a catalog's path is
+        // its identity when the two sides are compared.
+        const path = posix.normalize(match)
+        if (!inside(path)) {
+          throw new ConfigError(
+            `"paths" matched ${path}, which is outside the repository. ` +
+              'Globs must only match files inside the checkout.',
+          )
+        }
+        files.add(path)
+      }
+      return [...files]
     },
     read: (path) => {
       try {
@@ -49,6 +62,37 @@ export function workingTreeFiles(cwd: string, config: ResolvedConfig): RevisionF
       }
     },
   }
+}
+
+/**
+ * A test for whether a path the walk returned is really inside the repository.
+ *
+ * Checked on the paths, not on the globs. Brace expansion can spell `..`
+ * without ever writing the segment, and a glob that starts in a committed
+ * symlink to a directory elsewhere walks straight out of the checkout -- the
+ * walk only declines to follow links it meets on the way down.
+ */
+function insideRepository(cwd: string): (path: string) => boolean {
+  const root = realpathSync(cwd)
+  const realDirectories = new Map<string, string>()
+  const realDirectory = (directory: string): string => {
+    let real = realDirectories.get(directory)
+    if (real === undefined) {
+      real = realpathSync(join(root, directory))
+      realDirectories.set(directory, real)
+    }
+    return real
+  }
+  return (path) =>
+    path !== '..' &&
+    !path.startsWith('../') &&
+    !posix.isAbsolute(path) &&
+    isWithin(root, realDirectory(posix.dirname(path)))
+}
+
+function isWithin(root: string, real: string): boolean {
+  const fromRoot = relative(root, real)
+  return fromRoot === '' || (fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot))
 }
 
 export function gitRevisionFiles(revision: string, cwd: string): RevisionFiles {

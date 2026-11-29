@@ -257,6 +257,24 @@ describe('path selection', () => {
     )
   })
 
+  it('rejects globs that leave the repository', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['paths: ["../victim/**/*.strings"]', /paths\.0: must stay inside the repository/],
+      ['paths: ["App/../../victim/*.strings"]', /paths\.0: must stay inside the repository/],
+      ['paths: ["**/*.xcstrings", "!../x/**"]', /paths\.1: must stay inside the repository/],
+      ['paths: ["/home/runner/work/app/**/*.xcstrings"]', /paths\.0: must be relative to the repository root/],
+      ['paths: ["C:\\\\work\\\\**\\\\*.xcstrings"]', /paths\.0: must be relative to the repository root/],
+      ['ignore:\n  files: ["../**"]', /ignore\.files\.0: must stay inside the repository/],
+      ['ignore:\n  files: ["/tmp/**"]', /ignore\.files\.0: must be relative/],
+    ]
+    for (const [yaml, expected] of cases) {
+      expect(() => parseConfig(yaml), yaml).toThrowError(ConfigError)
+      expect(() => parseConfig(yaml), yaml).toThrowError(expected)
+    }
+    // A name that merely contains two dots is fine.
+    expect(parseConfig('paths: ["App/v1..2/*.xcstrings"]').paths).toEqual(['App/v1..2/*.xcstrings'])
+  })
+
   it('rejects a negated ignore, which would un-ignore everything else', () => {
     expect(() => parseConfig('ignore:\n  files: ["!App/**"]')).toThrowError(
       /ignore\.files\.0: cannot be negated/,

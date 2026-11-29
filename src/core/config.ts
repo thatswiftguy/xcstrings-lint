@@ -61,10 +61,39 @@ const stateClassSchema = z.enum(['missing', 'empty', 'new', 'needsReview', 'stal
 
 const nonEmptyString = z.string().min(1, 'must not be empty')
 
+/**
+ * A glob relative to the repository root.
+ *
+ * Config is read from the branch under test, so a glob that climbs out of the
+ * checkout would let a pull request point the check at catalogs elsewhere on
+ * the runner and print their keys in its own comment. An absolute glob was no
+ * better: it matched, then every read missed, and the run reported a green
+ * "fully translated" for files it never opened. Neither has a legitimate use --
+ * the action always runs from the repository root.
+ *
+ * This is the readable first line of defence. Brace expansion can still spell
+ * `..` without the segment, so the working tree listing checks every path it
+ * resolves as well.
+ */
+const repoGlob = nonEmptyString.superRefine((pattern, context) => {
+  const glob = pattern.startsWith('!') ? pattern.slice(1) : pattern
+  if (/^(?:[\\/]|[A-Za-z]:[\\/])/.test(glob)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'must be relative to the repository root, not an absolute path',
+    })
+  } else if (glob.split(/[\\/]/).includes('..')) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'must stay inside the repository; ".." is not allowed',
+    })
+  }
+})
+
 const fileSchema = z
   .object({
     paths: z
-      .array(nonEmptyString)
+      .array(repoGlob)
       .min(1, 'must list at least one glob')
       // Negated entries only take files away; with nothing else listed, the
       // check would match nothing at all.
@@ -83,7 +112,7 @@ const fileSchema = z
         files: z
           .array(
             // A negated ignore would un-ignore everything it does not name.
-            nonEmptyString.refine((pattern) => !pattern.startsWith('!'), {
+            repoGlob.refine((pattern) => !pattern.startsWith('!'), {
               message: 'cannot be negated with "!"; list only what to skip',
             }),
           )

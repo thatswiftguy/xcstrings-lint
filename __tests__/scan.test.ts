@@ -1,5 +1,6 @@
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseConfig, type ResolvedConfig } from '../src/core/config.js'
+import { ConfigError, parseConfig, type ResolvedConfig } from '../src/core/config.js'
 import { gitRevisionFiles, type RevisionFiles } from '../src/core/revision.js'
 import { scan, scanWorkingTree } from '../src/core/scan.js'
 import { exitCodeFor, lint } from '../src/lint.js'
@@ -124,6 +125,74 @@ describe('an ignored directory stays ignored when there is a base', () => {
       // Nothing in an ignored file is credited as fixed by this change either.
       expect(result.report.fixed).toEqual([])
       expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
+describe('paths stay inside the repository', () => {
+  /** A checkout in `repo/` with a private sibling checkout next to it. */
+  const withNeighbour = (body: (repo: string) => void) =>
+    withTempDir((root) => {
+      const repo = join(root, 'repo')
+      writeFiles(join(root, 'outside'), {
+        'en.lproj/Localizable.strings': '"internal.codename" = "X";\n"shared" = "S";\n',
+        'de.lproj/Localizable.strings': '"shared" = "S";\n',
+      })
+      writeFiles(repo, {
+        'App/en.lproj/Localizable.strings': '"a" = "A";\n',
+        'App/de.lproj/Localizable.strings': '"a" = "A";\n',
+        linkdir: { link: '../outside' },
+      })
+      body(repo)
+    })
+
+  const refused = (repo: string, config: ResolvedConfig): unknown => {
+    try {
+      const result = run(repo, config)
+      return JSON.stringify(result.report.issues)
+    } catch (error) {
+      return error
+    }
+  }
+
+  it('refuses a glob that reaches out through a symlinked directory', () => {
+    withNeighbour((repo) => {
+      for (const glob of ['linkdir/de.lproj/Localizable.strings', 'linkdir/**/*.strings']) {
+        const outcome = refused(repo, parseConfig(`paths: ["${glob}", "App/**/*.strings"]`))
+        expect(outcome, glob).toBeInstanceOf(ConfigError)
+        expect((outcome as ConfigError).message).toMatch(/outside the repository/)
+      }
+    })
+  })
+
+  it('refuses ".." spelled through brace expansion', () => {
+    withNeighbour((repo) => {
+      const outcome = refused(repo, parseConfig('paths: [".{.,}/outside/**/*.strings"]'))
+      expect(outcome).toBeInstanceOf(ConfigError)
+    })
+  })
+
+  it('refuses an absolute glob instead of passing with nothing read', () => {
+    withNeighbour((repo) => {
+      // Injected past the schema, which already rejects it, to check the walk.
+      const config = { ...parseConfig(''), paths: [`${repo}/**/*.strings`] }
+      expect(refused(repo, config)).toBeInstanceOf(ConfigError)
+    })
+  })
+
+  it('still follows a glob through a symlinked directory inside the repository', () => {
+    withNeighbour((repo) => {
+      writeFiles(repo, { Alias: { link: 'App' } })
+      const { report } = run(repo, parseConfig('paths: ["Alias/**/*.strings"]'))
+      expect(report.result.catalogs.map((c) => c.path)).toEqual(['Alias/Localizable.strings'])
+    })
+  })
+
+  it('does not walk into a symlinked directory with the default globs', () => {
+    withNeighbour((repo) => {
+      const { report } = run(repo, parseConfig(''))
+      expect(report.result.catalogs.map((c) => c.path)).toEqual(['App/Localizable.strings'])
+      expect(JSON.stringify(report.issues)).not.toContain('internal.codename')
     })
   })
 })
