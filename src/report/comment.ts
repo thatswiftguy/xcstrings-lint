@@ -13,6 +13,7 @@ import {
   renderLanguageTable,
   showsCatalogs,
   warningIssues,
+  type KeySectionOptions,
   type ReportInput,
 } from './model.js'
 
@@ -77,10 +78,9 @@ function renderWithin(input: ReportInput, rows: RowBudget): string {
   // out of the comment, and the rest are labelled for what they are.
   const { introduced, carried } = blockingSplit(input)
   const note = carried.length > 0 ? 'new in this change' : undefined
-  const showCatalog = showsCatalogs(input)
   for (const section of renderKeySections(introduced, input.result.languages, rows.detail, {
+    ...rowOptions(input),
     note,
-    showCatalog,
   })) {
     lines.push(section, '')
   }
@@ -114,13 +114,19 @@ function collapsedSection(
   return [
     `<details><summary><b>${label}</b> · ${issues.length} — ${note}</summary>`,
     '',
-    renderIssueBreakdown(issues, input.result.languages, rows.context, {
-      showCatalog: showsCatalogs(input),
-    }),
+    renderIssueBreakdown(issues, input.result.languages, rows.context, rowOptions(input)),
     '',
     '</details>',
     '',
   ]
+}
+
+/**
+ * The comment is a glance and leaves rows out; the job summary names every key,
+ * so the line counting what is left out says where to find it.
+ */
+function rowOptions(input: ReportInput): KeySectionOptions {
+  return { showCatalog: showsCatalogs(input), overflowHint: 'see the job summary' }
 }
 
 /** With a base, everything in Warnings is this change's; say so. */

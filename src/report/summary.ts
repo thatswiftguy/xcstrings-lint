@@ -13,6 +13,7 @@ import {
   renderLanguageTable,
   showsCatalogs,
   warningIssues,
+  type KeySectionOptions,
   type ReportInput,
 } from './model.js'
 
@@ -20,8 +21,11 @@ import {
  * The job summary is the surface that always works.
  *
  * It needs no token, survives fork pull requests where the comment API is
- * read-only, and has no annotation cap -- so it carries the complete picture and
- * the other two surfaces can be lossy without anything being lost.
+ * read-only, and has no annotation cap -- so it carries the complete picture:
+ * every key, every language it is missing from, every detail. The other two
+ * surfaces can be lossy because this one is not, and they point here. The one
+ * limit it has is GitHub's 1 MiB per summary; a report past that lists fewer
+ * rows and says so, and every count stays complete.
  */
 
 /**
@@ -33,10 +37,12 @@ import {
 export const MAX_SUMMARY_BYTES = 1_000_000
 
 /**
- * Rows per list, tried in order until the summary fits. Fewer rows keeps every
- * section and the coverage table; cutting the body would lose whatever came last.
+ * Rows per list, tried in order until the summary fits: everything first, since
+ * nowhere else names the keys the comment and the annotations leave out. Fewer
+ * rows keeps every section and the coverage table; cutting the body would lose
+ * whatever came last.
  */
-const ROW_BUDGETS: readonly number[] = [200, 50, 10, 0]
+const ROW_BUDGETS: readonly number[] = [Number.POSITIVE_INFINITY, 1000, 200, 50, 10, 0]
 
 function fitsSummary(text: string): boolean {
   return Buffer.byteLength(text, 'utf8') <= MAX_SUMMARY_BYTES
@@ -77,11 +83,9 @@ function renderWithin(input: ReportInput, maxRows: number, shortened: boolean): 
     // that full mode blocks on too.
     const { introduced, carried } = blockingSplit(input)
     const note = carried.length > 0 ? 'new in this change' : undefined
-    const showCatalog = showsCatalogs(input)
     for (const section of renderKeySections(introduced, languages, maxRows, {
+      ...rowOptions(input),
       note,
-      showCatalog,
-      details: true,
     })) {
       lines.push(section, '')
     }
@@ -123,14 +127,16 @@ function section(input: ReportInput, issues: Issue[], title: string, maxRows: nu
   return [
     `<details><summary>${title}</summary>`,
     '',
-    renderIssueBreakdown(issues, input.result.languages, maxRows, {
-      showCatalog: showsCatalogs(input),
-      details: true,
-    }),
+    renderIssueBreakdown(issues, input.result.languages, maxRows, rowOptions(input)),
     '',
     '</details>',
     '',
   ]
+}
+
+/** The summary is the complete record: every language, every detail. */
+function rowOptions(input: ReportInput): KeySectionOptions {
+  return { showCatalog: showsCatalogs(input), details: true, allLanguages: true }
 }
 
 function describeRun(input: ReportInput): string[] {

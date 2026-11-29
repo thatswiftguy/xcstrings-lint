@@ -340,14 +340,18 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
 }
 
 /** `de, fr, ja`, or `all 12 languages` when the group covers every one. */
-export function renderLanguageCell(languages: string[], totalLanguages: number): string {
+export function renderLanguageCell(
+  languages: string[],
+  totalLanguages: number,
+  max = MAX_LANGUAGES_PER_CELL,
+): string {
   if (languages.length === 0) return '—'
   if (totalLanguages > 1 && languages.length === totalLanguages) {
     return `all ${totalLanguages} languages`
   }
-  if (languages.length > MAX_LANGUAGES_PER_CELL) {
-    const shown = languages.slice(0, MAX_LANGUAGES_PER_CELL).map(code).join(', ')
-    return `${shown} +${languages.length - MAX_LANGUAGES_PER_CELL} more`
+  if (languages.length > max) {
+    const shown = languages.slice(0, max).map(code).join(', ')
+    return `${shown} +${languages.length - max} more`
   }
   return languages.map(code).join(', ')
 }
@@ -414,12 +418,21 @@ export interface KeySectionOptions {
    * issue is about is not optional: it is shown either way.
    */
   details?: boolean | undefined
+  /**
+   * Name every language a key is missing from, rather than the first few and
+   * "+4 more". The summary is the complete record; the comment is a glance.
+   */
+  allLanguages?: boolean | undefined
+  /** Where the rows a section leaves out can be found, e.g. "see the job summary". */
+  overflowHint?: string | undefined
 }
 
 /** What every row renderer needs to know, settled once per section list. */
 interface RowOptions {
   showCatalog: boolean
   details: boolean
+  maxLanguages: number
+  overflowHint: string
 }
 
 /**
@@ -443,6 +456,8 @@ export function renderKeySections(
     // A list of fixed issues can still span catalogs the head no longer has.
     showCatalog: options.showCatalog || new Set(issues.map((issue) => issue.catalog)).size > 1,
     details: options.details ?? false,
+    maxLanguages: options.allLanguages ? Number.POSITIVE_INFINITY : MAX_LANGUAGES_PER_CELL,
+    overflowHint: options.overflowHint ? ` — ${options.overflowHint}` : '',
   }
   const sections: string[] = []
 
@@ -546,23 +561,23 @@ function renderKeyTable(
   const body = shown.map((row) => [
     ...(options.showCatalog ? [code(row.catalog)] : []),
     code(row.key),
-    renderLanguageCell(row.languages.sort(), languages.length),
+    renderLanguageCell(row.languages.sort(), languages.length, options.maxLanguages),
     ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
   ])
 
   const hidden = all.length - shown.length
-  const more = overflowLine(hidden, shown.length, showDetail ? 'row' : 'key')
+  const more = overflowLine(hidden, shown.length, showDetail ? 'row' : 'key', options.overflowHint)
   if (shown.length === 0) return more
   const rendered = table(headers, body)
   return more ? `${rendered}\n\n${more}` : rendered
 }
 
 /** "+ 3 more keys", or, when a size budget left no room for any, "3 keys not listed". */
-function overflowLine(hidden: number, shown: number, noun: string): string {
+function overflowLine(hidden: number, shown: number, noun: string, hint: string): string {
   if (hidden === 0) return ''
   return shown === 0
-    ? `_${pluralise(hidden, noun)} not listed._`
-    : `_+ ${pluralise(hidden, `more ${noun}`)}._`
+    ? `_${pluralise(hidden, noun)} not listed${hint}._`
+    : `_+ ${pluralise(hidden, `more ${noun}`)}${hint}._`
 }
 
 /** Structural issues carry a specific message, so they read better as a list. */
@@ -579,7 +594,7 @@ function renderMessageList(issues: Issue[], maxRows: number, options: RowOptions
   const lines = shown.map(
     (issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}${extra(issue)}`,
   )
-  const more = overflowLine(issues.length - shown.length, shown.length, 'issue')
+  const more = overflowLine(issues.length - shown.length, shown.length, 'issue', options.overflowHint)
   if (more) lines.push('', more)
   return lines.join('\n').trimStart()
 }

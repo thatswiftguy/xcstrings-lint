@@ -891,7 +891,7 @@ describe('sticky comment', () => {
     expect(body).toContain('<b>Untranslated (new)</b> · 60</summary>')
     expect(body).toContain('<b>Warnings</b> · 60 — not blocking</summary>')
     expect(body).toContain('170 annotations not shown inline — see the job summary')
-    expect(body).toMatch(/_\+ \d+ more keys\._/)
+    expect(body).toMatch(/_\+ \d+ more keys — see the job summary\._/)
     expectWellFormed(body)
   })
 
@@ -1000,6 +1000,53 @@ describe('job summary', () => {
     expect(summary).toContain('**Incomplete plural coverage** · 1')
     expect(summary).toContain('**Duplicate source strings** · 1')
     expect(summary).not.toMatch(GLUED_HEADING)
+  })
+
+  describe('completeness', () => {
+    const keyName = (i: number) => `key_${String(i).padStart(3, '0')}`
+    /** fr has one translation out of `count`. */
+    function backlog(count: number): string {
+      const entries: Record<string, Record<string, Cell>> = {}
+      for (let i = 0; i < count; i++) entries[keyName(i)] = { en: `E${i}`, fr: i === 0 ? 'F' : null }
+      return catalog(entries)
+    }
+
+    it('names every key, however many there are', () => {
+      // Regression: the summary stopped at 200 rows per class, the comment at
+      // 40 and the annotations at 10, so 799 of 999 missing keys were named
+      // nowhere -- while the comment footer said "see the job summary".
+      const input = reportFor({ 'App/Localizable.xcstrings': backlog(1000) })
+      expect(input.blocking).toHaveLength(999)
+      const summary = renderSummary(input)
+      for (let i = 1; i < 1000; i++) expect(summary).toContain(`| \`${keyName(i)}\` | \`fr\` |`)
+      expect(summary).not.toMatch(/more keys|not listed|1 MiB/)
+    })
+
+    it('names every key of a backlog too', () => {
+      const input = comparedReport(backlog(260), backlog(260), 'ratchet')
+      expect(input.blocking).toEqual([])
+      const summary = renderSummary(input)
+      expect(summary).toContain('<summary>Pre-existing issues · 259</summary>')
+      expect(summary).toContain(`| \`${keyName(259)}\` | \`fr\` |`)
+      expect(summary).not.toContain('more keys')
+    })
+
+    it('names every language a key is missing from', () => {
+      const languages = Array.from({ length: 12 }, (_, i) => `l${String(i).padStart(2, '0')}`)
+      const sections = renderKeySections(
+        languages.map((language) => issue({ language })),
+        [...languages, 'x1', 'x2'],
+        Number.POSITIVE_INFINITY,
+        { allLanguages: true },
+      )
+      expect(sections[0]).toContain(languages.map((l) => `\`${l}\``).join(', '))
+      expect(sections[0]).not.toContain('more')
+    })
+
+    it('points the comment at the summary for the keys it leaves out', () => {
+      const body = renderComment(reportFor({ 'App/Localizable.xcstrings': backlog(1000) }))
+      expect(body).toContain('_+ 959 more keys — see the job summary._')
+    })
   })
 
   describe('size', () => {
