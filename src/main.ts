@@ -48,7 +48,8 @@ function runLint(inputs: ActionInputs, hooks: LintHooks): LintResult {
     }),
     allowFetch: true,
     onNotice: (message) => core.info(message),
-    // Through the run, which puts it on the comment and the summary as well.
+    // Through the run, which annotates every warning and puts one about the
+    // comparison on the comment and the summary as well.
     onWarning: hooks.onWarning,
   })
   return result
