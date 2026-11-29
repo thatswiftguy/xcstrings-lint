@@ -211,6 +211,9 @@ function assessPair(
     ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
     ...(noFormat ? ['no format string for its substitutions'] : []),
     ...hollow.map((branch) => `${branch} has no format string`),
+    ...(format === 'xcstrings' ? variedFallbacks(localization) : []).map(
+      (branch) => `${branch} cannot vary further (xcstringstool refuses the catalog)`,
+    ),
     ...undefinedSubstitutions(direct, localization.substitutions).map(
       ({ name }) => `%#@${name}@ names no substitution`,
     ),
@@ -255,6 +258,27 @@ function assessPair(
     loc: winner.loc,
     ...pair,
   }
+}
+
+/**
+ * The `device.other` branches that vary further: by plural, or through a
+ * substitution. xcstringstool refuses the catalog ("Fallback value cannot be
+ * further varied"), whether or not the source varies by device; the plain
+ * string it takes there is what every unlisted device shows.
+ */
+function variedFallbacks(node: ValueNode): string[] {
+  const varied: string[] = []
+  for (const { path, group } of findVariationGroups(node, 'device')) {
+    const fallback = Object.hasOwn(group.branches, 'other') ? group.branches.other : undefined
+    if (!fallback) continue
+    const substituted =
+      fallback.unit !== undefined &&
+      parseFormatSpecifiers(fallback.unit.value).some((s) => s.kind === 'substitution')
+    if ((fallback.variations?.length ?? 0) > 0 || substituted) {
+      varied.push(leafPathLabel([...path, { kind: 'device', branch: 'other' }]))
+    }
+  }
+  return varied
 }
 
 /**
@@ -362,8 +386,9 @@ function referencedPositions(
  * runtime picks its device branch, then the plural form in it. A source
  * branch with no device step is then wanted under each of the translation's
  * device branches. Comparing whole paths made a complete German
- * `device.iphone / plural.one` "missing plural.one". Device branches the
- * source does have are still matched exactly.
+ * `device.iphone / plural.one` "missing plural.one". Such a group still
+ * needs `other`, which every device it does not list shows, unless it lists
+ * them all. Device branches the source does have are still matched exactly.
  *
  * Two things hold whatever the language. A plural group needs `other`, which
  * Foundation falls back to and shows "(null)" without. And a language whose
@@ -407,6 +432,21 @@ function absentBranches(
   for (const path of wanted) {
     if (onDevice(path) && !has(present, path)) absent.add(shapeLabel(path))
   }
+  // A device group the translation adds to a source that has none: a device
+  // it does not list shows its `other` branch, and with none Foundation
+  // finds no string at all -- the app shows the key -- unless the group
+  // lists every device. With no source to go by, which devices the app runs
+  // on is anyone's guess, so a group without `other` is left alone.
+  const added = sourceLeaves.length > 0 && !sourceLeaves.some((leaf) => onDevice(leaf.path))
+  if (added) {
+    for (const group of target?.variations ?? []) {
+      if (group.kind !== 'device' || Object.hasOwn(group.branches, 'other')) continue
+      if (DEVICE_CLASSES.every((device) => Object.hasOwn(group.branches, device))) continue
+      const shapes = [...new Set(wanted.map(shapeLabel))]
+      if (shapes.length === 0) absent.add('device.other')
+      for (const shape of shapes) absent.add(`device.other / ${shape}`)
+    }
+  }
   for (const [device, shapes] of byDevice) {
     for (const path of wanted) {
       if (onDevice(path) || has(shapes, path)) continue
@@ -420,6 +460,9 @@ function absentBranches(
   }
   return [...absent]
 }
+
+/** Every device class a String Catalog or stringsdict device rule can name. */
+const DEVICE_CLASSES = ['iphone', 'ipod', 'ipad', 'mac', 'appletv', 'applewatch', 'applevision']
 
 /**
  * The branches a translation's substitutions lack, by label.

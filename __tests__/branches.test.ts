@@ -172,19 +172,26 @@ describe('plural branches a language does not use', () => {
   })
 
   describe('under a device variation only the translation has', () => {
-    const devices = (iphone: unknown, other: unknown) => ({ variations: { device: { iphone, other } } })
+    // Shapes xcstringstool compiles. It refuses a `device.other` that varies
+    // further ("Fallback value cannot be further varied"), so a plural
+    // under every device class with no `other`, or a plain `other`, it is.
+    const CLASSES = ['iphone', 'ipod', 'ipad', 'mac', 'appletv', 'applewatch', 'applevision']
+    const devices = (branches: Record<string, unknown>) => ({ variations: { device: branches } })
+    const everyDevice = (value: unknown, overrides: Record<string, unknown> = {}) =>
+      devices({ ...Object.fromEntries(CLASSES.map((d) => [d, value])), ...overrides })
     const check = (localizations: Record<string, unknown>) => {
       const result = analyzeStrings({ '%lld messages': { localizations: { en, ...localizations } } })
       return { issues: described(result.issues), coverage: result.coverage }
     }
+    const de = plural({ one: '%lld Nachricht', other: '%lld Nachrichten' })
 
     it('accepts each device branch saying the source’s plural', () => {
       // Regression: every target path carried a device step the source's
       // `plural.one` did not, so a complete German string was "missing
-      // plural.one, plural.other" and counted untranslated.
-      const de = plural({ one: '%lld Nachricht', other: '%lld Nachrichten' })
-      const ja = plural({ other: '%lld件のメッセージ' })
-      const { issues, coverage } = check({ de: devices(de, de), ja: devices(ja, ja) })
+      // plural.one, plural.other" and counted untranslated. xcstringstool
+      // compiles both, and they print "1 Nachricht" and "5 Nachrichten".
+      const ja = devices({ iphone: plural({ other: '%lld件のメッセージ' }), other: unit('%lld件') })
+      const { issues, coverage } = check({ de: everyDevice(de), ja })
       expect(issues).toEqual([])
       expect(coverage.de).toMatchObject({ translated: 1 })
       expect(coverage.ja).toMatchObject({ translated: 1 })
@@ -192,20 +199,73 @@ describe('plural branches a language does not use', () => {
 
     it('reports the device branch that is short, and only it', () => {
       const { issues } = check({
-        de: devices(
-          plural({ one: '%lld Nachricht' }),
-          plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
-        ),
+        de: everyDevice(de, { iphone: plural({ one: '%lld Nachricht' }) }),
       })
       expect(issues).toEqual(['error missing %lld messages de missing device.iphone / plural.other'])
     })
 
     it('still wants each device branch to vary by plural where the source does', () => {
-      const { issues } = check({ de: devices(unit('%lld Nachrichten'), unit('%lld Nachrichten')) })
+      const flat = unit('%lld Nachrichten')
+      const { issues } = check({ de: devices({ iphone: flat, other: flat }) })
       expect(issues).toEqual([
         'error missing %lld messages de missing device.iphone / plural.one, device.iphone / plural.other, ' +
           'device.other / plural.one, device.other / plural.other',
       ])
+      // A plain `other` is no plural either.
+      expect(check({ de: devices({ iphone: de, other: flat }) }).issues).toEqual([
+        'error missing %lld messages de missing device.other / plural.one, device.other / plural.other',
+      ])
+    })
+
+    it('wants other unless every device is listed', () => {
+      // Foundation finds no German string on a device the group leaves out:
+      // `<<MISSING>>` on a Mac for an iPhone-only group. Before the device
+      // fix this was blocked, then it passed at 100%.
+      for (const listed of [{ iphone: de }, { iphone: de, ipad: de, mac: de }]) {
+        const { issues, coverage } = check({ de: devices(listed) })
+        expect(issues).toEqual([
+          'error missing %lld messages de missing device.other / plural.one, device.other / plural.other',
+        ])
+        expect(coverage.de).toMatchObject({ translated: 0 })
+      }
+      // Under a plain source too.
+      const plain = analyzeStrings({
+        greeting: {
+          extractionState: 'manual',
+          localizations: { en: unit('Hello'), de: devices({ iphone: unit('Hallo iPhone') }) },
+        },
+      })
+      expect(described(plain.issues)).toEqual(['error missing greeting de missing device.other'])
+    })
+
+    it('blocks an other branch that varies further, which xcstringstool refuses', () => {
+      const refused = 'device.other cannot vary further (xcstringstool refuses the catalog)'
+      expect(check({ de: devices({ iphone: de, other: de }) }).issues).toEqual([
+        `error missing %lld messages de ${refused}`,
+      ])
+      // Through a substitution too, though the source uses the same one.
+      const files = {
+        files: {
+          argNum: 1,
+          formatSpecifier: 'lld',
+          ...plural({ one: '%arg Datei', other: '%arg Dateien' }),
+        },
+      }
+      const substituted = (other: string) => ({
+        ...devices({ iphone: unit('%#@files@'), other: unit(other) }),
+        substitutions: files,
+      })
+      const missing = (localization: unknown) =>
+        described(
+          analyzeStrings({
+            '%lld files': {
+              localizations: { en: { ...unit('%#@files@'), substitutions: files }, de: localization },
+            },
+          }).issues,
+        )
+      expect(missing(substituted('%#@files@'))).toEqual([`error missing %lld files de ${refused}`])
+      // A plain fallback beside a branch that uses it compiles.
+      expect(missing(substituted('%lld Dateien'))).toEqual([])
     })
   })
 
@@ -1322,11 +1382,13 @@ describe('a substitution that is not all there', () => {
     })
 
     it('names the branch and the reference, and leaves a key-as-source alone', () => {
+      // `other` says it without the substitution: xcstringstool refuses a
+      // fallback that varies further.
       const en = {
         variations: {
           device: {
             iphone: unit('%#@files@ on iPhone'),
-            other: unit('%#@files@'),
+            other: unit('%lld files'),
           },
         },
         substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural(dateien) } },
