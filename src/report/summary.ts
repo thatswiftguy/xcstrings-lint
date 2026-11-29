@@ -152,7 +152,8 @@ function describeRun(input: ReportInput): string[] {
     : ''
 
   // As in the comment: nothing new blocking is not nothing new, and the
-  // attribution line below would say so two lines later.
+  // attribution line below would say so two lines later. And with only source
+  // languages there is no coverage to be at or above anything.
   const fresh = newWarningCount(input)
   const headline =
     input.blocking.length === 0 && input.shortfalls.length === 0
@@ -160,7 +161,9 @@ function describeRun(input: ReportInput): string[] {
         ? fresh > 0
           ? `No new blocking issues; ${pluralise(fresh, 'new warning')}.`
           : 'No new localization issues.'
-        : `Every language is at or above ${input.threshold}% coverage.`
+        : Object.keys(input.result.coverage).length === 0
+          ? 'No target languages to check.'
+          : `Every language is at or above ${input.threshold}% coverage.`
       : [
           input.blocking.length > 0 ? pluralise(input.blocking.length, 'blocking issue') : '',
           input.shortfalls.length > 0

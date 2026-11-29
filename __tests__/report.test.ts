@@ -614,6 +614,20 @@ describe('sticky comment', () => {
     expect(renderComment(cleanScenario())).toContain('Every language is fully translated across 1 file.')
   })
 
+  it('does not call a project with no target language fully translated', () => {
+    // Regression: with only the source language there is nothing to measure,
+    // and both surfaces still claimed every language was complete.
+    const input = reportFor({ 'App/Localizable.xcstrings': catalog({ a: { en: 'A' }, b: { en: 'B' } }) })
+    expect(input.result.coverage).toEqual({})
+    expect(input.passed).toBe(true)
+    const body = renderComment(input)
+    expect(body).not.toContain('fully translated')
+    expect(body).toContain('No target languages to check across 1 file.')
+    const summary = renderSummary(input)
+    expect(summary).not.toContain('Every language')
+    expect(summary).toContain('No target languages to check.')
+  })
+
   describe('when the run fails on issues and on the threshold', () => {
     // `Count %lld` crashes in de; fr has 2 of 4 strings. Unless missing blocks,
     // the listed issue is not why fr fails, and fixing it alone fails again.

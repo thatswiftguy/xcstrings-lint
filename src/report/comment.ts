@@ -212,8 +212,14 @@ function residualShortfalls(input: ReportInput): ThresholdShortfall[] {
  * the comment's own Warnings section -- contradicts.
  */
 function passingCoverage(input: ReportInput): string {
+  const measured = Object.values(input.result.coverage)
+  // Only source languages: nothing was measured, so "every language is fully
+  // translated" would be true of nothing and read as a result.
+  if (measured.length === 0) {
+    return `No target languages to check across ${pluralise(input.filesScanned, 'file')}.`
+  }
   // Counts, not the rounded percentage, for the same reason the gate uses them.
-  const lowest = Object.values(input.result.coverage)
+  const lowest = measured
     .filter((coverage) => coverage.translated < coverage.translatable)
     .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
   if (!lowest) return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
