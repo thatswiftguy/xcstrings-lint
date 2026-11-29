@@ -523,6 +523,9 @@ export function buildReport(result: AnalysisResult, options: BuildReportOptions)
     comparedToBase: comparison !== undefined,
     shortfalls,
     threshold: options.threshold,
+    // The same list `belowThreshold` gated on above, so the report claims a
+    // pass, and shows a threshold, only for the languages actually held to it.
+    required: options.config.required,
     filesScanned: options.filesScanned,
   }
 }

@@ -6,6 +6,8 @@ import { execFileSync } from 'node:child_process'
 import { ConfigError, parseConfig } from '../src/core/config.js'
 import { CatalogParseError } from '../src/core/types.js'
 import { BaseCatalogParseError, BaseRefError, exitCodeFor, lint } from '../src/lint.js'
+import { renderComment } from '../src/report/comment.js'
+import { renderSummary } from '../src/report/summary.js'
 import {
   branchRepo,
   commit,
@@ -446,6 +448,40 @@ describe('configuration is applied', () => {
           configExplicit: true,
         })
         expect(result.report.shortfalls.map((s) => s.language)).toEqual(['xx'])
+      },
+    )
+  })
+
+  it('tells the report which languages the gate held to the threshold', () => {
+    // Regression: the report was never given `required`, so a pass on de
+    // alone read "Every language is fully translated" above ja's warnings,
+    // and ja's row in the coverage table carried a threshold nothing held it to.
+    project(
+      {
+        '.xcstrings-lint.yml': 'required: [de]\nwarnOn: [missing]\n',
+        'App/L.xcstrings': catalog({
+          a: { localizations: { en: unit('translated', 'A'), de: unit('translated', 'Ah') } },
+          b: { localizations: { en: unit('translated', 'B'), de: unit('translated', 'Be') } },
+        }),
+        'App/M.xcstrings': catalog({
+          c: {
+            localizations: {
+              en: unit('translated', 'C'),
+              de: unit('translated', 'Ce'),
+              ja: unit('translated', 'Ci'),
+            },
+          },
+        }),
+      },
+      (dir) => {
+        const result = run(dir)
+        expect(result.report.result.coverage['ja']?.percent).toBe(33.3)
+        expect(result.report.required).toEqual(['de'])
+        expect(result.report.passed).toBe(true)
+        const comment = renderComment(result.report)
+        expect(comment).toContain('Every required language is fully translated across 2 files.')
+        expect(comment).not.toContain('Every language')
+        expect(renderSummary(result.report)).toMatch(/\| `ja` \|[^\n]*not gated/)
       },
     )
   })

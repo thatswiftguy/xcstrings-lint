@@ -155,12 +155,10 @@ function gatedOnDe(yaml: string, threshold: number, deGap = false): ReportInput 
       },
     }
   }
-  const resolved = parseConfig(yaml)
-  // lint.ts passes the configured list through; see ReportInput.required.
-  return {
-    ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }, { config: resolved, threshold }),
-    required: resolved.required,
-  }
+  return reportFor(
+    { 'App/Localizable.xcstrings': rawCatalog(strings) },
+    { config: parseConfig(yaml), threshold },
+  )
 }
 
 /* -------------------------------------------------------------------------- */
