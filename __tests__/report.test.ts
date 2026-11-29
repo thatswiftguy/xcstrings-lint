@@ -681,6 +681,30 @@ describe('sticky comment', () => {
       expect(input.shortfalls.map((s) => s.language)).toEqual(['fr'])
       expect(renderComment(input)).not.toContain('threshold')
     })
+
+    it('agrees with the gate when the fix lands exactly on the threshold', () => {
+      // de: 28 of 100 translated, one missing string that blocks, 71 `new` ones
+      // that do not. Fixing the missing one makes 29 of 100, which passes a 29%
+      // gate -- but (29 / 100) * 100 is 28.999999999999996, so the comment said
+      // fixing it would still leave de "at 28%, below the 29% threshold".
+      const strings: Record<string, unknown> = {}
+      for (let i = 0; i < 100; i++) {
+        const de = i < 28 ? unit(`D${i}`) : i === 28 ? undefined : unit(`D${i}`, 'new')
+        strings[`k${i}`] = {
+          extractionState: 'manual',
+          localizations: { en: unit(`K${i}`), ...(de ? { de } : {}) },
+        }
+      }
+      const input = reportFor(
+        { 'App/Localizable.xcstrings': rawCatalog(strings) },
+        { config: parseConfig('failOn: [missing]\nwarnOn: [new]'), threshold: 29 },
+      )
+      expect(input.blocking.map((i) => [i.class, i.key])).toEqual([['missing', 'k28']])
+      expect(input.shortfalls.map((s) => [s.language, s.translated])).toEqual([['de', 28]])
+      const body = renderComment(input)
+      expect(body).toContain('**1 issue** — 1 key across 1 language.')
+      expect(body).not.toContain('still leaves')
+    })
   })
 
   it('counts keys and languages rather than percentages when issues exist', () => {

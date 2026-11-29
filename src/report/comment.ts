@@ -1,4 +1,4 @@
-import type { ThresholdShortfall } from '../core/coverage.js'
+import { meetsThreshold, type ThresholdShortfall } from '../core/coverage.js'
 import type { IssueClass } from '../core/types.js'
 import {
   blockingSplit,
@@ -202,8 +202,10 @@ function residualShortfalls(input: ReportInput): ThresholdShortfall[] {
     const fixable = input.blocking.filter(
       (issue) => issue.language === shortfall.language && INCOMPLETE.has(issue.class),
     ).length
-    // The same comparison belowThreshold makes, on the counts after the fix.
-    return ((shortfall.translated + fixable) / shortfall.translatable) * 100 < shortfall.threshold
+    // The gate's own comparison, on the counts after the fix. Dividing first
+    // put 29 of 100 at 28.999...%, so the comment said a fix that clears a 29%
+    // gate would still leave the language below it.
+    return !meetsThreshold(shortfall.translated + fixable, shortfall.translatable, shortfall.threshold)
   })
 }
 
