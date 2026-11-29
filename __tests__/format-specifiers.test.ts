@@ -1,11 +1,24 @@
 import { describe, expect, it } from 'vitest'
+import { analyze } from '../src/core/analyze.js'
+import { defaultConfig } from '../src/core/config.js'
 import {
   compareFormatSpecifiers,
   parseFormatSpecifiers,
 } from '../src/core/parse/format-specifiers.js'
+import { parseXcstrings } from '../src/core/parse/xcstrings.js'
+import type { Issue } from '../src/core/types.js'
 
 const raws = (s: string) => parseFormatSpecifiers(s).map((f) => f.raw)
 const kinds = (s: string) => parseFormatSpecifiers(s).map((f) => f.kind)
+
+const unit = (value: string) => ({ stringUnit: { state: 'translated', value } })
+
+/** Every formatSpecifier issue the full engine reports for an `en` catalog. */
+const formatIssues = (strings: Record<string, unknown>): Issue[] =>
+  analyze(
+    [parseXcstrings('App/L.xcstrings', JSON.stringify({ sourceLanguage: 'en', strings }))],
+    defaultConfig(),
+  ).issues.filter((issue) => issue.class === 'formatSpecifier')
 
 describe('tokenising', () => {
   it('finds plain conversions', () => {
@@ -151,6 +164,76 @@ describe('comparison', () => {
   })
 })
 
+describe('a position used more than once', () => {
+  // String(format:) crashes whichever occurrence has the wrong type, so the
+  // check must not depend on where in the sentence the translator put it.
+  it('catches a wrong type on an earlier occurrence, not just the last', () => {
+    const mismatches = compareFormatSpecifiers(
+      '%1$lld files (%1$lld total)',
+      '%1$@ Dateien (%1$lld insgesamt)',
+    )
+    expect(mismatches).toHaveLength(1)
+    expect(mismatches[0]).toMatchObject({
+      kind: 'type',
+      severity: 'error',
+      position: 1,
+      expected: '%1$lld',
+      found: '%1$@',
+    })
+  })
+
+  it('catches it whichever order the occurrences are in', () => {
+    const mismatches = compareFormatSpecifiers(
+      '%1$lld files (%1$lld total)',
+      '%1$lld Dateien (%1$@ insgesamt)',
+    )
+    expect(mismatches).toHaveLength(1)
+    expect(mismatches[0]).toMatchObject({ kind: 'type', position: 1, found: '%1$@' })
+  })
+
+  it('catches a repeat that only the translation adds', () => {
+    expect(compareFormatSpecifiers('%lld files', '%1$@ Dateien (%1$lld insgesamt)')).toEqual([
+      expect.objectContaining({ kind: 'type', position: 1, found: '%1$@' }),
+    ])
+    expect(compareFormatSpecifiers('%lld files', '%1$lld Dateien (%1$@ insgesamt)')).toEqual([
+      expect.objectContaining({ kind: 'type', position: 1, found: '%1$@' }),
+    ])
+  })
+
+  it('warns on a width change in any occurrence', () => {
+    expect(compareFormatSpecifiers('%1$lld x %1$lld', '%1$d x %1$lld')).toEqual([
+      expect.objectContaining({ kind: 'width', severity: 'warn', found: '%1$d' }),
+    ])
+    expect(compareFormatSpecifiers('%1$lld x', '%1$lld y %1$ld')).toEqual([
+      expect.objectContaining({ kind: 'width', severity: 'warn', found: '%1$ld' }),
+    ])
+  })
+
+  it('reports a type error rather than a width warning when a position has both', () => {
+    const mismatches = compareFormatSpecifiers('%1$lld', '%1$d und %1$@')
+    expect(mismatches).toEqual([expect.objectContaining({ kind: 'type', found: '%1$@' })])
+  })
+
+  it('reports the same wrong specifier once, however often it repeats', () => {
+    expect(compareFormatSpecifiers('%1$lld a %1$lld', '%1$@ a %1$@')).toHaveLength(1)
+  })
+
+  it('does not blame the translation for a source that conflicts with itself', () => {
+    // A source using two types for one position is a bug in the source; this
+    // rule runs once per language and would report it N times.
+    expect(compareFormatSpecifiers('%1$@ and %1$lld', '%1$@ and %1$lld')).toEqual([])
+    expect(compareFormatSpecifiers('%1$@ and %1$lld', '%1$@')).toEqual([])
+  })
+
+  it('catches a substitution position that a translation repeats as an object', () => {
+    const mismatches = compareFormatSpecifiers('%1$#@files@', '%1$#@files@ (%1$@)', {
+      sourceSubstitutions: { files: { formatSpecifier: 'lld' } },
+      targetSubstitutions: { files: { formatSpecifier: 'lld' } },
+    })
+    expect(mismatches).toEqual([expect.objectContaining({ kind: 'type', found: '%1$@' })])
+  })
+})
+
 describe('width on floating conversions', () => {
   // Swift extracts an interpolated Double as `%lf`, and C makes `l` a no-op on
   // a/e/f/g -- `%lf` and `%.2f` read the same double and print the same text.
@@ -198,5 +281,22 @@ describe('width on floating conversions', () => {
       kind: 'type',
       severity: 'error',
     })
+  })
+})
+
+describe('through the whole check', () => {
+  it('blocks a repeated position whose first occurrence has the wrong type', () => {
+    // Xcode writes `%lld files` with no `en` localization; the key is the source.
+    const issues = formatIssues({
+      '%lld files': { localizations: { de: unit('%1$@ Dateien (%1$lld insgesamt)') } },
+    })
+    expect(issues).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        key: '%lld files',
+        language: 'de',
+        message: 'de: expected %lld at position 1, found %1$@',
+      }),
+    ])
   })
 })

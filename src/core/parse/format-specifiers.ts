@@ -293,16 +293,52 @@ function resolve(
   }
 }
 
+/**
+ * Every occurrence of every position, in reading order. A repeated position is
+ * legal (`%1$@ ... %1$@`), and each occurrence reads the argument again -- so
+ * a wrong type on any one of them crashes, not just on the last.
+ */
 function byPosition(
   specifiers: FormatSpecifier[],
   substitutions: Record<string, { formatSpecifier?: string }> | undefined,
-): Map<number, Resolved> {
-  const map = new Map<number, Resolved>()
+): Map<number, Resolved[]> {
+  const map = new Map<number, Resolved[]>()
   for (const specifier of specifiers) {
-    // Last one wins; a repeated position is legal (`%1$@ ... %1$@`).
-    map.set(specifier.position, resolve(specifier, substitutions))
+    const resolved = resolve(specifier, substitutions)
+    const existing = map.get(specifier.position)
+    if (existing) existing.push(resolved)
+    else map.set(specifier.position, [resolved])
   }
   return map
+}
+
+/**
+ * The one type the source reads at a position, or undefined when there is
+ * nothing to stand behind: every occurrence is unresolved, or the source
+ * itself uses two types there. The second is a bug in the source string, and
+ * this check runs once per language -- reporting it here would blame every
+ * translation for it.
+ */
+function expectationFor(
+  occurrences: Resolved[],
+): { reference: Resolved; widthKnown: boolean } | undefined {
+  const known = occurrences.filter((o) => o.typeClass !== 'unknown')
+  const [reference] = known
+  if (!reference) return undefined
+  if (known.some((o) => o.typeClass !== reference.typeClass)) return undefined
+  // Same type but two widths in the source: still check the type, but there
+  // is no single width to hold the translation to.
+  return { reference, widthKnown: known.every((o) => o.width === reference.width) }
+}
+
+/** One entry per distinct spelling, so `%1$@ ... %1$@` is one problem, not two. */
+function distinctByDisplay(occurrences: Resolved[]): Resolved[] {
+  const seen = new Set<string>()
+  return occurrences.filter((o) => {
+    if (seen.has(o.display)) return false
+    seen.add(o.display)
+    return true
+  })
 }
 
 /**
@@ -323,8 +359,8 @@ export function compareFormatSpecifiers(
   const mismatches: FormatMismatch[] = []
 
   for (const position of positions) {
-    const expected = sourceMap.get(position)
-    const found = targetMap.get(position)
+    const expected = sourceMap.get(position)?.[0]
+    const found = targetMap.get(position)?.[0]
 
     if (expected && !found) {
       mismatches.push({
@@ -348,32 +384,40 @@ export function compareFormatSpecifiers(
       continue
     }
 
-    if (!expected || !found) continue
+    const expectation = expectationFor(sourceMap.get(position) ?? [])
+    if (!expectation) continue
+    const { reference, widthKnown } = expectation
 
-    // An unknown type on either side means we could not resolve it; do not
-    // invent a mismatch we cannot stand behind.
-    const comparable = expected.typeClass !== 'unknown' && found.typeClass !== 'unknown'
+    // An unknown type in the translation means we could not resolve it; do
+    // not invent a mismatch we cannot stand behind.
+    const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown')
 
-    if (comparable && expected.typeClass !== found.typeClass) {
+    const wrongType = distinctByDisplay(
+      comparable.filter((o) => o.typeClass !== reference.typeClass),
+    )
+    for (const occurrence of wrongType) {
       mismatches.push({
         kind: 'type',
         severity: 'error',
         position,
-        expected: expected.display,
-        found: found.display,
-        message: `expected ${expected.display} at position ${position}, found ${found.display}`,
+        expected: reference.display,
+        found: occurrence.display,
+        message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
       })
-      continue
     }
+    // A crash at this position outranks a width change at the same one.
+    if (wrongType.length > 0 || !widthKnown) continue
 
-    if (comparable && expected.width !== found.width) {
+    for (const occurrence of distinctByDisplay(
+      comparable.filter((o) => o.width !== reference.width),
+    )) {
       mismatches.push({
         kind: 'width',
         severity: 'warn',
         position,
-        expected: expected.display,
-        found: found.display,
-        message: `expected ${expected.display} at position ${position}, found ${found.display} (same type, different width)`,
+        expected: reference.display,
+        found: occurrence.display,
+        message: `expected ${reference.display} at position ${position}, found ${occurrence.display} (same type, different width)`,
       })
     }
   }
