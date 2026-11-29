@@ -175,11 +175,12 @@ export interface ScanOptions {
    */
   literalPercents?: boolean
   /**
-   * With `literalPercents`, also read a bare `%` and one conversion letter
-   * that run straight into a word as prose -- German `50%ige` and `100%ig`,
-   * Spanish `50%de`. Right for a translation of a string nothing formats,
-   * which shows it as typed. Not for deciding whether a string is formatted:
-   * `%dh %dm` would read as prose.
+   * With `literalPercents`, also read a bare `%` (or `%-`) and one conversion
+   * letter that run straight into a Latin-script word as prose -- German
+   * `50%ige`, `100%ig` and `50%-ige`, Spanish `50%de`. Right for a
+   * translation of a string nothing formats, which shows it as typed. Only a
+   * Latin letter after it counts: `%d个文件` and `%dшт.` are placeholders. Not
+   * for deciding whether a string is formatted: `%dh %dm` would read as prose.
    */
   wordSuffixes?: boolean
   /**
@@ -345,13 +346,18 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
     // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
     // Neither Swift nor Xcode ever writes that flag, so in a string nothing
     // formats it is prose: skip just the `%` and read on from there.
-    // `50%ige` scans as `%i` with a word after it. A placeholder someone
-    // means has a length (`%lld`), a position, or no letter straight after.
+    // `50%ige` scans as `%i` with a word after it, and the hyphenated
+    // `50%-ige` as `%-i`. A placeholder someone means has a length (`%lld`),
+    // a position, or no letter straight after. Only a Latin letter counts:
+    // Chinese, Japanese, Korean and Russian run a real placeholder straight
+    // into the next word (`%d个文件`, `%dшт.`), and their prose never needs
+    // this -- `%オ` is no conversion at all.
+    const raw = value.slice(start, i)
     const suffix =
       options.wordSuffixes === true &&
-      i === start + 2 &&
+      (raw === `%${conversion}` || raw === `%-${conversion}`) &&
       /[A-Za-z]/.test(conversion) &&
-      /\p{L}/u.test(value[i] ?? '')
+      /\p{Script=Latin}/u.test(value[i] ?? '')
     if (options.literalPercents && position === undefined && (flags.includes(' ') || suffix)) {
       i = start + 1
       continue
@@ -365,7 +371,7 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
     }))
     specifiers.push({
       kind: 'conversion',
-      raw: value.slice(start, i),
+      raw,
       position: position ?? ++implicit,
       explicitPosition: position !== undefined,
       offset: start,

@@ -483,6 +483,9 @@ describe('a literal percent sign in a string nothing formats', () => {
     expect(compareFormatSpecifiers('100% secure', '100%ige Sicherheit')).toEqual([])
     expect(compareFormatSpecifiers('Fully secure', '100%ig sicher')).toEqual([])
     expect(compareFormatSpecifiers('Up to 50% off', 'Hasta 50%de descuento')).toEqual([])
+    // The hyphenated spelling scans as `%-i`; Foundation shows it as typed too.
+    expect(compareFormatSpecifiers('100% secure', '100%-ig sicher')).toEqual([])
+    expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu 50%-iger Rabatt')).toEqual([])
   })
 
   it('still reports a real specifier a translation invents', () => {
@@ -496,8 +499,22 @@ describe('a literal percent sign in a string nothing formats', () => {
       ['%1$dx Rabatt', '%1$d'],
       ['%d Rabatt', '%d'],
       ['Rabatt: %d', '%d'],
+      ['%-5dx Rabatt', '%-5d'],
     ]) {
       expect(compareFormatSpecifiers('Discount', target!), target).toEqual([
+        expect.objectContaining({ kind: 'extra', position: 1, found }),
+      ])
+    }
+    // Chinese, Japanese, Korean and Russian run a placeholder straight into
+    // the next word, and Foundation shows these with the raw `%d`.
+    for (const [source, target, found] of [
+      ['Files', '%d个文件', '%d'],
+      ['Items', '%d件のアイテム', '%d'],
+      ['Items', '%d개 항목', '%d'],
+      ['Items', '%dшт.', '%d'],
+      ['Shared', '%s的共享', '%s'],
+    ]) {
+      expect(compareFormatSpecifiers(source!, target!), target).toEqual([
         expect.objectContaining({ kind: 'extra', position: 1, found }),
       ])
     }
