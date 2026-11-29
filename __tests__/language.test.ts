@@ -681,7 +681,7 @@ describe('an empty source string', () => {
           localizations: { en: substituted(''), de: substituted('%arg Dateien') },
         },
       }),
-    ).toContain('error empty files en plural.other')
+    ).toContain('error empty files en n / plural.other')
   })
 
   it('is reported in a legacy table too, and blocks', () => {

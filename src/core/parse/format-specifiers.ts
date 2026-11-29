@@ -394,6 +394,14 @@ export interface FormatComparisonOptions {
    * the entry's arguments.
    */
   formatted?: boolean
+  /**
+   * For two branches of a substitution: the `formatSpecifier` each side's
+   * substitution declares, which is what its `%arg` reads -- xcstringstool
+   * compiles `%arg` to exactly that. Without it `%arg` has no type, and a
+   * branch that reads the count as `%@` goes unreported.
+   */
+  sourceArgument?: string | undefined
+  targetArgument?: string | undefined
 }
 
 interface Resolved {
@@ -410,9 +418,13 @@ interface Resolved {
 function resolve(
   specifier: FormatSpecifier,
   substitutions: Record<string, { formatSpecifier?: string }> | undefined,
+  argument: string | undefined,
 ): Resolved {
-  if (specifier.kind === 'substitution') {
-    const declared = substitutions?.[specifier.substitutionName ?? '']?.formatSpecifier
+  if (specifier.kind === 'substitution' || specifier.kind === 'argument') {
+    const declared =
+      specifier.kind === 'argument'
+        ? argument
+        : substitutions?.[specifier.substitutionName ?? '']?.formatSpecifier
     if (declared) {
       const parsed = parseFormatSpecifiers(`%${declared}`)[0]
       if (parsed) {
@@ -424,11 +436,7 @@ function resolve(
         }
       }
     }
-    // Undeclared substitution: we know it is *an* argument but not its type.
-    return { specifier, typeClass: 'unknown', width: 'default', display: specifier.raw }
-  }
-
-  if (specifier.kind === 'argument') {
+    // Undeclared: we know it is *an* argument but not its type.
     return { specifier, typeClass: 'unknown', width: 'default', display: specifier.raw }
   }
 
@@ -448,6 +456,7 @@ function resolve(
 function byPosition(
   specifiers: FormatSpecifier[],
   substitutions: Record<string, { formatSpecifier?: string }> | undefined,
+  argument?: string,
 ): Map<number, Resolved[]> {
   const map = new Map<number, Resolved[]>()
   const add = (position: number, resolved: Resolved): void => {
@@ -465,7 +474,7 @@ function byPosition(
         display: `the * ${star.role} of ${specifier.raw}`,
       })
     }
-    add(specifier.position, resolve(specifier, substitutions))
+    add(specifier.position, resolve(specifier, substitutions, argument))
   }
   return map
 }
@@ -540,8 +549,8 @@ export function compareFormatSpecifiers(
   const scanOptions = { literalPercents: !formatted }
   const sourceScan = scanFormatSpecifiers(source, scanOptions)
   const targetScan = scanFormatSpecifiers(target, scanOptions)
-  const sourceMap = byPosition(sourceScan.specifiers, options.sourceSubstitutions)
-  const targetMap = byPosition(targetScan.specifiers, options.targetSubstitutions)
+  const sourceMap = byPosition(sourceScan.specifiers, options.sourceSubstitutions, options.sourceArgument)
+  const targetMap = byPosition(targetScan.specifiers, options.targetSubstitutions, options.targetArgument)
 
   // Reported first because it explains the shifted positions that follow.
   const mismatches: FormatMismatch[] = formatted ? malformedIn(sourceScan, targetScan) : []

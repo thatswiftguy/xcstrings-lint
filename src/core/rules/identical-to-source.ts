@@ -1,5 +1,6 @@
 import { referenceLeafFor } from '../assess.js'
-import { leafPathLabel } from '../parse/value-node.js'
+import { parseFormatSpecifiers } from '../parse/format-specifiers.js'
+import { leafLabel } from '../parse/value-node.js'
 import type { Rule } from './rule.js'
 
 /**
@@ -30,11 +31,14 @@ export const identicalToSourceRule: Rule = {
         if (pair.stateClass === 'missing') continue
 
         for (const leaf of pair.leaves) {
-          if (leaf.unit.value === '') continue
-          const reference = referenceLeafFor(source.leaves, leaf.path)
+          if (leaf.unit.value === '' || !hasWords(leaf.unit.value)) continue
+          // A substitution's branch against the same branch of the source's,
+          // so an English `%arg files` pasted into German is found.
+          const reference = referenceLeafFor(source.leaves, leaf)
           if (!reference || reference.unit.value !== leaf.unit.value) continue
 
-          const where = leaf.path.length > 0 ? ` [${leafPathLabel(leaf.path)}]` : ''
+          const label = leafLabel(leaf)
+          const where = label === '' ? '' : ` [${label}]`
           report({
             class: 'identicalToSource',
             key: entry.key,
@@ -47,4 +51,14 @@ export const identicalToSourceRule: Rule = {
       }
     }
   },
+}
+
+/**
+ * Whether anything is left to translate once the specifiers are taken out. A
+ * format string that is nothing but `%#@files@` is the same in every
+ * language, and is no more a pasted placeholder than `%@` is.
+ */
+function hasWords(value: string): boolean {
+  const words = parseFormatSpecifiers(value).reduce((rest, s) => rest.replace(s.raw, ''), value)
+  return /\p{L}/u.test(words)
 }

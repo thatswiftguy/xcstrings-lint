@@ -211,6 +211,12 @@ export interface Leaf {
   path: VariationStep[]
   unit: StringUnit
   loc: SourceLocation
+  /**
+   * The substitution this string is a branch of, for a leaf from a
+   * localization's substitution table. Its `path` is then relative to that
+   * substitution, so `files` and `folders` both have a `plural.one`.
+   */
+  substitution?: string
 }
 
 /**

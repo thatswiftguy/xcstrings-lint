@@ -1,6 +1,11 @@
 import { referenceLeafFor } from '../assess.js'
-import { compareFormatSpecifiers, isFormatString } from '../parse/format-specifiers.js'
-import { leafPathLabel } from '../parse/value-node.js'
+import {
+  compareFormatSpecifiers,
+  isFormatString,
+  type FormatMismatch,
+} from '../parse/format-specifiers.js'
+import { leafLabel } from '../parse/value-node.js'
+import type { Leaf } from '../types.js'
 import type { Rule } from './rule.js'
 
 /**
@@ -10,6 +15,12 @@ import type { Rule } from './rule.js'
  * `"You have %lld items"` and `"Sie haben %@ Artikel"` reads a 64-bit integer
  * as an object pointer and crashes at runtime.
  */
+interface Compared {
+  mismatches: FormatMismatch[]
+  /** What the leaf was held to, for the summary. */
+  detail: string
+}
+
 export const formatSpecifierRule: Rule = {
   name: 'format-specifiers',
   classes: ['formatSpecifier'],
@@ -33,27 +44,66 @@ export const formatSpecifierRule: Rule = {
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
 
+        const compare = (leaf: Leaf): Compared | undefined => {
+          if (leaf.substitution === undefined) {
+            const reference = referenceLeafFor(references, leaf)
+            if (!reference) return undefined
+            const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
+              sourceSubstitutions: source.substitutions,
+              targetSubstitutions: substitutions,
+              formatted,
+            })
+            return { mismatches, detail: `source: ${reference.unit.value}` }
+          }
+
+          // A branch reads its substitution's own argument as `%arg` (or, in
+          // a stringsdict, as a bare `%d`), so it is held to the same branch
+          // of the source substitution it translates -- branch against
+          // branch, each `%arg` read as its own substitution declares.
+          const declared = substitutions?.[leaf.substitution]?.formatSpecifier
+          const counterpart = pair.substitutionSources.get(leaf.substitution)
+          const reference =
+            counterpart === undefined ? undefined : referenceLeafFor(references, leaf, counterpart)
+          if (reference && counterpart !== undefined) {
+            const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
+              sourceSubstitutions: source.substitutions,
+              targetSubstitutions: substitutions,
+              formatted: true,
+              sourceArgument: source.substitutions?.[counterpart]?.formatSpecifier,
+              targetArgument: declared,
+            })
+            return { mismatches, detail: `source: ${reference.unit.value}` }
+          }
+
+          // No source branches to go by -- the key is the source string --
+          // but the substitution says what its argument is, and the format
+          // string is held to the source through it. A branch may leave the
+          // argument out, but must not read it as something else.
+          if (declared === undefined) return undefined
+          const mismatches = compareFormatSpecifiers('%arg', leaf.unit.value, {
+            formatted: true,
+            sourceArgument: declared,
+            targetArgument: declared,
+          }).filter((m) => m.kind !== 'missing' && m.kind !== 'extra')
+          return { mismatches, detail: `${leaf.substitution} reads %${declared}` }
+        }
+
         for (const leaf of pair.leaves) {
           if (leaf.unit.value === '') continue
-          const reference = referenceLeafFor(references, leaf.path)
-          if (!reference) continue
+          const label = leafLabel(leaf)
+          const where = label === '' ? '' : ` [${label}]`
 
-          const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
-            sourceSubstitutions: source.substitutions,
-            targetSubstitutions: substitutions,
-            formatted,
-          })
-
-          const label = leafPathLabel(leaf.path)
+          const compared = compare(leaf)
+          if (!compared) continue
+          const { mismatches, detail } = compared
           for (const mismatch of mismatches) {
-            const where = leaf.path.length > 0 ? ` [${label}]` : ''
             report({
               class: 'formatSpecifier',
               key: entry.key,
               language: pair.language,
               loc: leaf.loc,
               message: `${pair.language}${where}: ${mismatch.message}`,
-              detail: `source: ${reference.unit.value}`,
+              detail,
               // Which branch, which argument, what kind of break -- so a crash
               // on plural.other is not mistaken for the width warning already
               // on plural.one. The spelling found is left out on purpose: `%@`

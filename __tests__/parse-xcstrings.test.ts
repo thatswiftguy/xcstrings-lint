@@ -352,12 +352,13 @@ describe('shapes xcstringstool refuses to compile', () => {
     const withSub = (n: unknown) => ({ ...unit('%#@n@'), substitutions: { n } })
     const forms = plural({ one: unit('%arg item'), other: unit('%arg items') })
     const source = withSub({ formatSpecifier: 'lld', ...forms })
+    // Each named after the substitution it is in.
     expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld' }) })).toEqual([
-      ['empty', 'de', 'error', undefined],
+      ['empty', 'de', 'error', 'n'],
     ])
     const emptyBranch = { formatSpecifier: 'lld', ...plural({ one: {}, other: unit('%arg') }) }
     expect(issuesOf({ en: source, de: withSub(emptyBranch) })).toEqual([
-      ['empty', 'de', 'error', 'plural.one'],
+      ['empty', 'de', 'error', 'n / plural.one'],
     ])
   })
 

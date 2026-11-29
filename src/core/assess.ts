@@ -1,6 +1,6 @@
 import { requiredPluralCategories } from './cldr-plurals.js'
-import { isFormatString } from './parse/format-specifiers.js'
-import { collectLeaves, findVariationGroups, leafPathLabel } from './parse/value-node.js'
+import { isFormatString, parseFormatSpecifiers } from './parse/format-specifiers.js'
+import { collectLeaves, findVariationGroups, leafLabel, leafPathLabel } from './parse/value-node.js'
 import {
   STATE_PRECEDENCE,
   type Catalog,
@@ -54,9 +54,20 @@ export interface PairAssessment {
   complete: boolean
   /** Every concrete string in this language, variations and substitutions included. */
   leaves: Leaf[]
+  /**
+   * For each of this language's substitutions, the source substitution it
+   * translates: the one of the same name, or for a stringsdict variable a
+   * translator renamed, the one at the same argument. A substitution with no
+   * counterpart is not in here.
+   */
+  substitutionSources: ReadonlyMap<string, string>
 }
 
 export interface SourceReference {
+  /**
+   * Every source string: the localization's own leaves first, then each
+   * substitution's, tagged with its name.
+   */
   leaves: Leaf[]
   substitutions: Record<string, Substitution> | undefined
   /**
@@ -113,7 +124,7 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
     entries.push({
       entry,
       source,
-      pairs: targets.map((language) => assessPair(entry, language, source.leaves)),
+      pairs: targets.map((language) => assessPair(entry, language, source)),
       ...(sourceEmpty ? { sourceEmpty } : {}),
     })
   }
@@ -121,20 +132,26 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
   return { catalog, sourceLanguage, targets, entries }
 }
 
-/** Every concrete string in a localization, substitution branches included. */
+/**
+ * Every concrete string in a localization, substitution branches included,
+ * each tagged with the substitution it is in.
+ */
 export function localizationLeaves(entry: CatalogEntry, language: LanguageCode): Leaf[] {
   const localization = entry.localizations[language]
   if (!localization) return []
-  return [
-    ...collectLeaves(localization),
-    ...Object.values(localization.substitutions ?? {}).flatMap((s) => collectLeaves(s)),
-  ]
+  return [...collectLeaves(localization), ...substitutionLeaves(localization.substitutions)]
+}
+
+function substitutionLeaves(substitutions: Record<string, Substitution> | undefined): Leaf[] {
+  return Object.entries(substitutions ?? {}).flatMap(([substitution, node]) =>
+    collectLeaves(node).map((leaf) => ({ ...leaf, substitution })),
+  )
 }
 
 function assessPair(
   entry: CatalogEntry,
   language: LanguageCode,
-  sourceLeaves: Leaf[],
+  source: SourceReference,
 ): PairAssessment {
   const localization = entry.localizations[language]
   if (!localization) return missingPair(language, entry.loc)
@@ -143,17 +160,19 @@ function assessPair(
   const all = localizationLeaves(entry, language)
   if (all.length === 0) return missingPair(language, localization.loc)
 
+  const substitutionSources = matchSubstitutions(source, direct, localization.substitutions)
   const candidates: StateCandidate[] = []
 
   // The branches it does have are still read: with `missing` switched off,
   // one of them marked new is what there is to report.
-  const absent = absentBranches(sourceLeaves, direct, localization, language)
+  const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
+  const absent = absentBranches(sourceRoot, direct, localization, language)
   if (absent.length > 0) {
     candidates.push({ class: 'missing', loc: localization.loc, detail: `missing ${absent.join(', ')}` })
   }
 
   for (const leaf of all) {
-    const where = leaf.path.length > 0 ? leafPathLabel(leaf.path) : undefined
+    const where = leafLabel(leaf) || undefined
     if (leaf.unit.value === '') {
       candidates.push({ class: 'empty', loc: leaf.loc, ...(where ? { detail: where } : {}) })
     }
@@ -179,16 +198,68 @@ function assessPair(
     (c) => c.class === 'missing' || c.class === 'empty' || c.class === 'new',
   )
 
-  if (!winner) return { language, loc: localization.loc, stateCandidates, complete, leaves: all }
+  const pair = { stateCandidates, complete, leaves: all, substitutionSources }
+  if (!winner) return { language, loc: localization.loc, ...pair }
   return {
     language,
     stateClass: winner.class,
     ...(winner.detail === undefined ? {} : { detail: winner.detail }),
     loc: winner.loc,
-    stateCandidates,
-    complete,
-    leaves: all,
+    ...pair,
   }
+}
+
+/**
+ * Pair each of a translation's substitutions with the source substitution it
+ * translates.
+ *
+ * By name, which is what Xcode writes in every language. A stringsdict
+ * variable is the translator's to name, though, and one renamed is still the
+ * same argument: matched by where the two format strings reference them.
+ */
+function matchSubstitutions(
+  source: SourceReference,
+  targetRoot: Leaf[],
+  substitutions: Record<string, Substitution> | undefined,
+): Map<string, string> {
+  const sources = source.substitutions ?? {}
+  const matched = new Map<string, string>()
+  const renamed: string[] = []
+  for (const name of Object.keys(substitutions ?? {})) {
+    if (Object.hasOwn(sources, name)) matched.set(name, name)
+    else renamed.push(name)
+  }
+  if (renamed.length === 0) return matched
+
+  const taken = new Set(matched.values())
+  const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
+  const sourcePositions = [...referencedPositions(sourceRoot)].filter(
+    ([name]) => Object.hasOwn(sources, name) && !taken.has(name),
+  )
+  const targetPositions = referencedPositions(targetRoot)
+  for (const name of renamed) {
+    const position = targetPositions.get(name)
+    const counterparts = sourcePositions.filter(([, at]) => at === position)
+    const [only] = counterparts
+    if (counterparts.length !== 1 || !only || taken.has(only[0])) continue
+    matched.set(name, only[0])
+    taken.add(only[0])
+  }
+  return matched
+}
+
+/** The argument each `%#@name@` in these strings stands at, by name; the first wins. */
+function referencedPositions(leaves: Leaf[]): Map<string, number> {
+  const positions = new Map<string, number>()
+  for (const leaf of leaves) {
+    for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+      const name = specifier.substitutionName
+      if (specifier.kind === 'substitution' && name !== undefined && !positions.has(name)) {
+        positions.set(name, specifier.position)
+      }
+    }
+  }
+  return positions
 }
 
 /**
@@ -260,6 +331,7 @@ function missingPair(language: LanguageCode, loc: SourceLocation): PairAssessmen
     stateCandidates: [{ class: 'missing', loc }],
     complete: false,
     leaves: [],
+    substitutionSources: new Map(),
   }
 }
 
@@ -269,29 +341,43 @@ function missingPair(language: LanguageCode, loc: SourceLocation): PairAssessmen
  * Polish `few` has no English counterpart, but every branch of a plural group
  * carries the same arguments, so falling back to the source's `other` branch is
  * both safe and necessary to check expanded plurals at all.
+ *
+ * A branch of a substitution is held to the branches of the source
+ * substitution it translates -- `sourceSubstitution`, or by default the one of
+ * the same name -- and never to the format string or another substitution:
+ * `%arg Ordner` reads one argument, and compared with
+ * `%1$#@files@ in %2$#@folders@` it was "missing" the second. With no such
+ * source substitution there is nothing to compare it with.
  */
 export function referenceLeafFor(
   sourceLeaves: Leaf[],
-  targetPath: Leaf['path'],
+  target: Leaf | Leaf['path'],
+  sourceSubstitution?: string,
 ): Leaf | undefined {
+  const { path: targetPath, substitution } = Array.isArray(target)
+    ? { path: target, substitution: undefined }
+    : target
+  const name = substitution === undefined ? undefined : (sourceSubstitution ?? substitution)
+  const pool = sourceLeaves.filter((leaf) => leaf.substitution === name)
+
   const label = leafPathLabel(targetPath)
-  const exact = sourceLeaves.find((leaf) => leafPathLabel(leaf.path) === label)
+  const exact = pool.find((leaf) => leafPathLabel(leaf.path) === label)
   if (exact) return exact
 
   // German at width 50 is the same string as English at width 20, on the same
   // device and plural branch -- not whatever the source lists first.
   const shape = shapeLabel(targetPath)
-  const sameShape = sourceLeaves.find((leaf) => shapeLabel(leaf.path) === shape)
+  const sameShape = pool.find((leaf) => shapeLabel(leaf.path) === shape)
   if (sameShape) return sameShape
 
   const last = targetPath[targetPath.length - 1]
   if (last?.kind === 'plural') {
     const sibling = leafPathLabel([...targetPath.slice(0, -1), { kind: 'plural', branch: 'other' }])
-    const match = sourceLeaves.find((leaf) => leafPathLabel(leaf.path) === sibling)
+    const match = pool.find((leaf) => leafPathLabel(leaf.path) === sibling)
     if (match) return match
   }
 
-  return sourceLeaves[0]
+  return pool[0]
 }
 
 /**
@@ -313,7 +399,9 @@ export function sourceReference(
     const leaves = collectLeaves(localization)
     if (leaves.length > 0) {
       return {
-        leaves,
+        // With the substitutions' branches: two plurals that share the root
+        // `%#@count@` say different things in their branches.
+        leaves: [...leaves, ...substitutionLeaves(localization.substitutions)],
         substitutions: localization.substitutions,
         reliable: true,
         explicit: true,

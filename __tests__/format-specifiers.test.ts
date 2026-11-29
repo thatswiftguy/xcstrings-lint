@@ -158,6 +158,18 @@ describe('comparison', () => {
     expect(compareFormatSpecifiers('%#@files@', '%@ Dateien')).toEqual([])
   })
 
+  it('reads %arg as the specifier its substitution declares, when told', () => {
+    expect(compareFormatSpecifiers('%arg files', '%@ Dateien')).toEqual([])
+    const [mismatch] = compareFormatSpecifiers('%arg files', '%@ Dateien', {
+      sourceArgument: 'lld',
+      targetArgument: 'lld',
+    })
+    expect(mismatch).toMatchObject({ kind: 'type', expected: '%arg', found: '%@' })
+    expect(
+      compareFormatSpecifiers('%arg files', '%lld Dateien', { sourceArgument: 'lld' }),
+    ).toEqual([])
+  })
+
   it('says nothing about strings with no specifiers', () => {
     expect(compareFormatSpecifiers('Hello', 'Hallo')).toEqual([])
   })

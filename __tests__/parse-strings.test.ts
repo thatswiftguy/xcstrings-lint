@@ -336,7 +336,8 @@ describe('self-closing plist tags', () => {
     const issues = (de: string) =>
       analyzeStringsdict(de).issues.map((i) => [i.class, i.language, i.severity, i.detail])
     const longhand = issues(pluralWith('<string></string>'))
-    expect(longhand).toContainEqual(['empty', 'de', 'error', 'plural.other'])
+    // Named after its substitution, `n`: a string can have several.
+    expect(longhand).toContainEqual(['empty', 'de', 'error', 'n / plural.other'])
     expect(issues(pluralWith('<string/>'))).toEqual(longhand)
 
     const format = (tag: string) => pluralWith('<string>%d Dateien</string>', tag)
@@ -380,7 +381,7 @@ describe('CDATA sections', () => {
     expect(result.issues.map((i) => [i.class, i.severity, i.detail])).toContainEqual([
       'empty',
       'error',
-      'plural.other',
+      'n / plural.other',
     ])
     expect(result.coverage.de).toMatchObject({ translated: 0 })
   })

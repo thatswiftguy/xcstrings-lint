@@ -46,6 +46,18 @@ export function leafPathLabel(path: VariationStep[]): string {
   return path.map((s) => `${s.kind}.${s.branch}`).join(' / ')
 }
 
+/**
+ * A leaf's name, led by its substitution's when it is a branch of one:
+ * `files / plural.one`. A string with `files` and `folders` substitutions has
+ * a `plural.one` in each, and a report that said only that could not tell
+ * the reviewer which argument's plural is broken.
+ */
+export function leafLabel(leaf: Pick<Leaf, 'path' | 'substitution'>): string {
+  const label = leafPathLabel(leaf.path)
+  if (leaf.substitution === undefined) return label
+  return label === '' ? leaf.substitution : `${leaf.substitution} / ${label}`
+}
+
 export function leafShape(node: ValueNode | undefined): Set<string> {
   return new Set(collectLeaves(node).map((l) => leafPathLabel(l.path)))
 }

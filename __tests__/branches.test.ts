@@ -330,3 +330,275 @@ describe('width breakpoints', () => {
     })
   })
 })
+
+describe('substitution branches', () => {
+  /** A localization whose format string names substitutions, as Xcode writes it. */
+  const substituted = (
+    root: string,
+    substitutions: Record<string, { argNum?: number; formatSpecifier?: string; forms: Record<string, string> }>,
+  ) => ({
+    ...unit(root),
+    substitutions: Object.fromEntries(
+      Object.entries(substitutions).map(([name, { forms, ...rest }]) => [name, { ...rest, ...plural(forms) }]),
+    ),
+  })
+  const filesInFolders = (files: Record<string, string>, folders: Record<string, string>) =>
+    substituted('%1$#@files@ in %2$#@folders@', {
+      files: { argNum: 1, formatSpecifier: 'lld', forms: files },
+      folders: { argNum: 2, formatSpecifier: 'lld', forms: folders },
+    })
+  const en = filesInFolders(
+    { one: '%arg file', other: '%arg files' },
+    { one: '%arg folder', other: '%arg folders' },
+  )
+  const formatIssues = (strings: Record<string, unknown>, yaml = '') =>
+    analyzeStrings(strings, yaml).issues.filter((i) => i.class === 'formatSpecifier')
+
+  it('accepts a correct translation of a string with two substitutions', () => {
+    // Regression: each branch was compared with the whole format string, and
+    // `%arg Ordner` was "missing %2$#@folders@" -- four blocking errors on a
+    // German string that renders "3 Dateien in 1 Ordner".
+    const de = filesInFolders(
+      { one: '%arg Datei', other: '%arg Dateien' },
+      { one: '%arg Ordner', other: '%arg Ordnern' },
+    )
+    const { issues, coverage } = analyzeStrings({ '%lld files in %lld folders': { localizations: { en, de } } })
+    expect(issues).toEqual([])
+    expect(coverage.de).toMatchObject({ translated: 1 })
+  })
+
+  it('accepts a correct translation of a plural beside another argument', () => {
+    const photos = (root: string, one: string, other: string) =>
+      substituted(root, { photos: { argNum: 2, formatSpecifier: 'lld', forms: { one, other } } })
+    const { issues } = analyzeStrings({
+      '%@ uploaded %lld photos': {
+        localizations: {
+          en: photos('%1$@ uploaded %2$#@photos@', '%arg photo', '%arg photos'),
+          de: photos('%1$@ hat %2$#@photos@ hochgeladen', '%arg Foto', '%arg Fotos'),
+        },
+      },
+    })
+    expect(issues).toEqual([])
+  })
+
+  it('reports a branch that reads the count as an object, once, naming the substitution', () => {
+    const de = filesInFolders(
+      { one: '%arg Datei', other: '%arg Dateien' },
+      { one: '%arg Ordner', other: '%@ Ordnern' },
+    )
+    const issues = formatIssues({ '%lld files in %lld folders': { localizations: { en, de } } })
+    expect(issues.map((i) => [i.severity, i.message, i.detail, i.fingerprint])).toEqual([
+      [
+        'error',
+        'de [folders / plural.other]: expected %arg at position 1, found %@',
+        'source: %arg folders',
+        JSON.stringify(['folders / plural.other', 1, 'type']),
+      ],
+    ])
+  })
+
+  it('still reports a substitution declared with another type, at the format string', () => {
+    const de = substituted('%1$#@files@ in %2$#@folders@', {
+      files: { argNum: 1, formatSpecifier: '@', forms: { one: '%arg Datei', other: '%arg Dateien' } },
+      folders: { argNum: 2, formatSpecifier: 'lld', forms: { one: '%arg Ordner', other: '%arg Ordnern' } },
+    })
+    const issues = formatIssues({ '%lld files in %lld folders': { localizations: { en, de } } })
+    expect(issues.map((i) => i.message)).toContain(
+      'de: expected %1$#@files@ at position 1, found %1$#@files@',
+    )
+  })
+
+  it('checks a branch against its own substitution when the key is the source string', () => {
+    // No English block to go by: what the substitution declares stands in.
+    const de = substituted('%#@files@', {
+      files: { argNum: 1, formatSpecifier: 'lld', forms: { one: '%arg Datei', other: '%@ Dateien' } },
+    })
+    const issues = formatIssues({ '%lld files': { localizations: { de } } })
+    expect(issues.map((i) => [i.message, i.detail])).toEqual([
+      ['de [files / plural.other]: expected %arg at position 1, found %@', 'files reads %lld'],
+    ])
+  })
+
+  it('names the substitution in the state of a branch', () => {
+    const de = filesInFolders(
+      { one: '%arg Datei', other: '%arg Dateien' },
+      { one: '%arg Ordner', other: '' },
+    )
+    const { issues } = analyzeStrings({ '%lld files in %lld folders': { localizations: { en, de } } })
+    expect(described(issues)).toEqual([
+      'error empty %lld files in %lld folders de folders / plural.other',
+    ])
+  })
+
+  const stringsdict = (entries: Record<string, string>) =>
+    '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+    Object.entries(entries)
+      .map(([key, body]) => `<key>${key}</key><dict>${body}</dict>`)
+      .join('') +
+    '</dict></plist>'
+  const variable = (name: string, type: string, one: string, other: string) =>
+    `<key>${name}</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>` +
+    `<key>NSStringFormatValueTypeKey</key><string>${type}</string>` +
+    `<key>one</key><string>${one}</string><key>other</key><string>${other}</string></dict>`
+  const format = (value: string) => `<key>NSStringLocalizedFormatKey</key><string>${value}</string>`
+  const legacy = (en: Record<string, string>, de: Record<string, string>) =>
+    analyze(
+      assembleLegacyCatalogs([
+        { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(en)) },
+        { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(de)) },
+      ]),
+      defaultConfig(),
+    )
+
+  it('accepts Apple’s two-variable stringsdict, and a variable beside an object', () => {
+    const { issues } = legacy(
+      {
+        files_in_folders:
+          format('%#@files@ in %#@folders@') +
+          variable('files', 'd', '%d file', '%d files') +
+          variable('folders', 'd', '%d folder', '%d folders'),
+        shared: format('%@ shared %#@files@') + variable('files', 'd', '%d file', '%d files'),
+      },
+      {
+        files_in_folders:
+          format('%#@files@ in %#@folders@') +
+          variable('files', 'd', '%d Datei', '%d Dateien') +
+          variable('folders', 'd', '%d Ordner', '%d Ordnern'),
+        shared: format('%@ hat %#@files@ geteilt') + variable('files', 'd', '%d Datei', '%d Dateien'),
+      },
+    )
+    expect(issues).toEqual([])
+  })
+
+  it('follows a stringsdict variable the translator renamed', () => {
+    const { issues } = legacy(
+      { files: format('%@ shared %#@files@') + variable('files', 'd', '%d file', '%d files') },
+      { files: format('%@ hat %#@dateien@ geteilt') + variable('dateien', 'd', '%d Datei', '%@ Dateien') },
+    )
+    expect(issues.map((i) => i.message)).toEqual([
+      'de [dateien / plural.other]: expected %d at position 1, found %@',
+    ])
+  })
+
+  it('checks every branch of the substitutions xcstringstool writes under each device', () => {
+    // Regression: an identical German copy of this read as eight errors.
+    const device = (body: string) =>
+      '<key>NSStringDeviceSpecificRuleType</key><dict>' +
+      `<key>iphone</key><dict>${body}</dict><key>mac</key><dict>${body}</dict></dict>`
+    const body = (a: [string, string], b: [string, string]) =>
+      format('%1$#@a@ in %2$#@b@') + variable('a', 'lld', ...a) + variable('b', 'lld', ...b)
+    const { issues } = legacy(
+      { files: device(body(['%1$lld file', '%1$lld files'], ['%2$lld folder', '%2$lld folders'])) },
+      { files: device(body(['%1$lld Datei', '%1$lld Dateien'], ['%2$lld Ordner', '%2$lld Ordnern'])) },
+    )
+    expect(issues).toEqual([])
+  })
+
+  it('blocks a crash in a substitution branch that a change adds, in ratchet mode', () => {
+    withTempDir((dir) => {
+      const strings = (folders: string) =>
+        json({
+          '%lld files in %lld folders': {
+            localizations: {
+              en,
+              de: filesInFolders(
+                { one: '%arg Datei', other: '%arg Dateien' },
+                { one: '%arg Ordner', other: folders },
+              ),
+            },
+          },
+        })
+      branchRepo(dir, { 'App/L.xcstrings': strings('%arg Ordnern') }, { 'App/L.xcstrings': strings('%@ Ordnern') })
+      const result = lint({
+        cwd: dir,
+        configPath: '.xcstrings-lint.yml',
+        config: defaultConfig(),
+        baseRef: 'main',
+        mode: 'ratchet',
+      })
+      expect(result.report.newIssues.map((i) => i.message)).toEqual([
+        'de [folders / plural.other]: expected %arg at position 1, found %@',
+      ])
+      expect(result.report.preExisting).toEqual([])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('holds a branch copied from English to the same English branch, with identicalToSource on', () => {
+    const files = (one: string, other: string) =>
+      substituted('%#@files@', { files: { argNum: 1, formatSpecifier: 'lld', forms: { one, other } } })
+    const { issues } = analyzeStrings(
+      {
+        '%lld files': {
+          localizations: { en: files('%arg file', '%arg files'), de: files('%arg file', '%arg Dateien') },
+        },
+      },
+      'identicalToSource: warn',
+    )
+    // Not the format string, which is nothing but the substitution in every
+    // language.
+    expect(issues.filter((i) => i.class === 'identicalToSource').map((i) => i.message)).toEqual([
+      'de [files / plural.one] is identical to the en source string',
+    ])
+  })
+})
+
+describe('duplicate source strings in substitutions', () => {
+  const photos = (verb: string) => ({
+    ...unit('%#@photos@'),
+    substitutions: {
+      photos: {
+        argNum: 1,
+        formatSpecifier: 'lld',
+        ...plural({ one: `%arg photo ${verb}`, other: `%arg photos ${verb}` }),
+      },
+    },
+  })
+  const duplicates = (strings: Record<string, unknown>) =>
+    analyzeStrings(strings).issues.filter((i) => i.class === 'duplicateValue').map((i) => i.key)
+
+  it('tells apart two plurals that share a format string', () => {
+    // Regression: every key after the first was "the same source text".
+    expect(
+      duplicates({
+        'photos.uploaded': { localizations: { en: photos('uploaded') } },
+        'photos.deleted': { localizations: { en: photos('deleted') } },
+      }),
+    ).toEqual([])
+  })
+
+  it('still reports two that say the same thing in every branch', () => {
+    expect(
+      duplicates({
+        'photos.uploaded': { localizations: { en: photos('uploaded') } },
+        'photos.sent': { localizations: { en: photos('uploaded') } },
+      }),
+    ).toEqual(['photos.sent'])
+  })
+
+  it('tells apart two stringsdict plurals that share %#@count@', () => {
+    const entry = (thing: string) =>
+      `<key>NSStringLocalizedFormatKey</key><string>%#@count@</string><key>count</key><dict>` +
+      '<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+      '<key>NSStringFormatValueTypeKey</key><string>lld</string>' +
+      `<key>one</key><string>%lld ${thing}</string><key>other</key><string>%lld ${thing}s</string></dict>`
+    const table = (entries: Record<string, string>) =>
+      '<?xml version="1.0"?><plist version="1.0"><dict>' +
+      Object.entries(entries)
+        .map(([key, body]) => `<key>${key}</key><dict>${body}</dict>`)
+        .join('') +
+      '</dict></plist>'
+    const issuesFor = (second: string) =>
+      analyze(
+        assembleLegacyCatalogs([
+          {
+            path: 'App/en.lproj/L.stringsdict',
+            buffer: Buffer.from(table({ photos_count: entry('photo'), files_count: entry(second) })),
+          },
+        ]),
+        defaultConfig(),
+      ).issues.filter((i) => i.class === 'duplicateValue').map((i) => i.key)
+    expect(issuesFor('file')).toEqual([])
+    expect(issuesFor('photo')).toEqual(['files_count'])
+  })
+})

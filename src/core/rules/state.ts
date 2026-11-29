@@ -1,4 +1,4 @@
-import { leafPathLabel } from '../parse/value-node.js'
+import { leafLabel } from '../parse/value-node.js'
 import { STATE_ISSUE_CLASSES, type LanguageCode, type StateIssueClass } from '../types.js'
 import type { Rule } from './rule.js'
 
@@ -33,7 +33,7 @@ export const stateRule: Rule = {
       // stands in for it. Only emptiness: a source unit marked `new` is how
       // Xcode writes every extracted_with_value key, and its value ships fine.
       if (sourceEmpty && entry.extractionState !== 'stale') {
-        const where = sourceEmpty.path.length > 0 ? leafPathLabel(sourceEmpty.path) : undefined
+        const where = leafLabel(sourceEmpty) || undefined
         report({
           class: 'empty',
           key: entry.key,
