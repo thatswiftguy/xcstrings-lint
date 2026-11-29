@@ -147,6 +147,80 @@ describe('the ";" terminator', () => {
   })
 })
 
+describe('CoreFoundation grammar', () => {
+  // Every expected value here is what `plutil -convert json` prints for the
+  // same input: the linter has to read what the device reads.
+  const one = (text: string) => {
+    const entries = parseStringsFile('App/de.lproj/L.strings', Buffer.from(text))
+    expect(entries).toHaveLength(1)
+    return entries[0]!
+  }
+  const rejects = (text: string) =>
+    expect(() => parseStringsFile('App/de.lproj/L.strings', Buffer.from(text))).toThrow(
+      CatalogParseError,
+    )
+  const bs = '\\'
+
+  it('reads up to three octal digits as one character', () => {
+    expect(one(String.raw`"k" = "\045d \012 \0 x \01 \12345 \0451";`).value).toBe(
+      '%d \n \0 x \x01 S45 %1',
+    )
+  })
+
+  it('decodes octal bytes above 0x7F as NeXTSTEP, the way CF does', () => {
+    expect(one(String.raw`"k" = "\351\200\274";`).value).toBe('Ø …')
+    // CF keeps only the low byte of an overflowing escape.
+    expect(one(String.raw`"k" = "\400\600";`).value).toBe('\0 ')
+    // Unassigned in NeXTSTEP: CF refuses the whole file.
+    rejects(String.raw`"k" = "\376";`)
+    rejects(String.raw`"k" = "\377";`)
+  })
+
+  it('reads one to four hex digits after \\U and rejects none', () => {
+    expect(one(String.raw`"k" = "\U41 \U00e9a \U1F600";`).value).toBe('A éa ὠ0')
+    rejects(String.raw`"k" = "\Uxyz";`)
+  })
+
+  it('has no lowercase \\u escape', () => {
+    expect(one(`"k" = "${bs}u0041";`).value).toBe('u0041')
+  })
+
+  it('maps \\a \\b \\f \\v to control characters and anything else to itself', () => {
+    expect(one(String.raw`"k" = "\a\b\f\v\e\q";`).value).toBe('\x07\b\f\veq')
+    expect(one(`"k" = "a${bs}\nb";`).value).toBe('a\nb')
+  })
+
+  it('accepts single-quoted strings', () => {
+    expect(one(`"k" = 'single "q"';`).value).toBe('single "q"')
+  })
+
+  it('reads bare words with CF character set', () => {
+    expect(one('url = http://x.y/z;')).toMatchObject({ key: 'url', value: 'http://x.y/z' })
+    expect(one('a:b = "x";').key).toBe('a:b')
+    expect(one('k = a//b;').value).toBe('a//b')
+    expect(one('k$ = a-b.c_d;').value).toBe('a-b.c_d')
+    rejects('a@b = "x";')
+    rejects('k = a+b;')
+  })
+
+  it('sees the specifier the device sees', () => {
+    const tables = (de: string) =>
+      assembleLegacyCatalogs([
+        { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"files" = "%@ files";\n') },
+        { path: 'App/de.lproj/L.strings', buffer: Buffer.from(`"files" = "${de}";\n`) },
+      ])
+    const specifierIssues = (de: string) =>
+      analyze(tables(de), defaultConfig()).issues.filter((i) => i.class === 'formatSpecifier')
+
+    // `\045@` is `%@` on the device: no mismatch.
+    expect(specifierIssues(String.raw`\045@ Dateien`)).toEqual([])
+    // A lowercase-u escape is not an escape: the device shows `u0025@`.
+    expect(specifierIssues(`${bs}u0025@ Dateien`).map((i) => i.message)).toEqual([
+      'de: expected %@ at position 1, found nothing',
+    ])
+  })
+})
+
 describe('.stringsdict parsing', () => {
   const entries = parseStringsdictFile(
     'App/en.lproj/Localizable.stringsdict',

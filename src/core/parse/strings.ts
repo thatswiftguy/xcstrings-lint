@@ -62,8 +62,11 @@ export interface StringsEntry {
 /**
  * Parse a legacy `"key" = "value";` table.
  *
- * Handles both comment styles, escaped quotes, `\U0041` escapes and the
- * shorthand `"key";` form that means key-equals-value.
+ * The grammar is CoreFoundation's old-style plist, because that is what loads
+ * the table at runtime: both comment styles, single- or double-quoted strings,
+ * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
+ * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
+ * any of them differently would lint a value the device never shows.
  */
 export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry[] {
   const text = decodeTextFile(buffer)
@@ -103,11 +106,12 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
   }
 
   const readQuoted = (): string => {
+    const quote = text[i]
     i++ // opening quote
     let out = ''
     while (i < text.length) {
       const ch = text[i] as string
-      if (ch === '"') {
+      if (ch === quote) {
         i++
         return out
       }
@@ -122,20 +126,23 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
     return fail(i, 'unterminated string')
   }
 
-  // Old-style plists allow bare identifiers as keys.
+  // Old-style plists allow bare words as keys and values. The character set is
+  // CF's: `/` and `:` are in (so `http://x.y/z` is one word, not a comment),
+  // `@` is out (CF rejects the whole file on it).
   const readBare = (): string => {
     const start = i
-    while (i < text.length && /[A-Za-z0-9_.@$-]/.test(text[i] as string)) i++
+    while (i < text.length && /[A-Za-z0-9_$/:.-]/.test(text[i] as string)) i++
     if (i === start) fail(i, `unexpected character ${JSON.stringify(text[i] ?? '<eof>')}`)
     return text.slice(start, i)
   }
+  const readToken = (): string => (text[i] === '"' || text[i] === "'" ? readQuoted() : readBare())
 
   for (;;) {
     skipTrivia()
     if (i >= text.length) break
 
     const keyOffset = i
-    const key = text[i] === '"' ? readQuoted() : readBare()
+    const key = readToken()
     let valueEnd = i
 
     skipTrivia()
@@ -143,7 +150,7 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
     if (text[i] === '=') {
       i++
       skipTrivia()
-      value = text[i] === '"' ? readQuoted() : readBare()
+      value = readToken()
       valueEnd = i
       skipTrivia()
     } else {
@@ -170,38 +177,88 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
   return entries
 }
 
+const SIMPLE_ESCAPES = new Map<string, string>([
+  ['a', '\x07'],
+  ['b', '\b'],
+  ['f', '\f'],
+  ['n', '\n'],
+  ['r', '\r'],
+  ['t', '\t'],
+  ['v', '\v'],
+])
+
+/**
+ * NeXTSTEP Latin, bytes 0x80-0xFD. CF decodes an octal escape as one byte in
+ * this encoding, so `\351` is `Ø`, not `é`. 0xFE and 0xFF are unassigned and
+ * CF rejects the file. Taken from `plutil`'s own decoding of every byte.
+ */
+// prettier-ignore
+const NEXTSTEP_HIGH = [
+  0x00a0, 0x00c0, 0x00c1, 0x00c2, 0x00c3, 0x00c4, 0x00c5, 0x00c7,
+  0x00c8, 0x00c9, 0x00ca, 0x00cb, 0x00cc, 0x00cd, 0x00ce, 0x00cf,
+  0x00d0, 0x00d1, 0x00d2, 0x00d3, 0x00d4, 0x00d5, 0x00d6, 0x00d9,
+  0x00da, 0x00db, 0x00dc, 0x00dd, 0x00de, 0x00b5, 0x00d7, 0x00f7,
+  0x00a9, 0x00a1, 0x00a2, 0x00a3, 0x2044, 0x00a5, 0x0192, 0x00a7,
+  0x00a4, 0x2019, 0x201c, 0x00ab, 0x2039, 0x203a, 0xfb01, 0xfb02,
+  0x00ae, 0x2013, 0x2020, 0x2021, 0x00b7, 0x00a6, 0x00b6, 0x2022,
+  0x201a, 0x201e, 0x201d, 0x00bb, 0x2026, 0x2030, 0x00ac, 0x00bf,
+  0x00b9, 0x02cb, 0x00b4, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9,
+  0x00a8, 0x00b2, 0x02da, 0x00b8, 0x00b3, 0x02dd, 0x02db, 0x02c7,
+  0x2014, 0x00b1, 0x00bc, 0x00bd, 0x00be, 0x00e0, 0x00e1, 0x00e2,
+  0x00e3, 0x00e4, 0x00e5, 0x00e7, 0x00e8, 0x00e9, 0x00ea, 0x00eb,
+  0x00ec, 0x00c6, 0x00ed, 0x00aa, 0x00ee, 0x00ef, 0x00f0, 0x00f1,
+  0x0141, 0x00d8, 0x0152, 0x00ba, 0x00f2, 0x00f3, 0x00f4, 0x00f5,
+  0x00f6, 0x00e6, 0x00f9, 0x00fa, 0x00fb, 0x0131, 0x00fc, 0x00fd,
+  0x0142, 0x00f8, 0x0153, 0x00df, 0x00fe, 0x00ff,
+]
+
+/**
+ * One escape, read the way CoreFoundation reads it.
+ *
+ * The differences from C or Swift matter because the result is what the format
+ * and empty checks see: `\045@` is `%@` on the device, and CF has no
+ * lowercase-u escape at all, so a backslash before `u0025@` just yields the
+ * literal text `u0025@` and the placeholder is gone.
+ */
 function readEscape(
   text: string,
   get: () => number,
   set: (next: number) => void,
   fail: (offset: number, message: string) => never,
 ): string {
-  let i = get()
+  const i = get()
   const ch = text[i]
-  if (ch === undefined) fail(i, 'unterminated escape sequence')
+  if (ch === undefined) return fail(i, 'unterminated escape sequence')
 
-  const simple: Record<string, string> = {
-    n: '\n',
-    t: '\t',
-    r: '\r',
-    '"': '"',
-    "'": "'",
-    '\\': '\\',
-    '0': '\0',
-  }
-  if (ch in simple) {
-    set(i + 1)
-    return simple[ch] as string
-  }
-  if (ch === 'U' || ch === 'u') {
-    const hex = text.slice(i + 1, i + 5)
-    if (/^[0-9a-fA-F]{4}$/.test(hex)) {
-      set(i + 5)
-      return String.fromCharCode(parseInt(hex, 16))
+  // Up to three octal digits make one byte (wrapping, as CF's uint8_t does).
+  if (ch >= '0' && ch <= '7') {
+    let end = i + 1
+    while (end < i + 3 && /[0-7]/.test(text[end] ?? '')) end++
+    const byte = parseInt(text.slice(i, end), 8) & 0xff
+    if (byte < 0x80) {
+      set(end)
+      return String.fromCharCode(byte)
     }
+    const mapped = NEXTSTEP_HIGH[byte - 0x80]
+    if (mapped === undefined) {
+      return fail(i - 1, `\\${text.slice(i, end)} is not a character CoreFoundation can read`)
+    }
+    set(end)
+    return String.fromCharCode(mapped)
   }
+
+  // One to four hex digits; CF stops at the first non-hex character.
+  if (ch === 'U') {
+    let end = i + 1
+    while (end < i + 5 && /[0-9a-fA-F]/.test(text[end] ?? '')) end++
+    if (end === i + 1) return fail(i - 1, '\\U is not followed by a hex digit')
+    set(end)
+    return String.fromCharCode(parseInt(text.slice(i + 1, end), 16))
+  }
+
+  // Everything else, a quote, backslash or newline included, is itself.
   set(i + 1)
-  return ch
+  return SIMPLE_ESCAPES.get(ch) ?? ch
 }
 
 type PlistValue =
