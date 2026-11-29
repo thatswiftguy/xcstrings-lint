@@ -1,5 +1,6 @@
 import { posix } from 'node:path'
-import { leafPathLabel } from '../parse/value-node.js'
+import { parseFormatSpecifiers } from '../parse/format-specifiers.js'
+import { leafLabel } from '../parse/value-node.js'
 import type { DuplicateKey, Leaf } from '../types.js'
 import type { Rule } from './rule.js'
 
@@ -108,13 +109,16 @@ export const duplicateValueRule: Rule = {
  *
  * Path-qualified so a plural is only equal to a plural that says the same thing
  * in every branch, and sorted so branch order cannot make two identical
- * entries look different. Undefined when there is nothing worth comparing.
+ * entries look different. A substitution's branches are named after it:
+ * "%arg photos in %arg albums" and "%arg albums in %arg photos" have the same
+ * branch texts, and only which substitution says which tells them apart.
+ * Undefined when there is nothing worth comparing.
  */
 function valueSignature(leaves: Leaf[]): string | undefined {
   const parts = leaves
     .filter((leaf) => leaf.unit.value !== '')
-    .map((leaf) => [leafPathLabel(leaf.path), leaf.unit.value])
-    .sort((a, b) => (a[0] ?? '').localeCompare(b[0] ?? ''))
+    .map((leaf) => [leafLabel(leaf), leaf.unit.value] as const)
+    .sort(([a, x], [b, y]) => a.localeCompare(b) || x.localeCompare(y))
   // JSON-encoded so no branch label can run into the value beside it and make
   // two different entries collide on one signature.
   return parts.length === 0 ? undefined : JSON.stringify(parts)
@@ -123,7 +127,36 @@ function valueSignature(leaves: Leaf[]): string | undefined {
 const MAX_PREVIEW = 60
 
 function preview(leaves: Leaf[]): string {
-  const value = leaves.find((leaf) => leaf.unit.value !== '')?.unit.value ?? ''
+  const first = leaves.find((leaf) => leaf.unit.value !== '')
+  const value =
+    first === undefined
+      ? ''
+      : first.substitution === undefined
+        ? expandSubstitutions(first.unit.value, leaves)
+        : first.unit.value
   const single = value.replace(/\s+/g, ' ').trim()
   return single.length > MAX_PREVIEW ? `"${single.slice(0, MAX_PREVIEW - 1)}…"` : `"${single}"`
+}
+
+/**
+ * A format string with each `%#@name@` replaced by that substitution's
+ * `other` form. A plural's format string is often nothing but `%#@count@`,
+ * and quoting that told the reader nothing about which text was repeated.
+ */
+function expandSubstitutions(format: string, leaves: Leaf[]): string {
+  let expanded = ''
+  let at = 0
+  for (const specifier of parseFormatSpecifiers(format)) {
+    if (specifier.kind !== 'substitution') continue
+    const other = leaves.find(
+      (leaf) =>
+        leaf.substitution === specifier.substitutionName &&
+        leaf.unit.value !== '' &&
+        leaf.path.every((step) => step.kind !== 'plural' || step.branch === 'other'),
+    )
+    if (other === undefined) continue
+    expanded += format.slice(at, specifier.offset) + other.unit.value
+    at = specifier.offset + specifier.raw.length
+  }
+  return expanded + format.slice(at)
 }

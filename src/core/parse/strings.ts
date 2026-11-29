@@ -701,9 +701,12 @@ export interface LegacyFileInfo {
   baseDir: string
   /**
    * Language folder name with `.lproj` removed, in its canonical spelling:
-   * `pt_BR.lproj` is `pt-BR`, as a String Catalog writes it.
+   * `pt_BR.lproj` is `pt-BR`, as a String Catalog writes it, and
+   * `English.lproj` is `en`.
    */
   language: string
+  /** The folder's language as written: `English`, `pt_BR`. */
+  folder: string
   /** Table name, e.g. `Localizable`. */
   table: string
   extension: 'strings' | 'stringsdict'
@@ -719,9 +722,11 @@ export function legacyFileInfo(path: string): LegacyFileInfo | undefined {
   const extension = file.endsWith('.stringsdict') ? 'stringsdict' : file.endsWith('.strings') ? 'strings' : undefined
   if (!extension) return undefined
 
+  const written = folder.slice(0, -'.lproj'.length)
   return {
     baseDir: posix.dirname(posix.dirname(normalized)),
-    language: canonicalLanguage(folder.slice(0, -'.lproj'.length)),
+    language: canonicalLanguage(written),
+    folder: written,
     table: file.slice(0, -(extension.length + 1)),
     extension,
   }
@@ -751,6 +756,8 @@ export interface AssembleOptions {
    * When omitted, the error propagates.
    */
   onError?: ((error: CatalogParseError) => void) | undefined
+  /** Called for each file that is read but not checked; see `shadowedFiles`. */
+  onWarning?: ((message: string) => void) | undefined
 }
 
 /**
@@ -809,10 +816,18 @@ export function assembleLegacyCatalogs(
   }
 
   const tables = new Map<string, Table>()
+  const shadowed = shadowedFiles(files)
 
   for (const file of files) {
     const info = legacyFileInfo(file.path)
     if (!info) continue
+    const readInstead = shadowed.get(file.path)
+    if (readInstead !== undefined) {
+      options.onWarning?.(
+        `${file.path} is not checked: ${readInstead} is the same table in the same language ` +
+          `(${info.language}), and an app reads only one of them`,
+      )
+    }
 
     const id = `${info.baseDir}\u0000${info.table}`
     let table = tables.get(id)
@@ -832,6 +847,9 @@ export function assembleLegacyCatalogs(
     table.languages.add(info.language)
 
     const record = (key: string, localization: Localization, loc: SourceLocation): void => {
+      // Still parsed, so a broken copy is reported, but not one of its
+      // strings is what the app shows.
+      if (readInstead !== undefined) return
       let byLanguage = table.keys.get(key)
       if (!byLanguage) {
         byLanguage = new Map()
@@ -911,4 +929,36 @@ export function assembleLegacyCatalogs(
       }
     })
     .sort((a, b) => a.path.localeCompare(b.path))
+}
+
+/**
+ * Files of a table that another file stands in front of, each with that file.
+ *
+ * Two folders can spell one language -- `English.lproj` and `en.lproj`,
+ * `pt_BR.lproj` and `pt-BR.lproj` -- and a table can have a file in each. A
+ * bundle loads one file per table, language and kind, looking in `en.lproj`
+ * before `English.lproj`. Merging the two key by key checked strings the app
+ * never shows, and a key in only the other file passed as translated; so the
+ * file in the canonically spelled folder is read, the first by path when
+ * none is, and the other is reported.
+ */
+function shadowedFiles(files: LegacyFile[]): Map<string, string> {
+  const groups = new Map<string, Array<{ path: string; canonical: boolean }>>()
+  for (const { path } of files) {
+    const info = legacyFileInfo(path)
+    if (!info) continue
+    const id = [info.baseDir, info.table, info.language, info.extension].join('\u0000')
+    const group = groups.get(id) ?? []
+    group.push({ path, canonical: info.folder === info.language })
+    groups.set(id, group)
+  }
+
+  const shadowed = new Map<string, string>()
+  for (const group of groups.values()) {
+    const [read, ...rest] = group.sort(
+      (a, b) => Number(b.canonical) - Number(a.canonical) || a.path.localeCompare(b.path),
+    )
+    for (const { path } of rest) if (read) shadowed.set(path, read.path)
+  }
+  return shadowed
 }

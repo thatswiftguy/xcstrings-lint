@@ -30,7 +30,10 @@ export const pluralCoverageRule: Rule = {
 
         for (const found of pluralGroups(localization)) {
           const supplied = Object.keys(found.group.branches)
-          const { missing, known } = missingPluralCategories(language, supplied)
+          // Base.lproj is the development language's grammar under another
+          // name; CLDR has no `Base`, and an unknown locale is never checked.
+          const locale = language === assessment.sourceLanguage ? assessment.sourceLocale : language
+          const { missing, known } = missingPluralCategories(locale, supplied)
           // Never report against a locale we have no CLDR data for: the
           // one/other fallback is a guess, and a guessed complaint is worse
           // than silence.
@@ -50,7 +53,9 @@ export const pluralCoverageRule: Rule = {
             message: `${language}${where} is missing the ${missing.join(', ')} plural ${
               missing.length === 1 ? 'category' : 'categories'
             }`,
-            detail: `has ${supplied.sort().join(', ')}`,
+            detail: `has ${supplied.sort().join(', ')}${
+              locale === language ? '' : ` (${language} is ${locale})`
+            }`,
             // Which group: a string with two pluralising arguments has one per
             // substitution, and the second one breaking is a new problem even
             // when the first was already short a category.

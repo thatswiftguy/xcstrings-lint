@@ -1,4 +1,5 @@
 import { requiredPluralCategories } from './cldr-plurals.js'
+import { BASE } from './language.js'
 import { isFormatString, parseFormatSpecifiers } from './parse/format-specifiers.js'
 import { collectLeaves, findVariationGroups, leafLabel, leafPathLabel } from './parse/value-node.js'
 import {
@@ -98,6 +99,13 @@ export interface EntryAssessment {
 export interface CatalogAssessment {
   catalog: Catalog
   sourceLanguage: LanguageCode
+  /**
+   * The language the source strings are written in, for looking up its
+   * grammar: the source language, or for a table translated from Base.lproj,
+   * the development language. CLDR knows no `Base`, so a Base.lproj plural
+   * short of a category English needs went unchecked.
+   */
+  sourceLocale: LanguageCode
   /** Target languages assessed for this catalog, sorted, source excluded. */
   targets: LanguageCode[]
   /** Entries in scope: translatable and not ignored. */
@@ -106,6 +114,8 @@ export interface CatalogAssessment {
 
 export interface AssessOptions {
   sourceLanguage: LanguageCode
+  /** The scan's development language: what Base.lproj is written in. */
+  developmentLanguage: LanguageCode
   targets: LanguageCode[]
   /** Returns true for a key the user asked us to skip. */
   ignoresKey: (key: string) => boolean
@@ -113,6 +123,7 @@ export interface AssessOptions {
 
 export function assessCatalog(catalog: Catalog, options: AssessOptions): CatalogAssessment {
   const { sourceLanguage, ignoresKey } = options
+  const sourceLocale = sourceLanguage === BASE ? options.developmentLanguage : sourceLanguage
   const targets = options.targets.filter((language) => language !== sourceLanguage).sort()
 
   const entries: EntryAssessment[] = []
@@ -131,7 +142,7 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
     })
   }
 
-  return { catalog, sourceLanguage, targets, entries }
+  return { catalog, sourceLanguage, sourceLocale, targets, entries }
 }
 
 /**
@@ -179,7 +190,7 @@ function assessPair(
     ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
     ...(noFormat ? ['no format string for its substitutions'] : []),
     ...undefinedSubstitutions(direct, localization.substitutions).map(
-      (name) => `%#@${name}@ names no substitution`,
+      ({ name }) => `%#@${name}@ names no substitution`,
     ),
   ]
   if (gaps.length > 0) {
@@ -382,8 +393,8 @@ function absentSubstitutionBranches(
 function referencedSubstitutions(
   leaves: Leaf[],
   substitutions: Record<string, Substitution> | undefined,
-): Array<{ name: string; defined: boolean }> {
-  const seen = new Map<string, boolean>()
+): SubstitutionReference[] {
+  const seen = new Map<string, SubstitutionReference>()
   for (const leaf of leaves) {
     const depth = leaf.path.length
     const label = leafPathLabel(leaf.path)
@@ -401,10 +412,28 @@ function referencedSubstitutions(
       const filed = depth > 0 && Object.hasOwn(table, scoped) ? scoped : name
       const node = Object.hasOwn(table, filed) ? table[filed] : undefined
       const defined = variesByPlural || (node !== undefined && collectLeaves(node).length > 0)
-      seen.set(filed, (seen.get(filed) ?? false) || defined)
+      const first = seen.get(filed)
+      seen.set(filed, {
+        name: filed,
+        reference: name,
+        leaf: first?.leaf ?? leaf,
+        defined: (first?.defined ?? false) || defined,
+      })
     }
   }
-  return [...seen].map(([name, defined]) => ({ name, defined }))
+  return [...seen.values()]
+}
+
+/** A substitution some format string references. */
+export interface SubstitutionReference {
+  /** The name it is filed under, device-scoped for a stringsdict device branch. */
+  name: string
+  /** The name as the format string writes it, in `%#@name@`. */
+  reference: string
+  /** The first string that references it. */
+  leaf: Leaf
+  /** Whether there is a substitution with something in it behind the reference. */
+  defined: boolean
 }
 
 /**
@@ -412,13 +441,11 @@ function referencedSubstitutions(
  * as typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
  * stringsdict variable whose branches it cannot read is the same.
  */
-function undefinedSubstitutions(
+export function undefinedSubstitutions(
   direct: Leaf[],
   substitutions: Record<string, Substitution> | undefined,
-): string[] {
-  return referencedSubstitutions(direct, substitutions)
-    .filter(({ defined }) => !defined)
-    .map(({ name }) => name)
+): SubstitutionReference[] {
+  return referencedSubstitutions(direct, substitutions).filter(({ defined }) => !defined)
 }
 
 /** A leaf's label with its width steps left out, which every language sets for itself. */

@@ -651,6 +651,7 @@ describe('lproj layout', () => {
     expect(legacyFileInfo('App/Resources/de.lproj/Localizable.strings')).toEqual({
       baseDir: 'App/Resources',
       language: 'de',
+      folder: 'de',
       table: 'Localizable',
       extension: 'strings',
     })

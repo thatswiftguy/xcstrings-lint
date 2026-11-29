@@ -26,6 +26,14 @@ export interface ScanResult {
   matched: string[]
 }
 
+export interface ScanOptions {
+  /**
+   * For something the user should fix that does not stop the check: a legacy
+   * file that another file of the same table and language stands in front of.
+   */
+  onWarning?: ((message: string) => void) | undefined
+}
+
 const CATALOG_EXTENSIONS = ['.xcstrings', '.strings', '.stringsdict']
 
 /** Whether a path has a catalog's extension. Nothing else is ever scanned. */
@@ -41,7 +49,11 @@ export function isCatalogPath(path: string): boolean {
  * files to look at, because a translation that is missing is missing whether or
  * not this change is what dropped it.
  */
-export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult {
+export function scan(
+  source: RevisionFiles,
+  config: ResolvedConfig,
+  options: ScanOptions = {},
+): ScanResult {
   const { includes, excludes } = createPathFilter(config)
   const matched: string[] = []
   const ignoredLegacy: string[] = []
@@ -117,6 +129,7 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
   const tables = assembleLegacyCatalogs(legacy, {
     ...sources,
     onError: (error) => errors.push(error),
+    onWarning: options.onWarning,
   })
   const keptLegacy = matched.filter((path) => !path.endsWith('.xcstrings'))
   catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, keptLegacy, sources))
@@ -150,6 +163,12 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
  * German's `.strings`, is excluded whole, or each flat key would read as
  * missing in German.
  *
+ * A kind is cut from a language only when none of its files of that kind is
+ * kept. Two folders can spell one language, and ignoring `English.lproj`
+ * beside an `en.lproj` that has the same table cuts nothing from English --
+ * read as a cut, it set the source apart from every translation and
+ * excluded them all.
+ *
  * The ignored files are never read, so ignoring a broken one still works.
  */
 function withIgnoredLanguages(
@@ -174,10 +193,13 @@ function withIgnoredLanguages(
   for (const path of ignored) note(path, 'ignored')
   for (const path of kept) note(path, 'kept')
 
+  const cutFrom = (language: { ignored: Set<string>; kept: Set<string> }): Set<string> =>
+    new Set([...language.ignored].filter((kind) => !language.kept.has(kind)))
+
   const result: Catalog[] = []
   for (const table of tables) {
     const files = byTable.get(table.path)
-    if (![...(files?.values() ?? [])].some((language) => language.ignored.size > 0)) {
+    if (![...(files?.values() ?? [])].some((language) => cutFrom(language).size > 0)) {
       result.push(table)
       continue
     }
@@ -186,12 +208,12 @@ function withIgnoredLanguages(
     // Every file of the source ignored: nothing left to compare against. A
     // source with no file in the table at all had nothing of it cut.
     if (source && source.kept.size === 0) continue
-    const sourceCut = source?.ignored ?? new Set<string>()
+    const sourceCut = source ? cutFrom(source) : new Set<string>()
 
     const cutLikeTheSource = (cut: Set<string>): boolean =>
       cut.size === sourceCut.size && [...cut].every((kind) => sourceCut.has(kind))
     const excluded = [...(files?.entries() ?? [])]
-      .filter(([, language]) => !cutLikeTheSource(language.ignored))
+      .filter(([, language]) => !cutLikeTheSource(cutFrom(language)))
       .map(([language]) => language)
       .sort()
     result.push(excluded.length > 0 ? { ...table, excludedLanguages: excluded } : table)
@@ -204,11 +226,13 @@ function describeError(error: unknown): string {
   return typeof code === 'string' ? code : error instanceof Error ? error.message : String(error)
 }
 
-/** Scan the checkout on disk. */
+/** Scan the checkout on disk. Warnings go to `onNotice` when there is no `onWarning`. */
 export function scanWorkingTree(
   cwd: string,
   config: ResolvedConfig,
-  options: RevisionOptions = {},
+  options: RevisionOptions & ScanOptions = {},
 ): ScanResult {
-  return scan(workingTreeFiles(cwd, config, options), config)
+  return scan(workingTreeFiles(cwd, config, options), config, {
+    onWarning: options.onWarning ?? options.onNotice,
+  })
 }
