@@ -1,8 +1,10 @@
-import { isAbsolute, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { isAbsolute, join, posix } from 'node:path'
 import { analyze, type AnalysisResult } from './core/analyze.js'
 import { compareIssues, unifiedLanguages, type Comparison } from './core/compare.js'
 import { ConfigError, createPathMatcher, loadConfig, type ResolvedConfig } from './core/config.js'
 import { belowThreshold, type ThresholdShortfall } from './core/coverage.js'
+import { legacyFileInfo } from './core/parse/strings.js'
 import { isCatalogPath, scan, scanWorkingTree } from './core/scan.js'
 import {
   BaseRefError,
@@ -11,7 +13,7 @@ import {
   sparseCheckoutExclusions,
   type BaseTarget,
 } from './core/revision.js'
-import { CatalogParseError, type Issue } from './core/types.js'
+import { CatalogParseError, type Catalog, type Issue } from './core/types.js'
 import type { ReportInput } from './report/model.js'
 
 /**
@@ -110,6 +112,7 @@ export function lint(options: LintOptions): LintResult {
   const comparison = baseline
     ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
         baseLabel: baseline.label,
+        renames: movedCatalogs(baseline, head.catalogs, options),
       })
     : undefined
 
@@ -161,6 +164,109 @@ function unreadableOnBase(
             'the change that repairs it with mode: full.',
         ),
     )
+}
+
+/**
+ * Where each catalog this change moved is now: base path -> head path.
+ *
+ * Moving a catalog, or a `Resources` tree of `.lproj` folders, into a package
+ * changes no translation, but every issue in it changed path -- so ratchet
+ * blocked a zero-line move on the file's whole backlog, and the comment listed
+ * the same keys as new and as fixed. Git's own rename detection decides what
+ * moved; the content still has to be the same catalog, which a path alone
+ * cannot tell.
+ *
+ * Only a clean move counts: the old path is gone at head, the new one did not
+ * exist at the base, and nothing else moved onto it. A copy, a split or a
+ * merge of two catalogs is compared path by path as before, which errs
+ * towards calling an issue new. If git cannot say, nothing is mapped.
+ */
+function movedCatalogs(
+  baseline: Baseline,
+  headCatalogs: Catalog[],
+  options: LintOptions,
+): Map<string, string> {
+  const before = new Set(baseline.scan.catalogs.map((catalog) => catalog.path))
+  const after = new Set(headCatalogs.map((catalog) => catalog.path))
+  const moved = new Map<string, string>()
+  // Nothing left the base's paths, so nothing can have moved: skip the diff.
+  if ([...before].every((path) => after.has(path))) return moved
+
+  let output: string
+  try {
+    output = execFileSync(
+      'git',
+      [
+        'diff',
+        '--name-status',
+        '-z',
+        '--find-renames',
+        '--diff-filter=R',
+        // Paths relative to `cwd`, as both scans list them.
+        '--relative',
+        '--no-color',
+        baseline.label,
+        '--',
+        '*.xcstrings',
+        '*.strings',
+        '*.stringsdict',
+      ],
+      {
+        cwd: options.cwd,
+        encoding: 'utf8',
+        maxBuffer: Infinity,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+  } catch (error) {
+    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim()
+    const why = stderr ? ` (${stderr.split('\n').pop()})` : ''
+    options.onNotice?.(
+      `could not tell which catalogs this change moved${why} -- ` +
+        'the issues of a moved catalog are reported as new',
+    )
+    return moved
+  }
+
+  // `R<score> NUL <old> NUL <new> NUL`, per rename.
+  const proposed = new Map<string, string | null>()
+  const fields = output.split('\0')
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const move = catalogMove(fields[i + 1] ?? '', fields[i + 2] ?? '')
+    if (!move) continue
+    // Every file of a legacy table has to go to the same place, or the table
+    // was split rather than moved.
+    const known = proposed.get(move.from)
+    proposed.set(move.from, known === undefined || known === move.to ? move.to : null)
+  }
+
+  const destinations = new Map<string, number>()
+  for (const to of proposed.values()) {
+    if (to !== null) destinations.set(to, (destinations.get(to) ?? 0) + 1)
+  }
+  for (const [from, to] of proposed) {
+    if (to === null || destinations.get(to) !== 1) continue
+    if (!before.has(from) || after.has(from) || before.has(to) || !after.has(to)) continue
+    moved.set(from, to)
+  }
+  return moved
+}
+
+/**
+ * The catalog a renamed file belongs to, before and after. A legacy file is
+ * part of a table whose path is synthetic -- the directory above its `.lproj`
+ * -- so moving the file moves the table. Null `to` for a legacy file that also
+ * changed language: that is not the same table somewhere else.
+ */
+function catalogMove(from: string, to: string): { from: string; to: string | null } | undefined {
+  if (from.endsWith('.xcstrings')) return to.endsWith('.xcstrings') ? { from, to } : undefined
+  const old = legacyFileInfo(from)
+  const now = legacyFileInfo(to)
+  if (!old || !now) return undefined
+  return {
+    from: posix.join(old.baseDir, `${old.table}.strings`),
+    to: old.language === now.language ? posix.join(now.baseDir, `${now.table}.strings`) : null,
+  }
 }
 
 /**

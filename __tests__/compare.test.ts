@@ -156,6 +156,22 @@ describe('what counts as new', () => {
     )
   })
 
+  it('matches a moved catalog under its new path', () => {
+    const sides = { base: { done: { en: 'D', de: 'De' }, gap: { en: 'G', de: null } } }
+    const base = analyze([parseXcstrings('App/L.xcstrings', catalog(sides.base))], config)
+    const head = analyze([parseXcstrings('Core/L.xcstrings', catalog(sides.base))], config)
+
+    const unmapped = compareIssues(head, base, { baseLabel: 'origin/main' })
+    expect(unmapped.newIssues.map((i) => i.catalog)).toEqual(['Core/L.xcstrings'])
+    expect(unmapped.fixed.map((i) => i.catalog)).toEqual(['App/L.xcstrings'])
+
+    const renames = new Map([['App/L.xcstrings', 'Core/L.xcstrings']])
+    const mapped = compareIssues(head, base, { baseLabel: 'origin/main', renames })
+    expect(mapped.newIssues).toEqual([])
+    expect(mapped.preExisting.map((i) => [i.catalog, i.key])).toEqual([['Core/L.xcstrings', 'gap']])
+    expect(mapped.fixed).toEqual([])
+  })
+
   it('assesses head against every language the base had', () => {
     // Deleting the last German string must not make German vanish from head's
     // discovered set and read as "everything fixed".

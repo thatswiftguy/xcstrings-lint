@@ -30,11 +30,14 @@ import type { Issue, IssueClass, ReportedSeverity } from './types.js'
  * a rule's `fingerprint` tells apart two issues on the same pair -- a crash in
  * `plural.other` is not the width warning already on `plural.one`. Never the
  * message or the location: both carry line numbers, and Xcode reflows the file.
+ *
+ * `catalog` stands in for the issue's own path when a base issue is matched
+ * against a catalog this change moved.
  */
-export function issueIdentity(issue: Issue): string {
+export function issueIdentity(issue: Issue, catalog: string = issue.catalog): string {
   // JSON-encoded so no separator can collide with a path, key or language.
   return JSON.stringify([
-    issue.catalog,
+    catalog,
     issue.key,
     issue.language ?? null,
     identityGroup(issue.class),
@@ -71,6 +74,12 @@ export interface Comparison {
 
 export interface CompareOptions {
   baseLabel: string
+  /**
+   * Base catalog path -> head catalog path, for the catalogs this change
+   * moved. A moved catalog is the same catalog: without this, its whole
+   * backlog read as new under the new path and as fixed under the old one.
+   */
+  renames?: ReadonlyMap<string, string>
 }
 
 /**
@@ -93,7 +102,7 @@ export function compareIssues(
 ): Comparison {
   const unmatched = new Map<string, Issue[]>()
   for (const issue of base.issues) {
-    const identity = issueIdentity(issue)
+    const identity = issueIdentity(issue, options.renames?.get(issue.catalog))
     const pool = unmatched.get(identity)
     if (pool) pool.push(issue)
     else unmatched.set(identity, [issue])

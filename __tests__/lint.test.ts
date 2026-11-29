@@ -5,7 +5,15 @@ import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { ConfigError } from '../src/core/config.js'
 import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
-import { branchRepo, git as gitIn, withTempDir } from './git-fixture.js'
+import {
+  branchRepo,
+  commit,
+  git as gitIn,
+  initRepo,
+  withTempDir,
+  writeFiles,
+  type Files,
+} from './git-fixture.js'
 import { fixturePath } from './helpers.js'
 
 /**
@@ -590,5 +598,184 @@ describe('a base with a catalog that cannot be read', () => {
       expect(result.parseErrors[0]!.line).toBe(2)
       expect(exitCodeFor(result)).toBe(2)
     })
+  })
+})
+
+describe('a change that moves a catalog', () => {
+  const backlog = catalog({
+    ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK (de)') } },
+    old_a: { localizations: { en: unit('translated', 'A') } },
+    old_b: { localizations: { en: unit('translated', 'B') } },
+  })
+  const where = (issues: Array<{ catalog: string; key: string }>) =>
+    issues.map((i) => `${i.catalog}:${i.key}`).sort()
+
+  /** `base` on main, then `change` run on a feature branch and committed. */
+  function moved(base: Files, change: (dir: string) => void, body: (dir: string) => void): void {
+    withTempDir((dir) => {
+      initRepo(dir)
+      commit(dir, base, 'base')
+      gitIn(dir, 'checkout', '--quiet', '-b', 'feature')
+      change(dir)
+      commit(dir, {}, 'move')
+      body(dir)
+    })
+  }
+  const mv = (dir: string, from: string, to: string) => {
+    mkdirSync(join(dir, to, '..'), { recursive: true })
+    gitIn(dir, 'mv', from, to)
+  }
+
+  it('keeps the backlog of a catalog moved into a package pre-existing', () => {
+    const to = 'Packages/Core/Sources/Core/Resources/Localizable.xcstrings'
+    moved(
+      { 'App/Localizable.xcstrings': backlog },
+      (dir) => mv(dir, 'App/Localizable.xcstrings', to),
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(result.report.newIssues).toEqual([])
+        expect(result.report.fixed).toEqual([])
+        expect(where(result.report.preExisting)).toEqual([`${to}:old_a`, `${to}:old_b`])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+
+  it('follows a move inside the directory being checked', () => {
+    moved(
+      { 'ios/App/Localizable.xcstrings': backlog },
+      (dir) => mv(dir, 'ios/App/Localizable.xcstrings', 'ios/Core/Localizable.xcstrings'),
+      (dir) => {
+        const result = run(join(dir, 'ios'), { baseRef: 'main', mode: 'ratchet' })
+        expect(result.report.newIssues).toEqual([])
+        expect(where(result.report.preExisting)).toEqual([
+          'Core/Localizable.xcstrings:old_a',
+          'Core/Localizable.xcstrings:old_b',
+        ])
+      },
+    )
+  })
+
+  it('follows a catalog that was renamed', () => {
+    moved(
+      { 'App/Localizable.xcstrings': backlog },
+      (dir) => mv(dir, 'App/Localizable.xcstrings', 'App/Main.xcstrings'),
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(result.report.newIssues).toEqual([])
+        expect(result.report.fixed).toEqual([])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+
+  it('still blocks on a gap the move brought with it', () => {
+    const to = 'Core/Localizable.xcstrings'
+    moved(
+      { 'App/Localizable.xcstrings': backlog },
+      (dir) => {
+        mv(dir, 'App/Localizable.xcstrings', to)
+        const strings = JSON.parse(backlog).strings
+        writeFiles(dir, {
+          [to]: catalog({ ...strings, fresh: { localizations: { en: unit('translated', 'F') } } }),
+        })
+      },
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(where(result.report.newIssues)).toEqual([`${to}:fresh`])
+        expect(result.report.fixed).toEqual([])
+        expect(exitCodeFor(result)).toBe(1)
+      },
+    )
+  })
+
+  const table = (language: string, keys: string[]) =>
+    keys.map((key) => `"${key}" = "${key} (${language})";\n`).join('')
+  const legacy = (dir: string): Files => ({
+    [`${dir}/en.lproj/Localizable.strings`]: table('en', ['hello', 'bye']),
+    [`${dir}/fr.lproj/Localizable.strings`]: table('fr', ['hello']),
+    [`${dir}/de.lproj/Localizable.strings`]: table('de', ['hello', 'bye']),
+  })
+
+  it('follows a legacy .lproj tree moved into a package', () => {
+    const to = 'Packages/Core/Sources/Core/Resources'
+    moved(
+      legacy('App/Resources'),
+      (dir) => mv(dir, 'App/Resources', to),
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(result.report.newIssues).toEqual([])
+        expect(result.report.fixed).toEqual([])
+        expect(where(result.report.preExisting)).toEqual([`${to}/Localizable.strings:bye`])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+
+  it('does not treat one language moved out of a table as the table moving', () => {
+    moved(
+      legacy('App/Resources'),
+      (dir) => mv(dir, 'App/Resources/fr.lproj', 'Lib/Resources/fr.lproj'),
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        // French left the table, so every French string in it is missing now.
+        expect(where(result.report.newIssues)).toContain('App/Resources/Localizable.strings:hello')
+        expect(exitCodeFor(result)).toBe(1)
+      },
+    )
+  })
+
+  it('does not treat two tables moved onto one as either of them', () => {
+    moved(
+      {
+        'App/Resources/en.lproj/Localizable.strings': table('en', ['hello', 'bye']),
+        'Lib/Resources/fr.lproj/Localizable.strings': table('fr', ['hello']),
+      },
+      (dir) => {
+        mv(dir, 'App/Resources/en.lproj', 'Core/Resources/en.lproj')
+        mv(dir, 'Lib/Resources/fr.lproj', 'Core/Resources/fr.lproj')
+      },
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(where(result.report.newIssues)).toEqual(['Core/Resources/Localizable.strings:bye'])
+      },
+    )
+  })
+
+  it('counts the issues of a copy as new, and keeps the original pre-existing', () => {
+    moved(
+      { 'App/Localizable.xcstrings': backlog },
+      (dir) => writeFiles(dir, { 'Core/Localizable.xcstrings': backlog }),
+      (dir) => {
+        const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+        expect(where(result.report.newIssues)).toEqual([
+          'Core/Localizable.xcstrings:old_a',
+          'Core/Localizable.xcstrings:old_b',
+        ])
+        expect(where(result.report.preExisting)).toEqual([
+          'App/Localizable.xcstrings:old_a',
+          'App/Localizable.xcstrings:old_b',
+        ])
+      },
+    )
+  })
+
+  it('says so, and compares path by path, when git cannot tell what moved', () => {
+    moved(
+      { 'App/Localizable.xcstrings': backlog },
+      (dir) => mv(dir, 'App/Localizable.xcstrings', 'Core/Localizable.xcstrings'),
+      (dir) => {
+        // An index git cannot read: the diff fails, the base is still readable.
+        writeFileSync(join(dir, '.git', 'index'), 'not an index')
+        const notices: string[] = []
+        const result = run(dir, { baseRef: 'main', onNotice: (m) => notices.push(m) })
+        expect(result.report.comparedToBase).toBe(true)
+        expect(where(result.report.newIssues)).toEqual([
+          'Core/Localizable.xcstrings:old_a',
+          'Core/Localizable.xcstrings:old_b',
+        ])
+        expect(notices.join('\n')).toMatch(/could not tell which catalogs this change moved/)
+      },
+    )
   })
 })
