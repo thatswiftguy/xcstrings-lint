@@ -1085,6 +1085,38 @@ describe('a change that moves a catalog', () => {
       )
     })
 
+    it('still stops it when git pairs the rewritten file as a deletion and an addition', () => {
+      // Regression: only a file git paired as renamed kept its base error.
+      // Rewritten enough -- here every value -- git reports D + A for it
+      // while en still pairs R100, so the table is followed and German read
+      // as all missing on the base: the dropped k19 passed as pre-existing.
+      moved(
+        base,
+        (dir) => {
+          mv(dir, 'App/en.lproj', 'Pkg/en.lproj')
+          gitIn(dir, 'rm', '--quiet', 'App/de.lproj/L.strings')
+          const rewritten = keys
+            .slice(0, 19)
+            .map((key) => `"${key}" = "Ganz anderer Text für ${key}";\n`)
+            .join('')
+          writeFiles(dir, { 'Pkg/de.lproj/L.strings': rewritten })
+        },
+        (dir) => {
+          const status = gitIn(dir, 'diff', '--name-status', '--find-renames', 'main')
+          expect(status).toMatch(/^D\tApp\/de\.lproj\/L\.strings$/m)
+          expect(status).toMatch(/^A\tPkg\/de\.lproj\/L\.strings$/m)
+          const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+          expect(exitCodeFor(result)).toBe(2)
+          expect(result.parseErrors.map((e) => [e.name, e.file])).toEqual([
+            ['BaseCatalogParseError', 'Pkg/de.lproj/L.strings'],
+          ])
+          expect(result.parseErrors[0]!.message).toMatch(/ as App\/de\.lproj\/L\.strings, /)
+          const full = run(dir, { baseRef: 'main' })
+          expect(full.report.blocking.map((i) => [i.key, i.language])).toEqual([['k19', 'de']])
+        },
+      )
+    })
+
     it('passes a move that deletes that file, as a deletion in place passes', () => {
       moved(
         base,

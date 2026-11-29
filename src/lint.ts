@@ -281,20 +281,41 @@ function unreadableOnBase(
 }
 
 /**
- * Where head has a base file that git says this change moved, when the
- * catalog it belongs to is one `movedCatalogs` followed. Undefined otherwise:
- * a file moved out of its table is compared path by path, which errs towards
- * calling an issue new.
+ * Where head has a base file this change moved with its table: the catalog
+ * it belongs to is one `movedCatalogs` followed. Undefined otherwise: a file
+ * moved out of its table is compared path by path, which errs towards
+ * calling an issue new, and a table that no longer has its language at head
+ * has nothing to mask.
+ *
+ * Git's pairing of the file first. But git pairs a file the change rewrote
+ * as a deletion and an addition, while the rest of its table still pairs as
+ * moved -- re-encoding a broken UTF-16 file as UTF-8 does it -- so the moved
+ * table's file for the same language and kind stands in for it.
  */
 function movedWithTable(
   file: string,
   atHead: Set<string>,
   moves: Moves | undefined,
 ): string | undefined {
-  const to = moves?.files.get(file)
-  if (to === undefined || !atHead.has(to)) return undefined
-  const move = catalogMove(file, to)
-  return move?.to && moves?.catalogs.get(move.from) === move.to ? to : undefined
+  if (!moves) return undefined
+  const to = moves.files.get(file)
+  if (to !== undefined && atHead.has(to)) {
+    const move = catalogMove(file, to)
+    if (move?.to && moves.catalogs.get(move.from) === move.to) return to
+  }
+  const old = legacyFileInfo(file)
+  if (!old) return undefined
+  const table = moves.catalogs.get(posix.join(old.baseDir, `${old.table}.strings`))
+  if (table === undefined) return undefined
+  return [...atHead].find((path) => {
+    const now = legacyFileInfo(path)
+    return (
+      now !== undefined &&
+      posix.join(now.baseDir, `${now.table}.strings`) === table &&
+      now.language === old.language &&
+      now.extension === old.extension
+    )
+  })
 }
 
 /** What a change moved, from base path to head path. */
