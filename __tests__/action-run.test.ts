@@ -664,6 +664,29 @@ describe('annotations', () => {
   })
 })
 
+describe('a matched file the scan does not check', () => {
+  it('is annotated, without calling anything about the comparison into question', async () => {
+    // Regression: the scan's warning reached only lint()'s onNotice, so the
+    // step said nothing about an English.lproj it skipped.
+    const files = {
+      'App/English.lproj/L.strings': '"hello" = "Hello";\n',
+      'App/en.lproj/L.strings': '"hello" = "Hello";\n',
+      'App/de.lproj/L.strings': '"hello" = "Hallo";\n',
+    }
+    await withRepo(files, files, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+      expect(await runAction(rt)).toBe(0)
+      expect(seen.warnings.map((w) => w.message)).toEqual([
+        expect.stringMatching(/^App\/English\.lproj\/L\.strings is not checked: /),
+      ])
+      for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+        expect(surface).not.toContain('Approximate comparison')
+        expect(surface).not.toContain('is not checked')
+      }
+    })
+  })
+})
+
 describe('a threshold in ratchet mode', () => {
   const strings = catalog({
     ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },

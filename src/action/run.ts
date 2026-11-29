@@ -59,7 +59,10 @@ export interface ActionRuntime {
 
 /** What the run hands `lint()` to hear from it. */
 export interface LintHooks {
-  /** `lint()`'s `onWarning`: an approximate base comparison, or an unapplied threshold. */
+  /**
+   * `lint()`'s `onWarning`: an approximate base comparison, an unapplied
+   * threshold, or a matched file that is not checked.
+   */
   onWarning(message: string, topic: WarningTopic): void
 }
 

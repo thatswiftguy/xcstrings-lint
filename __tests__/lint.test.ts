@@ -92,6 +92,38 @@ describe('exit codes', () => {
   })
 })
 
+describe('a matched file the scan does not check', () => {
+  it('is a warning about the scan, not a line in the log', () => {
+    // Regression: the scan said it only through onNotice, which the action
+    // writes to the log, so English.lproj beside en.lproj went unchecked with
+    // nothing on the pull request to say so.
+    project(
+      {
+        'App/English.lproj/L.strings': '"hello" = "Hello";\n',
+        'App/en.lproj/L.strings': '"hello" = "Hello";\n',
+        'App/de.lproj/L.strings': '"hello" = "Hallo";\n',
+      },
+      (dir) => {
+        const warnings: [string, string][] = []
+        const notices: string[] = []
+        const result = run(dir, {
+          onWarning: (message, topic) => warnings.push([message, topic]),
+          onNotice: (message) => notices.push(message),
+        })
+        expect(result.parseErrors).toEqual([])
+        expect(warnings).toEqual([
+          [
+            'App/English.lproj/L.strings is not checked: App/en.lproj/L.strings is the same table ' +
+              'in the same language (en), and an app reads only one of them',
+            'scan',
+          ],
+        ])
+        expect(notices.join('\n')).not.toContain('is not checked')
+      },
+    )
+  })
+})
+
 describe('the whole repository is the scope', () => {
   it('checks every catalog it finds, not a diff', () => {
     const result = run(BROKEN)

@@ -28,10 +28,11 @@ export type Mode = 'full' | 'ratchet'
 /**
  * What a warning from `lint()` is about. A `comparison` warning qualifies the
  * new/pre-existing split, so a report says it beside that split; a
- * `threshold` one does not, and saying it there called an exact comparison
- * approximate.
+ * `threshold` or `scan` one does not, and saying it there called an exact
+ * comparison approximate. `scan` is a file in the working tree that is not
+ * checked, though it matched.
  */
-export type WarningTopic = 'comparison' | 'threshold'
+export type WarningTopic = 'comparison' | 'threshold' | 'scan'
 
 export interface LintOptions {
   cwd: string
@@ -60,8 +61,9 @@ export interface LintOptions {
   onNotice?: ((message: string) => void) | undefined
   /**
    * For something the reader should see, not just find in the log: a base
-   * comparison that is only approximate, or a threshold the mode does not
-   * apply. `topic` says which. Falls back to `onNotice`.
+   * comparison that is only approximate, a threshold the mode does not
+   * apply, or a matched file the scan does not check. `topic` says which.
+   * Falls back to `onNotice`.
    */
   onWarning?: ((message: string, topic: WarningTopic) => void) | undefined
   /** Injected for tests; defaults to loading from disk. */
@@ -99,7 +101,13 @@ export function lint(options: LintOptions): LintResult {
   const mode = options.mode ?? 'full'
   const threshold = options.threshold ?? 100
 
-  const head = scanWorkingTree(options.cwd, config, { onNotice: options.onNotice })
+  const head = scanWorkingTree(options.cwd, config, {
+    onNotice: options.onNotice,
+    // A file left out -- English.lproj behind en.lproj, say -- is one its
+    // author thinks is checked, so it is a warning, not a line in the log.
+    // The base's scan stays silent: this change did not put the file there.
+    onWarning: (message) => warnAbout(options)(message, 'scan'),
+  })
 
   // Finding nothing is a configuration error, not a pass. A linter that reports
   // "every language is fully translated" because its globs match no files is
