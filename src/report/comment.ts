@@ -154,7 +154,6 @@ function headline(input: ReportInput): string {
   }
 
   const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size
-  const languages = new Set(input.blocking.map((issue) => issue.language).filter(Boolean)).size
   const noun = input.mode === 'ratchet' ? 'new issue' : 'issue'
   const against =
     input.mode === 'ratchet'
@@ -162,9 +161,7 @@ function headline(input: ReportInput): string {
       : input.comparedToBase
         ? ` (${blockingSplit(input).introduced.length} new vs ${base})`
         : ''
-  // A duplicate or stale key belongs to no language; "across 0 languages" is
-  // not a fact anyone needs.
-  const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''
+  const where = languagesAffected(input)
 
   const issues = `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
 
@@ -172,6 +169,30 @@ function headline(input: ReportInput): string {
   if (residual.length === 0) return issues
   const fixing = input.blocking.length === 1 ? 'it' : 'them'
   return `${issues} Fixing ${fixing} still leaves ${belowThresholdSentence(residual, input.threshold)}.`
+}
+
+/**
+ * ` across 2 languages`, ` across 1 language and the source language`, or
+ * ` in the source language`.
+ *
+ * A language that is not a target is a source language: an empty English
+ * string is not one more language waiting on a translator, and counting it
+ * made "across 2 languages" of a project with one. A duplicate or stale key
+ * belongs to no language at all; "across 0 languages" is not a fact anyone
+ * needs, so nothing is said.
+ */
+function languagesAffected(input: ReportInput): string {
+  const targets = new Set(input.result.languages)
+  const affected = new Set<string>()
+  for (const issue of input.blocking) if (issue.language) affected.add(issue.language)
+  const translated = [...affected].filter((language) => targets.has(language)).length
+  const sources = affected.size - translated
+
+  const source =
+    sources === 0 ? '' : sources === 1 ? 'the source language' : `${sources} source languages`
+  if (translated === 0) return source ? ` in ${source}` : ''
+  const across = ` across ${pluralise(translated, 'language')}`
+  return source ? `${across} and ${source}` : across
 }
 
 function belowThresholdSentence(shortfalls: ThresholdShortfall[], threshold: number): string {

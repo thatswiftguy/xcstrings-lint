@@ -319,6 +319,10 @@ export interface LanguageGroup {
  * eight near-identical rows is eight times the reading for the same fact. One
  * row saying `de, es, fr, it, ja, ko, pt-BR, zh-Hans -- 3 missing` is the
  * finding; the per-language split only matters when it actually differs.
+ *
+ * `languages` are the targets. A source language gets rows of its own, never
+ * a share of a target's: an empty English string is fixed in the source, not
+ * by a translator, and `de, en` read as two languages being translated.
  */
 export function groupLanguagesByIssues(languages: string[], issues: Issue[]): LanguageGroup[] {
   const empty = (): Record<IssueClass, number> =>
@@ -340,9 +344,10 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
     counts[issue.class]++
   }
 
+  const targets = new Set(languages)
   const grouped = new Map<string, LanguageGroup>()
   for (const [language, counts] of perLanguage) {
-    const key = JSON.stringify(counts)
+    const key = JSON.stringify([targets.has(language), counts])
     const existing = grouped.get(key)
     if (existing) existing.languages.push(language)
     else {
@@ -359,21 +364,36 @@ export function groupLanguagesByIssues(languages: string[], issues: Issue[]): La
     .sort((a, b) => b.total - a.total || (a.languages[0] ?? '').localeCompare(b.languages[0] ?? ''))
 }
 
-/** `de, fr, ja`, or `all 12 languages` when the group covers every one. */
+/**
+ * `de, fr, ja`, or `all 12 languages` when the cell covers every target.
+ *
+ * Any other language is a source language -- an empty English string, an
+ * English plural with a broken specifier -- and is named after the targets
+ * and marked as the source. Counted among them, `de, en` in a de/fr project
+ * read as "all 2 languages" with fr fully translated.
+ */
 export function renderLanguageCell(
   languages: string[],
-  totalLanguages: number,
+  targets: readonly string[],
   max = MAX_LANGUAGES_PER_CELL,
 ): string {
   if (languages.length === 0) return '—'
-  if (totalLanguages > 1 && languages.length === totalLanguages) {
-    return `all ${totalLanguages} languages`
+  const isTarget = new Set(targets)
+  const unique = [...new Set(languages)]
+  const translated = unique.filter((language) => isTarget.has(language))
+  const sources = unique
+    .filter((language) => !isTarget.has(language))
+    .map((language) => `${code(language)} (source)`)
+
+  let named: string
+  if (targets.length > 1 && translated.length === targets.length) {
+    named = `all ${targets.length} languages`
+  } else if (translated.length > max) {
+    named = `${translated.slice(0, max).map(code).join(', ')} +${translated.length - max} more`
+  } else {
+    named = translated.map(code).join(', ')
   }
-  if (languages.length > max) {
-    const shown = languages.slice(0, max).map(code).join(', ')
-    return `${shown} +${languages.length - max} more`
-  }
-  return languages.map(code).join(', ')
+  return [named, ...sources].filter(Boolean).join(', ')
 }
 
 /**
@@ -390,12 +410,9 @@ export function renderLanguageTable(languages: string[], issues: Issue[]): strin
   const classes = ALL_ISSUE_CLASSES.filter((c) => groups.some((g) => g.counts[c] > 0))
   if (classes.length === 0) return ''
 
-  // "all N languages" means every row the table could have, source languages
-  // included -- otherwise `de, en` in a de/fr project reads as "all 2".
-  const everyLanguage = new Set([...languages, ...groups.flatMap((g) => g.languages)]).size
   const headers = ['Languages', ...classes.map((c) => CLASS_COLUMNS[c]), 'Total']
   const rows = groups.map((group) => [
-    renderLanguageCell(group.languages, everyLanguage),
+    renderLanguageCell(group.languages, languages),
     ...classes.map((c) => (group.counts[c] === 0 ? '—' : String(group.counts[c]))),
     group.total === 0 ? '✓ clean' : `**${group.total}**`,
   ])
@@ -581,7 +598,7 @@ function renderKeyTable(
   const body = shown.map((row) => [
     ...(options.showCatalog ? [code(row.catalog)] : []),
     code(row.key),
-    renderLanguageCell(row.languages.sort(), languages.length, options.maxLanguages),
+    renderLanguageCell(row.languages.sort(), languages, options.maxLanguages),
     ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
   ])
 

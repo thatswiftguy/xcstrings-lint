@@ -331,6 +331,17 @@ describe('grouping languages', () => {
     expect(clean.languages).toEqual(['fr', 'ja'])
   })
 
+  it('keeps a source language off the rows of the target languages', () => {
+    // An empty English string counts the same as an empty German one, but en is
+    // not one of the languages being translated: merged, the row read as two
+    // target languages with a gap.
+    const groups = groupLanguagesByIssues(
+      ['de', 'fr'],
+      [issue({ language: 'en', class: 'empty' }), issue({ language: 'de', class: 'empty' })],
+    )
+    expect(groups.filter((g) => g.total > 0).map((g) => g.languages)).toEqual([['de'], ['en']])
+  })
+
   it('sorts the worst-affected group first', () => {
     const groups = groupLanguagesByIssues(
       ['de', 'fr'],
@@ -342,20 +353,29 @@ describe('grouping languages', () => {
 
 describe('language cells', () => {
   it('collapses a full sweep to "all N languages"', () => {
-    expect(renderLanguageCell(['de', 'fr', 'ja'], 3)).toBe('all 3 languages')
+    expect(renderLanguageCell(['de', 'fr', 'ja'], ['de', 'fr', 'ja'])).toBe('all 3 languages')
   })
 
   it('lists them when only some are affected', () => {
-    expect(renderLanguageCell(['de', 'fr'], 3)).toBe('`de`, `fr`')
+    expect(renderLanguageCell(['de', 'fr'], ['de', 'fr', 'ja'])).toBe('`de`, `fr`')
   })
 
   it('truncates a very long list rather than filling the cell', () => {
     const many = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']
-    expect(renderLanguageCell(many, 20)).toBe('`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h` +2 more')
+    const targets = [...many, ...'klmnopqrst']
+    expect(renderLanguageCell(many, targets)).toBe('`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h` +2 more')
   })
 
   it('does not say "all 1 languages" for a single-language project', () => {
-    expect(renderLanguageCell(['de'], 1)).toBe('`de`')
+    expect(renderLanguageCell(['de'], ['de'])).toBe('`de`')
+  })
+
+  it('does not count the source language towards "all" of the targets', () => {
+    // Regression: an empty English string and an empty German one on the same
+    // key made two languages in a de/fr project, and the cell said "all 2".
+    expect(renderLanguageCell(['de', 'en'], ['de', 'fr'])).toBe('`de`, `en` (source)')
+    expect(renderLanguageCell(['de', 'en', 'fr'], ['de', 'fr'])).toBe('all 2 languages, `en` (source)')
+    expect(renderLanguageCell(['en'], ['de', 'fr'])).toBe('`en` (source)')
   })
 })
 
@@ -410,8 +430,18 @@ describe('the summary table', () => {
         issue({ language: 'fr' }),
       ],
     )
-    expect(rendered).toContain('| `de`, `en` |')
+    expect(rendered).toContain('| `de` | — | 1 | **1** |')
+    expect(rendered).toContain('| `en` (source) | — | 1 | **1** |')
     expect(rendered).not.toContain('all 2 languages')
+  })
+
+  it('still says "all" when every target has the same gap as the source', () => {
+    const rendered = renderLanguageTable(
+      ['de', 'fr'],
+      ['de', 'en', 'fr'].map((language) => issue({ language, class: 'empty' })),
+    )
+    expect(rendered).toContain('| all 2 languages | 1 | **1** |')
+    expect(rendered).toContain('| `en` (source) | 1 | **1** |')
   })
 
   it('accounts for issues that belong to no language under the table', () => {
@@ -787,10 +817,63 @@ describe('sticky comment', () => {
     )
 
     const body = renderComment(input)
-    expect(body).toContain(`**${input.blocking.length} issues** — 2 keys across 2 languages.`)
+    expect(body).toContain(
+      `**${input.blocking.length} issues** — 2 keys across 1 language and the source language.`,
+    )
     const totals = [...body.matchAll(/\| \*\*(\d+)\*\* \|/g)].map((m) => Number(m[1]))
     expect(totals.reduce((a, b) => a + b, 0)).toBe(input.blocking.length)
-    expect(body).toContain('| `en` |')
+    expect(body).toContain('| `en` (source) |')
+  })
+
+  describe('issues in the source language', () => {
+    // An empty English string on `a`, which de leaves empty too, and a German
+    // gap on `b`. de and fr are the languages being translated; en is not.
+    const input = () =>
+      reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          a: { extractionState: 'manual', localizations: { en: unit(''), de: unit(''), fr: unit('Aa') } },
+          b: { extractionState: 'manual', localizations: { en: unit('B'), fr: unit('Be') } },
+        }),
+      })
+
+    it('does not count the source as one more language with a gap', () => {
+      const report = input()
+      expect(report.result.languages).toEqual(['de', 'fr'])
+      expect(report.blocking.map((i) => `${i.class} ${i.key} ${i.language}`).sort()).toEqual([
+        'empty a de',
+        'empty a en',
+        'missing b de',
+      ])
+      // Regression: "2 keys across 2 languages", and the empty key "all 2
+      // languages" -- in a project where fr has every string.
+      const comment = renderComment(report)
+      expect(comment).toContain('**3 issues** — 2 keys across 1 language and the source language.')
+      for (const surface of [comment, renderSummary(report)]) {
+        expect(surface).not.toContain('all 2 languages')
+        expect(surface).toContain('| `a` | `de`, `en` (source) |')
+        expect(surface).toContain('| `de` | 1 | 1 | **2** |')
+        expect(surface).toContain('| `en` (source) | — | 1 | **1** |')
+      }
+    })
+
+    it('keeps the source out of the coverage table', () => {
+      const summary = renderSummary(input())
+      expect(summary).toContain('1 catalog across 2 languages.')
+      const coverage = summary.slice(summary.indexOf('### Coverage'))
+      expect(coverage).toContain('| `de` |')
+      expect(coverage).toContain('| `fr` |')
+      expect(coverage).not.toContain('`en`')
+    })
+
+    it('says where the issues are when only the source has them', () => {
+      const report = reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          a: { extractionState: 'manual', localizations: { en: unit(''), de: unit('Ah') } },
+        }),
+      })
+      expect(report.blocking.map((i) => i.language)).toEqual(['en'])
+      expect(renderComment(report)).toContain('**1 issue** — 1 key in the source language.')
+    })
   })
 
   it('never lets catalog text render as live Markdown', () => {
