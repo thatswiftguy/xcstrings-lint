@@ -174,7 +174,7 @@ describe('a pull request in a shallow clone', () => {
     })
 
   /** A depth-1 checkout of one commit, the way actions/checkout makes it. */
-  const checkout = (origin: Origin, commitId: string): string => {
+  const checkout = (origin: Pick<Origin, 'root' | 'origin'>, commitId: string): string => {
     const dir = join(origin.root, `checkout-${commitId.slice(0, 8)}`)
     initRepo(dir)
     git(dir, 'remote', 'add', 'origin', `file://${origin.origin}`)
@@ -225,6 +225,44 @@ describe('a pull request in a shallow clone', () => {
       expect(result.report.newIssues).toEqual([])
       expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Goodbye', 'de']])
       expect(warnings).toEqual([])
+    })
+  })
+
+  it('deepens the base branch too when it moved on further than the first slice reaches', () => {
+    // Regression: the deepening fetch named HEAD and a refspec for a base ref
+    // that was already up to date, so git asked only for HEAD's history. The
+    // base stayed 50 commits deep, no merge base turned up, and the run
+    // compared against main's tip -- blaming this pull request for the
+    // German that main gained after the fork.
+    withTempDir((root) => {
+      const source = join(root, 'source')
+      initRepo(source)
+      const strings = { Hello: both('Hello', 'Hallo'), Goodbye: enOnly('Goodbye') }
+      const fork = commit(source, { 'App/L.xcstrings': catalog(strings) })
+      git(source, 'checkout', '--quiet', '-b', 'feature')
+      const head = commit(source, {
+        'App/L.xcstrings': catalog({ ...strings, Welcome: both('Welcome', 'Willkommen') }),
+      })
+      git(source, 'checkout', '--quiet', 'main')
+      commit(source, { 'App/L.xcstrings': catalog({ ...strings, Goodbye: both('Goodbye', 'Tschüss') }) })
+      for (let i = 0; i < 60; i++) git(source, 'commit', '--quiet', '--allow-empty', '-m', `main ${i}`)
+      const tip = git(source, 'rev-parse', 'main')
+      const origin = join(root, 'origin.git')
+      git(root, 'clone', '--quiet', '--mirror', source, origin)
+
+      const dir = checkout({ root, origin }, head)
+      const warnings: string[] = []
+      const result = run(dir, {
+        mode: 'ratchet',
+        base: event(tip),
+        allowFetch: true,
+        onWarning: (message) => warnings.push(message),
+      })
+      expect(warnings).toEqual([])
+      expect(result.report.baseLabel).toBe(fork)
+      expect(result.report.newIssues).toEqual([])
+      expect(result.report.preExisting.map((i) => [i.key, i.language])).toEqual([['Goodbye', 'de']])
+      expect(exitCodeFor(result)).toBe(0)
     })
   })
 

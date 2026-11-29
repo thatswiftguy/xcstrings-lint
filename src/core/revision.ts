@@ -630,7 +630,7 @@ function resolveBranch(
   }
 
   let mergeBase = git(['merge-base', resolved, 'HEAD'], cwd)
-  if (!mergeBase && shallow && allowFetch) mergeBase = deepenToMergeBase(cwd, resolved, refspec)
+  if (!mergeBase && shallow && allowFetch) mergeBase = deepenToMergeBase(cwd, resolved)
   if (mergeBase) return { revision: mergeBase }
 
   // Comparing against the tip is still far better than nothing, but it is not
@@ -650,13 +650,25 @@ function isShallow(cwd: string): boolean {
 /**
  * Deepen a shallow clone a bounded step at a time until HEAD and the base
  * branch meet. Both sides: the merge base is as far back as the older fork.
+ *
+ * Each side is asked for by commit id, in a fetch of its own. A refspec for
+ * the base ref is no use: the ref is already up to date, so git leaves it out
+ * of the request and deepens only HEAD -- a base branch that had moved more
+ * than the first slice since the fork never reached it, and the run compared
+ * against its tip. Separate fetches, because one naming both commits was
+ * seen (git 2.54) to deepen the second by a single commit.
  */
-function deepenToMergeBase(cwd: string, base: string, refspec: string): string | undefined {
+function deepenToMergeBase(cwd: string, base: string): string | undefined {
   const head = git(['rev-parse', 'HEAD'], cwd)
-  if (!head) return undefined
+  const tip = git(['rev-parse', `${base}^{commit}`], cwd)
+  if (!head || !tip) return undefined
   for (const step of DEEPEN_STEPS) {
-    const fetched = git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', head, refspec], cwd)
-    if (fetched === undefined) return undefined
+    const deepen = (commit: string): boolean =>
+      git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', commit], cwd) !== undefined
+    // Both, even when the first fails: HEAD may be a commit only this clone
+    // has, and the base alone can still reach the fork.
+    const deepened = [deepen(head), deepen(tip)]
+    if (!deepened.includes(true)) return undefined
     const mergeBase = git(['merge-base', base, 'HEAD'], cwd)
     if (mergeBase) return mergeBase
     if (!isShallow(cwd)) return undefined
