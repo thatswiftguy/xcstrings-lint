@@ -1,5 +1,6 @@
+import { requiredPluralCategories } from './cldr-plurals.js'
 import { isFormatString } from './parse/format-specifiers.js'
-import { collectLeaves, leafPathLabel } from './parse/value-node.js'
+import { collectLeaves, findVariationGroups, leafPathLabel } from './parse/value-node.js'
 import {
   STATE_PRECEDENCE,
   type Catalog,
@@ -9,6 +10,8 @@ import {
   type SourceLocation,
   type StateIssueClass,
   type Substitution,
+  type ValueNode,
+  type VariationStep,
 } from './types.js'
 
 /**
@@ -142,14 +145,9 @@ function assessPair(
 
   const candidates: StateCandidate[] = []
 
-  // Every branch the source defines must exist in the target. A German string
-  // that covers `device.iphone` but not `device.ipad` is half-translated. The
-  // branches it does have are still read: with `missing` switched off, one
-  // of them marked new is what there is to report.
-  const present = new Set(direct.map((leaf) => leafPathLabel(leaf.path)))
-  const absent = sourceLeaves
-    .map((leaf) => leafPathLabel(leaf.path))
-    .filter((label) => label !== '' && !present.has(label))
+  // The branches it does have are still read: with `missing` switched off,
+  // one of them marked new is what there is to report.
+  const absent = absentBranches(sourceLeaves, direct, localization, language)
   if (absent.length > 0) {
     candidates.push({ class: 'missing', loc: localization.loc, detail: `missing ${absent.join(', ')}` })
   }
@@ -191,6 +189,55 @@ function assessPair(
     complete,
     leaves: all,
   }
+}
+
+/**
+ * The branches a translation lacks, by label.
+ *
+ * Every branch the source defines must exist in the target: a German string
+ * that covers `device.iphone` but not `device.ipad` is half-translated. Plural
+ * branches are the exception, because their names are grammar, and each
+ * language has its own. Japanese has only `other`, so the `one` an English
+ * source needs is no gap in it -- and Xcode writes a Japanese plural with
+ * `other` alone. Holding every language to the source's categories called
+ * that `missing` and counted it untranslated. So a plural branch is required
+ * when the target's language uses its category (CLDR), and for a language we
+ * have no data for, whenever the source has it. The categories a language
+ * needs beyond the source's are the plural-coverage check's to report.
+ *
+ * Two things hold whatever the language. A plural group needs `other`, which
+ * Foundation falls back to and shows "(null)" without. And a language whose
+ * only category is `other` may not vary by plural at all: its plain string
+ * is its `other` form.
+ */
+function absentBranches(
+  sourceLeaves: Leaf[],
+  targetLeaves: Leaf[],
+  target: ValueNode,
+  language: LanguageCode,
+): string[] {
+  const { categories, known } = requiredPluralCategories(language)
+  const uses = (category: string): boolean =>
+    category === 'other' || !known || (categories as readonly string[]).includes(category)
+  const onlyOther = known && categories.length === 1
+
+  const present = new Set(targetLeaves.map((leaf) => leafPathLabel(leaf.path)))
+  const has = (path: VariationStep[]): boolean =>
+    present.has(leafPathLabel(path)) ||
+    (onlyOther &&
+      present.has(leafPathLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))))
+
+  const absent = new Set<string>()
+  for (const { path } of sourceLeaves) {
+    if (path.length === 0) continue
+    if (path.some((step) => step.kind === 'plural' && !uses(step.branch))) continue
+    if (!has(path)) absent.add(leafPathLabel(path))
+  }
+  for (const found of findVariationGroups(target, 'plural')) {
+    if ('other' in found.group.branches) continue
+    absent.add(leafPathLabel([...found.path, { kind: 'plural', branch: 'other' }]))
+  }
+  return [...absent]
 }
 
 /** A pair with no string at all in the language. */

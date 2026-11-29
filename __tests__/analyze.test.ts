@@ -210,7 +210,11 @@ describe('plural coverage', () => {
   })
 
   it('accepts Japanese supplying only other', () => {
-    expect(plural.some((i) => i.language === 'ja')).toBe(false)
+    // Not just no plural-coverage warning: no issue of any class, and the
+    // string counts as translated. It used to be a blocking `missing`.
+    const { issues: all, coverage } = run('plurals.xcstrings')
+    expect(find(all, 'message.count', 'ja')).toEqual([])
+    expect(coverage.ja).toMatchObject({ translatable: 2, translated: 1 })
   })
 
   it('accepts a complete English plural', () => {
