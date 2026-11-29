@@ -7,6 +7,7 @@ import { runAction } from '../src/action/run.js'
 import { ConfigError } from '../src/core/config.js'
 import { CatalogParseError } from '../src/core/types.js'
 import { COMMENT_MARKER, isOurComment } from '../src/report/comment.js'
+import { git as gitIn } from './git-fixture.js'
 import { fixturePath } from './helpers.js'
 import {
   catalog,
@@ -458,6 +459,55 @@ describe('a comparison against the base tip instead of the merge base', () => {
       expect(seen.warnings).toEqual([])
       expect(seen.comments[0]).not.toContain('Approximate comparison')
       expect(seen.summaries[0]).not.toContain('Approximate comparison')
+    })
+  })
+})
+
+describe('a base this clone can only partly read', () => {
+  // Each of these counts part of the base as new on purpose -- blocking is the
+  // safe direction -- so the split is approximate, and the report says so
+  // beside it. Regression: they were only lines in the log, and the summary
+  // read "2 issues new, 0 pre-existing" as if that were exact.
+  const gaps = catalog({
+    ok: { localizations: { en: unit('translated', 'OK'), de: unit('translated', 'OK') } },
+    old_gap: { localizations: { en: unit('translated', 'Old') } },
+  })
+  const pointer =
+    'version https://git-lfs.github.com/spec/v1\n' +
+    'oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n' +
+    'size 12345\n'
+
+  const expectCaveat = (seen: Recorded, caveat: RegExp) => {
+    for (const surface of [seen.comments[0]!, seen.summaries[0]!]) {
+      expect(surface).toMatch(new RegExp(`Approximate comparison:\\*\\* ${caveat.source}`))
+    }
+  }
+
+  it('says so for catalogs that are Git LFS pointers on the base, once for all of them', async () => {
+    await withRepo(
+      { 'App/A.xcstrings': pointer, 'App/B.xcstrings': pointer },
+      { 'App/A.xcstrings': gaps, 'App/B.xcstrings': gaps },
+      async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+        expect(await runAction(rt)).toBe(1)
+        // One warning, not one per file: each takes an annotation slot.
+        expect(seen.warnings.map((w) => w.message)).toEqual([
+          expect.stringMatching(/^2 catalog files are Git LFS pointers at [0-9a-f]{40} .*\(App\/A\.xcstrings, App\/B\.xcstrings\)/),
+        ])
+        expectCaveat(seen, /2 catalog files are Git LFS pointers/)
+      },
+    )
+  })
+
+  it('says so when git cannot tell which catalogs the change moved', async () => {
+    await withRepo({ 'App/L.xcstrings': gaps }, {}, async (dir) => {
+      gitIn(dir, 'mv', 'App/L.xcstrings', 'App/Moved.xcstrings')
+      gitIn(dir, 'commit', '--quiet', '-m', 'move')
+      // An index git cannot read: the diff fails, the base is still readable.
+      writeFileSync(join(dir, '.git', 'index'), 'not an index')
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' }, baseRef: 'main' })
+      expect(await runAction(rt)).toBe(1)
+      expectCaveat(seen, /could not tell which catalogs this change moved/)
     })
   })
 })

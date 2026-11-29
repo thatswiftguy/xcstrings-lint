@@ -9,6 +9,7 @@ import { isCatalogPath, scan, scanWorkingTree } from './core/scan.js'
 import {
   BaseRefError,
   gitRevisionFiles,
+  lfsPointers,
   resolveBaseRevision,
   sparseCheckoutExclusions,
   type BaseTarget,
@@ -356,9 +357,11 @@ function movedCatalogs(baseline: Baseline, headCatalogs: Catalog[], options: Lin
   } catch (error) {
     const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim()
     const why = stderr ? ` (${stderr.split('\n').pop()})` : ''
-    options.onNotice?.(
+    // A moved catalog's backlog now reads as new, so the split is approximate.
+    warnAbout(options)(
       `could not tell which catalogs this change moved${why} -- ` +
         'the issues of a moved catalog are reported as new',
+      'comparison',
     )
     return { catalogs: moved, files }
   }
@@ -452,10 +455,10 @@ function resolveBaseline(
   }
 
   const warn = warnAbout(options)
-  // All it warns about is a comparison that is only approximate. Held until
-  // the comparison goes ahead: one dropped below leaves nothing for them to
-  // qualify, and the report put "Approximate comparison: ... compares against
-  // the tip" beside a run that compared against nothing.
+  // Everything below warns about is a comparison that is only approximate.
+  // Held until the comparison goes ahead: one dropped below leaves nothing for
+  // them to qualify, and the report put "Approximate comparison: ... compares
+  // against the tip" beside a run that compared against nothing.
   const approximate: string[] = []
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
@@ -478,9 +481,16 @@ function resolveBaseline(
 
   if (!revision) return unavailable(problem)
 
+  // Part of the base this clone cannot read -- a submodule's commit, an LFS
+  // object -- counts as new, so the comparison is approximate: said beside
+  // the split, like the tip standing in for a merge base. LFS pointers are
+  // said once for all of them; each warning takes an annotation slot.
+  const pointers = new Set<string>()
   const files = gitRevisionFiles(revision, options.cwd, {
     allowFetch: options.allowFetch ?? false,
     onNotice: options.onNotice,
+    onWarning: (message) => approximate.push(message),
+    onLfsPointer: (path) => pointers.add(path),
     // The base is held to what the working tree could have, or everything
     // outside a sparse checkout reads as fixed by this change.
     exclude: sparse ? (path) => sparse.has(path) : undefined,
@@ -493,6 +503,7 @@ function resolveBaseline(
     if (error instanceof BaseRefError) return unavailable(error.message)
     throw error
   }
+  if (pointers.size > 0) approximate.push(lfsPointers([...pointers], revision))
 
   // Full mode blocks on every issue whatever the base says, so a broken file
   // there must not stop the run: that exited 2 on the very pull request that

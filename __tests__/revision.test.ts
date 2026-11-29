@@ -649,6 +649,13 @@ describe('catalogs inside submodules', () => {
       expect(offline.notices.join('\n')).toMatch(/submodule Vendor\/Kit: commit .* is not in this clone/)
       // Nothing is waved through: every kit issue still counts against the bump.
       expect(offline.report.newIssues.map((i) => i.key).sort()).toEqual(['Copy', 'Share'])
+      // That makes the split approximate, which the report has to say beside
+      // it -- not only the log.
+      const warnings: Array<[string, string]> = []
+      run(app, { mode: 'ratchet', baseRef: 'main', onWarning: (m, topic) => warnings.push([topic, m]) })
+      expect(warnings).toEqual([
+        ['comparison', expect.stringMatching(/^submodule Vendor\/Kit: commit .* is not in this clone/)],
+      ])
 
       const fetched = run(app, { mode: 'ratchet', baseRef: 'main', allowFetch: true })
       expect(fetched.report.newIssues.map((i) => i.key)).toEqual(['Copy'])

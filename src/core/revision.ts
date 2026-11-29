@@ -169,6 +169,20 @@ export interface GitRevisionOptions extends RevisionOptions {
   allowFetch?: boolean
   /** Paths to leave out of the listing: see `sparseCheckoutExclusions`. */
   exclude?: ((path: string) => boolean) | undefined
+  /**
+   * For a submodule this clone cannot read at the base, whose catalogs are
+   * then compared as if they were new: the comparison is only approximate,
+   * which the reader should see rather than find in a log. Falls back to
+   * `onNotice`.
+   */
+  onWarning?: ((message: string) => void) | undefined
+  /**
+   * A base file that is a Git LFS pointer this clone cannot smudge, so every
+   * issue in it is new. Called once per file, so that the caller can say it
+   * once for all of them -- see `lfsPointers`. Without it, each one gets a
+   * notice.
+   */
+  onLfsPointer?: ((path: string) => void) | undefined
 }
 
 /**
@@ -235,16 +249,31 @@ export function gitRevisionFiles(
         throw new CatalogParseError(path, `could not read this file at ${revision}: ${gitFailure(error)}`)
       }
       if (isLfsPointer(content)) {
-        options.onNotice?.(
-          `${path} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
-            'so there is nothing to compare it against: every issue in it is reported as new',
-        )
+        if (options.onLfsPointer) options.onLfsPointer(path)
+        else options.onNotice?.(lfsPointers([path], revision))
         return undefined
       }
       return content
     },
     linkTarget: (path) => files().get(path)?.target,
   }
+}
+
+/** What to say about base files that are Git LFS pointers this clone cannot smudge. */
+export function lfsPointers(paths: string[], revision: string): string {
+  if (paths.length === 1) {
+    return (
+      `${paths[0]} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
+      'so there is nothing to compare it against: every issue in it is reported as new'
+    )
+  }
+  const shown = paths.slice(0, 5).join(', ')
+  const more = paths.length > 5 ? `, and ${paths.length - 5} more` : ''
+  return (
+    `${paths.length} catalog files are Git LFS pointers at ${revision} and this clone cannot ` +
+    `fetch their objects (${shown}${more}), so there is nothing to compare them against: every ` +
+    'issue in them is reported as new'
+  )
 }
 
 /** A file at a revision, and where its content is. */
@@ -302,12 +331,12 @@ function indexRevision(
       tree = listTree(commit, dir)
     } catch (error) {
       // Without a listing there is no base at all, which is the same as one
-      // that could not be resolved: a notice in full mode, fatal in ratchet.
+      // that could not be resolved: a warning in full mode, fatal in ratchet.
       // Inside a submodule, it is only that submodule that has no base.
       if (prefix === '') {
         throw new BaseRefError(`could not list the files at ${revision}: ${gitFailure(error)}`)
       }
-      options.onNotice?.(
+      warnAbout(options)(
         `submodule ${prefix.slice(0, -1)}: could not list its files at ${abbreviate(commit)} ` +
           `(${gitFailure(error)}), so its catalogs are compared as if they were new`,
       )
@@ -371,12 +400,17 @@ function submoduleAt(
   if (!existsSync(join(checkout, '.git'))) return undefined
   if (!hasCommit(checkout, commit) && options.allowFetch) fetchCommit(checkout, commit)
   if (hasCommit(checkout, commit)) return checkout
-  options.onNotice?.(
+  warnAbout(options)(
     `submodule ${listed}: commit ${abbreviate(commit)}, which the base records for it, is not in this ` +
       'clone, so its catalogs are compared as if they were new. Fetch the submodule with its history ' +
       '(fetch-depth: 0) for an exact comparison.',
   )
   return undefined
+}
+
+/** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
+function warnAbout(options: GitRevisionOptions): (message: string) => void {
+  return (message) => (options.onWarning ?? options.onNotice)?.(message)
 }
 
 function hasCommit(cwd: string, commit: string): boolean {
