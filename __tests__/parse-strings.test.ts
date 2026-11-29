@@ -203,6 +203,76 @@ describe('CoreFoundation grammar', () => {
     rejects('k = a+b;')
   })
 
+  it('reads a table written as an old-style dictionary in braces', () => {
+    // NSDictionary's description and OpenStep tools write this. `plutil -lint`
+    // says OK, Bundle.localizedString returns "Hallo", and Xcode's
+    // copyStrings --validate builds it; it used to stop every run with exit 2.
+    const entries = parseStringsFile(
+      'App/de.lproj/L.strings',
+      Buffer.from('{\n    "greeting" = "Hallo";\n    "bye" = "Tschüss";\n}\n'),
+    )
+    expect(entries.map((e) => [e.key, e.value, e.loc.line])).toEqual([
+      ['greeting', 'Hallo', 2],
+      ['bye', 'Tschüss', 3],
+    ])
+    // Each of these is what `plutil -convert json` prints for the same input.
+    const values = (text: string) =>
+      parseStringsFile('App/de.lproj/L.strings', Buffer.from(text)).map((e) => [e.key, e.value])
+    expect(values('{ "greeting" = "Hallo"; "bye" = "Tschüss"; }')).toEqual([
+      ['greeting', 'Hallo'],
+      ['bye', 'Tschüss'],
+    ])
+    expect(values('{ "a"; }')).toEqual([['a', 'a']])
+    expect(values('/* c */ { a = b; } // c')).toEqual([['a', 'b']])
+    expect(values('// c\n{ /* note */ "a" = "}"; // x\n }\n/* end */\n')).toEqual([['a', '}']])
+    expect(values('{ "{" = b; c = "d"; }')).toEqual([
+      ['{', 'b'],
+      ['c', 'd'],
+    ])
+    expect(values('{}')).toEqual([])
+    expect(values('{ /* nothing yet */ }')).toEqual([])
+    expect(values('﻿{ "a" = "b"; }')).toEqual([['a', 'b']])
+  })
+
+  it('still refuses what CoreFoundation refuses around the braces', () => {
+    // plutil: "Unexpected character { at line 1" for each of these: the ";"
+    // is required inside braces too, and nothing but comments may follow.
+    for (const text of [
+      '{ "a" = "b" }',
+      '{ "a" = "b"; } junk',
+      '{ "a" = "b"; };',
+      '{ "a" = "b"; } { "c" = "d"; }',
+      '{ "a" = "b"; } }',
+      '{ "a" = "b";',
+      '{ "a" = "b"; @ }',
+    ]) {
+      rejects(text)
+    }
+    // plutil: "No XML content found"
+    rejects('{')
+    expect(() =>
+      parseStringsFile('App/de.lproj/L.strings', Buffer.from('{ "a" = "b";\n"c" = "d";\n')),
+    ).toThrow(/the "\{" that opens the table is never closed at line 1, column 1/)
+    expect(() =>
+      parseStringsFile('App/de.lproj/L.strings', Buffer.from('{ "a" = "b"; }\njunk\n')),
+    ).toThrow(/unexpected text after the closing "\}" at line 2, column 1/)
+  })
+
+  it('checks a table in braces like any other', () => {
+    const tables = (de: string) =>
+      analyze(
+        assembleLegacyCatalogs([
+          { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"a" = "A";\n"b" = "%@ B";\n') },
+          { path: 'App/de.lproj/L.strings', buffer: Buffer.from(de) },
+        ]),
+        defaultConfig(),
+      )
+    expect(tables('{ "a" = "Ah"; "b" = "%@ Bh"; }').issues).toEqual([])
+    expect(tables('{ "a" = "Ah"; }').issues.map((i) => [i.class, i.key, i.language])).toEqual([
+      ['missing', 'b', 'de'],
+    ])
+  })
+
   it('sees the specifier the device sees', () => {
     const tables = (de: string) =>
       assembleLegacyCatalogs([
@@ -443,6 +513,127 @@ describe('character references', () => {
   it('names the reference', () => {
     expect(() => other('&#x110000;')).toThrow(/invalid character reference &#x110000;/)
     expect(() => other('a & b')).toThrow(/unescaped "&"/)
+  })
+})
+
+describe('markup CoreFoundation refuses', () => {
+  // CF rejects each of these files outright, so at runtime the whole table
+  // fails to load: every key of an XML .strings table falls back, and a
+  // .stringsdict's plural rules vanish ("1 Dateien"). Each verdict is what
+  // `plutil -lint` printed for the same file. They used to read as fully
+  // translated, exit 0.
+  const asStrings = (body: string) =>
+    parseStringsFile('App/de.lproj/L.strings', Buffer.from(plist(body)))
+  const value = (inner: string) => `<dict><key>k</key><string>${inner}</string></dict>`
+  const thrown = (parse: () => unknown): CatalogParseError => {
+    try {
+      parse()
+    } catch (error) {
+      return error as CatalogParseError
+    }
+    throw new Error('expected a parse error')
+  }
+  /** Both readers that use the XML plist reader refuse `text`, at `line`. */
+  const rejectsFile = (text: string, line: number, message?: RegExp) => {
+    for (const parse of [parseStringsFile, parseStringsdictFile]) {
+      const error = thrown(() => parse('App/de.lproj/L.strings', Buffer.from(text)))
+      expect(error, text).toBeInstanceOf(CatalogParseError)
+      expect(error.line, text).toBe(line)
+      if (message) expect(error.message, text).toMatch(message)
+    }
+  }
+  const rejects = (body: string, message?: RegExp) => rejectsFile(plist(body), 4, message)
+
+  it('rejects a raw "<" in a value or a key', () => {
+    // "Encountered unexpected character   on line 4 while looking for close tag"
+    rejects(value('< Zurück'), /unexpected "<" inside <string> \(write &lt;/)
+    rejects(value('a < b'))
+    // "Encountered unexpected character 1 on line 4 while looking for close tag"
+    rejects(value('(<1 MB)'))
+    // "Encountered unexpected character < on line 4 while looking for close tag"
+    rejects(value('a <'))
+    // "Encountered unexpected character b on line 4 while looking for close tag"
+    rejects('<dict><key>a<b</key><string>v</string></dict>', /inside <key>/)
+  })
+
+  it('rejects a comment, processing instruction or element inside a value or key', () => {
+    // "Encountered improper CDATA opening at line 4"
+    rejects(value('a<!-- c -->b'))
+    rejects(value('<!-- c -->'))
+    rejects('<dict><key>k<!-- c --></key><string>v</string></dict>')
+    rejects(value('<![CDAT[x]]>'))
+    // "Encountered unexpected character ? on line 4 while looking for close tag"
+    rejects(value('a<?pi x?>b'))
+    // "Encountered unexpected character b on line 4 while looking for close tag"
+    rejects(value('a<b>x</b>c'))
+    rejects(value('a<br/>c'))
+  })
+
+  it('rejects a close tag that is not exactly the open one', () => {
+    // "Encountered unexpected character x on line 4 while looking for close tag"
+    rejects('<dict><key>k</key><string>v</string x></dict>')
+    rejects('<dict><key>k</key x><string>v</string></dict>')
+    rejects('<dict><key>k</key><string>v</string></dict x>')
+    rejects('<dict><key>a</key><array></array x></dict>')
+    // "... unexpected character s ..."
+    rejects('<dict><key>k</keys><string>v</string></dict>')
+    rejects(value('a</strings>b'))
+    // "Close tag on line 4 does not match open tag string"
+    rejects('<dict><key>k</key><string>v</ string></dict>')
+  })
+
+  it('rejects a key with no value', () => {
+    // "Value missing for key inside <dict> at line 4"
+    rejects('<dict><key>k</key></dict>', /<key>k<\/key> has no value/)
+  })
+
+  it('requires the closing </plist>, and only one value before it', () => {
+    const head = plist('').replace(/\n\n<\/plist>\n$/, '\n')
+    const v = value('v')
+    // "Encountered unexpected EOF"
+    rejectsFile(`${head}${v}\n`, 5, /expected <\/plist>/)
+    rejectsFile(`${head}${v}\n<!-- c -->\n`, 6, /expected <\/plist>/)
+    // "Encountered unexpected character j on line 5 while looking for open tag"
+    rejectsFile(`${head}${v}\njunk\n</plist>\n`, 5, /expected <\/plist>/)
+    // "Encountered unexpected element at line 4 (plist can only include one object)"
+    rejectsFile(`${head}${v}\n<dict></dict>\n</plist>\n`, 5, /one value/)
+    // "Encountered unexpected character x on line 5 while looking for close tag"
+    rejectsFile(`${head}${v}\n</plist x>\n`, 5)
+    rejectsFile(`${head}${v}\n</plistx>\n`, 5)
+  })
+
+  it('still reads what CoreFoundation reads', () => {
+    // `plutil -convert json` on each prints the value expected here.
+    const one = (body: string) => asStrings(body).map((e) => [e.key, e.value])
+    expect(one(value('a &lt; b'))).toEqual([['k', 'a < b']])
+    expect(one(value('a > b ]]> c'))).toEqual([['k', 'a > b ]]> c']])
+    expect(one(value('<![CDATA[a < b]]>'))).toEqual([['k', 'a < b']])
+    expect(one('<dict><key>k</key ><!-- c --><string>v</string\n></dict\t>')).toEqual([['k', 'v']])
+    expect(otherForm(pluralWith('<string>%d Dateien (&lt;1 MB)</string>'))).toBe(
+      '%d Dateien (<1 MB)',
+    )
+    // A comment or processing instruction after the value, and anything at
+    // all after </plist>: CF stops reading there.
+    const after = (tail: string) =>
+      parseStringsFile(
+        'App/de.lproj/L.strings',
+        Buffer.from(plist(value('v')).replace('</plist>\n', `<!-- c --><?pi x?>\n</plist >${tail}`)),
+      ).map((e) => e.value)
+    expect(after('')).toEqual(['v'])
+    expect(after('\njunk <x> & <dict><key>j</key><string>w</string></dict>\n')).toEqual(['v'])
+  })
+
+  it('reports the table as unreadable, not as translated', () => {
+    const errors: CatalogParseError[] = []
+    const catalogs = assembleLegacyCatalogs(
+      [
+        { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"back" = "< Back";\n') },
+        { path: 'App/de.lproj/L.strings', buffer: Buffer.from(plist(value('< Zurück'))) },
+      ],
+      { onError: (error) => errors.push(error) },
+    )
+    expect(errors.map((e) => [e.file, e.line])).toEqual([['App/de.lproj/L.strings', 4]])
+    expect(catalogs[0]!.entries[0]!.localizations.de).toBeUndefined()
   })
 })
 

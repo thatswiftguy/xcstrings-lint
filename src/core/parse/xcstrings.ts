@@ -152,6 +152,10 @@ function parseEntry(node: Node, keyLoc: SourceLocation, r: EntryReader): Catalog
 
   for (const prop of uniqueProps(localizationsNode)) {
     if (prop.key === '') continue
+    // xcstringstool compiles `"de": null` as no German for this key -- the
+    // de.lproj table leaves it out -- so it is missing, not unreadable. This
+    // is the only place it accepts null; `objectAt` refuses it everywhere else.
+    if (prop.value?.type === 'null') continue
     const language = canonicalLanguage(prop.key)
     // `pt_BR` and `pt-BR` in one entry are one language twice. The block
     // spelled the way the rest of the catalog spells it is the one read,

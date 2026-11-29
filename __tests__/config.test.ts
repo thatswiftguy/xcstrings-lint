@@ -272,6 +272,26 @@ ignore:
     expect(keys.ignoresKey('payment/debug_x')).toBe(false)
   })
 
+  it('lets * in a key pattern match across a line break, because keys are often the text', () => {
+    // Regression: bash mode compiles `*` to a `.`-based regex, and `.` stops
+    // at a line terminator, so `Welcome*` no longer covered the key
+    // "Welcome!\nTap to start" and the ignored key blocked again.
+    const keys = createIgnoreMatchers(
+      parseConfig("ignore:\n  patterns: ['Welcome*', '*start', 'Line*', 'a*b', 'x**']"),
+    )
+    expect(keys.ignoresKey('Welcome!\nTap to start')).toBe(true)
+    expect(keys.ignoresKey('Line1\r\nLine2')).toBe(true)
+    expect(keys.ignoresKey('Line1 Line2')).toBe(true)
+    expect(keys.ignoresKey('a\nb')).toBe(true)
+    expect(keys.ignoresKey('x/y\nz')).toBe(true)
+    // Still anchored at both ends: a line break is not a key boundary.
+    expect(keys.ignoresKey('Say Welcome!\nTap')).toBe(false)
+    expect(keys.ignoresKey('a\nb\nc')).toBe(false)
+    expect(createIgnoreMatchers(parseConfig("ignore:\n  patterns: ['abc']")).ignoresKey('abc\n')).toBe(
+      false,
+    )
+  })
+
   it('keeps path semantics for file patterns', () => {
     const files = createIgnoreMatchers(parseConfig("ignore:\n  files: ['*.xcstrings']"))
     expect(files.ignoresFile('Root.xcstrings')).toBe(true)

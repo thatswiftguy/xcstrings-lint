@@ -71,9 +71,10 @@ export interface StringsEntry {
  *
  * The grammar is CoreFoundation's old-style plist, because that is what loads
  * the table at runtime: both comment styles, single- or double-quoted strings,
- * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
- * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
- * any of them differently would lint a value the device never shows.
+ * bare words, the shorthand `"key";` form that means key-equals-value, CF's
+ * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`), and the
+ * whole table optionally wrapped in `{ ... }`. Reading any of them differently
+ * would lint a value the device never shows.
  *
  * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
@@ -161,9 +162,27 @@ function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
   }
   const readToken = (): string => (text[i] === '"' || text[i] === "'" ? readQuoted() : readBare())
 
+  // CF also loads the table written as an old-style dictionary, wrapped in
+  // `{ ... }` -- what NSDictionary's description and OpenStep tools write.
+  // The entries inside follow the same rules, the `;` after the last one
+  // included, and only comments may follow the `}`: CF rejects anything else.
+  skipTrivia()
+  /** Where the opening `{` is, when the table has one. */
+  let openBrace: number | undefined
+  if (text[i] === '{') openBrace = i++
+
   for (;;) {
     skipTrivia()
-    if (i >= text.length) break
+    if (openBrace !== undefined && text[i] === '}') {
+      i++
+      skipTrivia()
+      if (i < text.length) fail(i, 'unexpected text after the closing "}"')
+      break
+    }
+    if (i >= text.length) {
+      if (openBrace !== undefined) fail(openBrace, 'the "{" that opens the table is never closed')
+      break
+    }
 
     const keyOffset = i
     const key = readToken()
@@ -553,6 +572,11 @@ function parsePlist(
     const inner = text.slice(i + 1, end).trim()
     i = end + 1
     const closing = inner.startsWith('/')
+    // CF takes nothing in a close tag but the name and trailing whitespace:
+    // `</dict x>` and `</ dict>` make it reject the whole file.
+    if (closing && !CLOSE_TAG_BODY.test(text.slice(offset + 1, end))) {
+      fail(offset, `malformed close tag ${text.slice(offset, end + 1)}`)
+    }
     const selfClosing = inner.endsWith('/')
     const name = inner.replace(/^\//, '').replace(/\/$/, '').trim().split(/\s/)[0] ?? ''
     return { name, selfClosing, closing, offset }
@@ -561,30 +585,48 @@ function parsePlist(
   // Character data up to `</name>`. A CDATA section is copied verbatim -- no
   // entity decoding, and a `</string>` inside it does not end the value --
   // because that is how CF reads it: `<![CDATA[]]>` is "", not the markup.
+  //
+  // Any other `<` makes CF reject the whole file: a literal one, a comment,
+  // a processing instruction, a nested element, or a close tag that is not
+  // exactly this one (`</strings>`, `</string x>`). Keeping it as text read a
+  // table the app cannot load as fully translated.
   const readTextUntilClose = (name: string, offset: number): string => {
     let out = ''
     for (;;) {
-      const close = text.indexOf(`</${name}`, i)
-      if (close === -1) return fail(offset, `unterminated <${name}>`)
-      // Only up to the close tag, so each value is scanned once.
-      const cdata = text.slice(i, close).indexOf('<![CDATA[')
-      if (cdata === -1) {
-        out += decodeXmlEntities(text.slice(i, close), i, fail)
-        const end = text.indexOf('>', close)
-        i = end === -1 ? text.length : end + 1
-        return out
+      const lt = text.indexOf('<', i)
+      if (lt === -1) return fail(offset, `unterminated <${name}>`)
+      out += decodeXmlEntities(text.slice(i, lt), i, fail)
+      if (text.startsWith('<![CDATA[', lt)) {
+        const end = text.indexOf(']]>', lt)
+        if (end === -1) return fail(lt, 'unterminated CDATA section')
+        out += text.slice(lt + '<![CDATA['.length, end)
+        i = end + ']]>'.length
+        continue
       }
-      const start = i + cdata
-      const end = text.indexOf(']]>', start)
-      if (end === -1) return fail(start, 'unterminated CDATA section')
-      out += decodeXmlEntities(text.slice(i, start), i, fail)
-      out += text.slice(start + '<![CDATA['.length, end)
-      i = end + ']]>'.length
+      const close = closeTagAt(lt, name)
+      if (close === undefined) {
+        return fail(lt, `unexpected "<" inside <${name}> (write &lt; for a literal "<")`)
+      }
+      i = close
+      return out
     }
+  }
+
+  // Where `</name>` at `lt` ends, whitespace before the `>` allowed, or
+  // undefined if something else is there.
+  const closeTagAt = (lt: number, name: string): number | undefined => {
+    const head = `</${name}`
+    if (!text.startsWith(head, lt)) return undefined
+    let j = lt + head.length
+    while (j < text.length && XML_SPACE.has(text[j] as string)) j++
+    return text[j] === '>' ? j + 1 : undefined
   }
 
   const parseValue = (tag: Tag): PlistValue => {
     const loc = at(tag.offset)
+    // Where a value belongs, a close tag means the value is missing:
+    // `<array></dict>` would otherwise read on as a dictionary.
+    if (tag.closing) fail(tag.offset, `unexpected </${tag.name}> where a value belongs`)
     if (tag.selfClosing) {
       // The empty value, not an unknown one: plutil and Xcode write an empty
       // dictionary as `<dict/>`, and CF reads `<string/>` as "". Anything else
@@ -609,12 +651,14 @@ function parsePlist(
           const next = readTag()
           if (!next) fail(tag.offset, 'unterminated <dict>')
           if (next.closing && next.name === 'dict') break
-          if (next.name !== 'key') fail(next.offset, `expected <key>, found <${next.name}>`)
+          if (next.closing || next.name !== 'key') {
+            fail(next.offset, `expected <key>, found <${next.closing ? '/' : ''}${next.name}>`)
+          }
           // `<key/>` is the empty key. Reading on to the next `</key>` would
           // swallow the entry after it.
           const key = next.selfClosing ? '' : readTextUntilClose('key', next.offset)
           const valueTag = readTag()
-          if (!valueTag) fail(next.offset, `<key>${key}</key> has no value`)
+          if (!valueTag || valueTag.closing) fail(next.offset, `<key>${key}</key> has no value`)
           entries.push({ key, loc: at(next.offset), value: parseValue(valueTag) })
         }
         return { type: 'dict', entries, loc }
@@ -642,9 +686,37 @@ function parsePlist(
   if (!tag) return undefined
 
   const inner = readTag()
-  if (!inner) return undefined
-  return parseValue(inner)
+  if (!inner || (inner.closing && inner.name === 'plist')) return undefined
+  const root = parseValue(inner)
+
+  // CF rejects the file unless the one value is followed by `</plist>`, with
+  // only comments and whitespace between: a missing close tag ("unexpected
+  // EOF"), stray text, or a second value ("plist can only include one
+  // object"). It stops reading at `</plist>`, so whatever follows is ignored.
+  const close = readTag()
+  if (!close) {
+    fail(
+      i,
+      i < text.length
+        ? 'unexpected text, expected </plist>'
+        : 'expected </plist> before the end of the file',
+    )
+  } else if (!close.closing) {
+    fail(
+      close.offset,
+      `a <plist> holds one value, so expected </plist>, found a second <${close.name}>`,
+    )
+  } else if (close.name !== 'plist') {
+    fail(close.offset, `expected </plist>, found </${close.name}>`)
+  }
+  return root
 }
+
+/** Whitespace as XML, and so CF, defines it. */
+const XML_SPACE = new Set([' ', '\t', '\r', '\n'])
+
+/** What may follow `<` in a close tag: `/`, the name, then whitespace only. */
+const CLOSE_TAG_BODY = /^\/[^\s/>]+[ \t\r\n]*$/
 
 const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
 
