@@ -171,6 +171,44 @@ describe('plural branches a language does not use', () => {
     ])
   })
 
+  describe('under a device variation only the translation has', () => {
+    const devices = (iphone: unknown, other: unknown) => ({ variations: { device: { iphone, other } } })
+    const check = (localizations: Record<string, unknown>) => {
+      const result = analyzeStrings({ '%lld messages': { localizations: { en, ...localizations } } })
+      return { issues: described(result.issues), coverage: result.coverage }
+    }
+
+    it('accepts each device branch saying the source’s plural', () => {
+      // Regression: every target path carried a device step the source's
+      // `plural.one` did not, so a complete German string was "missing
+      // plural.one, plural.other" and counted untranslated.
+      const de = plural({ one: '%lld Nachricht', other: '%lld Nachrichten' })
+      const ja = plural({ other: '%lld件のメッセージ' })
+      const { issues, coverage } = check({ de: devices(de, de), ja: devices(ja, ja) })
+      expect(issues).toEqual([])
+      expect(coverage.de).toMatchObject({ translated: 1 })
+      expect(coverage.ja).toMatchObject({ translated: 1 })
+    })
+
+    it('reports the device branch that is short, and only it', () => {
+      const { issues } = check({
+        de: devices(
+          plural({ one: '%lld Nachricht' }),
+          plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
+        ),
+      })
+      expect(issues).toEqual(['error missing %lld messages de missing device.iphone / plural.other'])
+    })
+
+    it('still wants each device branch to vary by plural where the source does', () => {
+      const { issues } = check({ de: devices(unit('%lld Nachrichten'), unit('%lld Nachrichten')) })
+      expect(issues).toEqual([
+        'error missing %lld messages de missing device.iphone / plural.one, device.iphone / plural.other, ' +
+          'device.other / plural.one, device.other / plural.other',
+      ])
+    })
+  })
+
   it('no longer reports the Japanese plurals in the fixtures as missing', () => {
     for (const [name, key] of [
       ['plurals.xcstrings', 'message.count'],

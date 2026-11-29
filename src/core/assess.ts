@@ -313,6 +313,13 @@ function referencedPositions(leaves: Leaf[]): Map<string, number> {
  * complete. Width steps are left out of the comparison; every leaf under them
  * is still checked for its state and its specifiers.
  *
+ * A translation may also vary by device where the source does not: the
+ * runtime picks its device branch, then the plural form in it. A source
+ * branch with no device step is then wanted under each of the translation's
+ * device branches. Comparing whole paths made a complete German
+ * `device.iphone / plural.one` "missing plural.one". Device branches the
+ * source does have are still matched exactly.
+ *
  * Two things hold whatever the language. A plural group needs `other`, which
  * Foundation falls back to and shows "(null)" without. And a language whose
  * only category is `other` may not vary by plural at all: its plain string
@@ -329,17 +336,38 @@ function absentBranches(
     category === 'other' || !known || (categories as readonly string[]).includes(category)
   const onlyOther = known && categories.length === 1
 
-  const present = new Set(targetPaths.map(shapeLabel))
-  const has = (path: VariationStep[]): boolean =>
+  const has = (present: ReadonlySet<string>, path: VariationStep[]): boolean =>
     present.has(shapeLabel(path)) ||
     (onlyOther &&
       present.has(shapeLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))))
+  const present = new Set(targetPaths.map(shapeLabel))
+  // The target's shapes under each of its device branches, by those branches'
+  // label; '' when it does not vary by device.
+  const byDevice = new Map<string, Set<string>>()
+  for (const path of targetPaths) {
+    const device = leafPathLabel(path.filter((step) => step.kind === 'device'))
+    const shapes = byDevice.get(device) ?? new Set<string>()
+    shapes.add(shapeLabel(path.filter((step) => step.kind !== 'device')))
+    byDevice.set(device, shapes)
+  }
+  if (byDevice.size === 0) byDevice.set('', new Set())
+
+  const wanted = sourceLeaves
+    .map(({ path }) => path)
+    .filter((path) => shapeLabel(path) !== '')
+    .filter((path) => !path.some((step) => step.kind === 'plural' && !uses(step.branch)))
+  const onDevice = (path: VariationStep[]): boolean => path.some((step) => step.kind === 'device')
 
   const absent = new Set<string>()
-  for (const { path } of sourceLeaves) {
-    if (shapeLabel(path) === '') continue
-    if (path.some((step) => step.kind === 'plural' && !uses(step.branch))) continue
-    if (!has(path)) absent.add(shapeLabel(path))
+  for (const path of wanted) {
+    if (onDevice(path) && !has(present, path)) absent.add(shapeLabel(path))
+  }
+  for (const [device, shapes] of byDevice) {
+    for (const path of wanted) {
+      if (onDevice(path) || has(shapes, path)) continue
+      const label = shapeLabel(path)
+      absent.add(device === '' ? label : `${device} / ${label}`)
+    }
   }
   for (const found of findVariationGroups(target, 'plural')) {
     if ('other' in found.group.branches) continue
