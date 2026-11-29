@@ -456,9 +456,12 @@ describe('substitution branches', () => {
       folders: { argNum: 2, formatSpecifier: 'lld', forms: { one: '%arg Ordner', other: '%arg Ordnern' } },
     })
     const issues = formatIssues({ '%lld files in %lld folders': { localizations: { en, de } } })
-    expect(issues.map((i) => i.message)).toContain(
-      'de: expected %1$#@files@ at position 1, found %1$#@files@',
-    )
+    // Each side's declared type, since the token alone reads the same on both.
+    expect(issues.map((i) => i.message)).toEqual([
+      'de: expected %1$#@files@ (%lld) at position 1, found %1$#@files@ (%@)',
+      'de [files / plural.one]: expected %arg (%lld) at position 1, found %arg (%@)',
+      'de [files / plural.other]: expected %arg (%lld) at position 1, found %arg (%@)',
+    ])
   })
 
   it('checks a branch against its own substitution when the key is the source string', () => {
@@ -530,6 +533,16 @@ describe('substitution branches', () => {
     )
     expect(issues.map((i) => i.message)).toEqual([
       'de [dateien / plural.other]: expected %d at position 1, found %@',
+    ])
+  })
+
+  it('names both value types when a stringsdict variable is retyped', () => {
+    const { issues } = legacy(
+      { folders: format('%#@folders@') + variable('folders', 'd', '%d folder', '%d folders') },
+      { folders: format('%#@folders@') + variable('folders', '@', '%d Ordner', '%d Ordnern') },
+    )
+    expect(issues.map((i) => i.message)).toEqual([
+      'de: expected %#@folders@ (%d) at position 1, found %#@folders@ (%@)',
     ])
   })
 

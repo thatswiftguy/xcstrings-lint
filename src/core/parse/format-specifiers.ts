@@ -475,6 +475,21 @@ interface Resolved {
   typeClass: TypeClass
   width: WidthClass
   display: string
+  /** For a `%#@name@` or `%arg`, the conversion its declaration names: `lld`. */
+  declared?: string
+}
+
+/**
+ * How to name the two sides of a type or width mismatch. A substitution
+ * retyped in the translation reads `%#@photos@` on both, so each is named
+ * with its declared type -- "expected %#@photos@ (%lld) ..., found
+ * %#@photos@ (%@)" -- or the message names no difference at all.
+ */
+function spellings(reference: Resolved, occurrence: Resolved): [string, string] {
+  if (reference.display !== occurrence.display) return [reference.display, occurrence.display]
+  const typed = ({ display, declared }: Resolved): string =>
+    declared === undefined ? display : `${display} (%${declared})`
+  return [typed(reference), typed(occurrence)]
 }
 
 /**
@@ -499,6 +514,7 @@ function resolve(
           typeClass: parsed.typeClass ?? 'unknown',
           width: parsed.width ?? 'default',
           display: specifier.raw,
+          declared,
         }
       }
     }
@@ -697,13 +713,14 @@ export function compareFormatSpecifiers(
         comparable.filter((o) => o.typeClass !== reference.typeClass),
       )
       for (const occurrence of wrongType) {
+        const [want, got] = spellings(reference, occurrence)
         mismatches.push({
           kind: 'type',
           severity: 'error',
           position,
-          expected: reference.display,
-          found: occurrence.display,
-          message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
+          expected: want,
+          found: got,
+          message: `expected ${want} at position ${position}, found ${got}`,
         })
       }
       // A crash at this position outranks anything else at the same one.
@@ -728,13 +745,14 @@ export function compareFormatSpecifiers(
     for (const occurrence of distinctByDisplay(
       comparable.filter((o) => o.width !== reference.width),
     )) {
+      const [want, got] = spellings(reference, occurrence)
       mismatches.push({
         kind: 'width',
         severity: 'warn',
         position,
-        expected: reference.display,
-        found: occurrence.display,
-        message: `expected ${reference.display} at position ${position}, found ${occurrence.display} (same type, different width)`,
+        expected: want,
+        found: got,
+        message: `expected ${want} at position ${position}, found ${got} (same type, different width)`,
       })
     }
   }

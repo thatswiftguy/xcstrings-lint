@@ -264,6 +264,37 @@ describe('comparison', () => {
     ).toEqual([])
   })
 
+  it('names the declared types when the two tokens read the same', () => {
+    const files = (formatSpecifier: string) => ({ files: { formatSpecifier } })
+    expect(
+      compareFormatSpecifiers('%#@files@', '%#@files@', {
+        sourceSubstitutions: files('lld'),
+        targetSubstitutions: files('@'),
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        kind: 'type',
+        message: 'expected %#@files@ (%lld) at position 1, found %#@files@ (%@)',
+      }),
+    ])
+    expect(
+      compareFormatSpecifiers('%arg files', '%arg Dateien', {
+        sourceArgument: 'lld',
+        targetArgument: 'd',
+      }),
+    ).toEqual([
+      expect.objectContaining({
+        kind: 'width',
+        message: 'expected %arg (%lld) at position 1, found %arg (%d) (same type, different width)',
+      }),
+    ])
+    // Different tokens say it already.
+    expect(
+      compareFormatSpecifiers('%#@files@', '%@ Dateien', { sourceSubstitutions: files('lld') })[0]!
+        .message,
+    ).toBe('expected %#@files@ at position 1, found %@')
+  })
+
   it('says nothing about strings with no specifiers', () => {
     expect(compareFormatSpecifiers('Hello', 'Hallo')).toEqual([])
   })
