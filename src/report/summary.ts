@@ -3,6 +3,7 @@ import {
   carriedIssues,
   code,
   escapeText,
+  newWarningCount,
   pluralise,
   renderCoverageTable,
   renderIssueBreakdown,
@@ -51,7 +52,11 @@ export function renderSummary(input: ReportInput): string {
   const warnings = warningIssues(input)
   lines.push(
     ...section(input, carried, `Pre-existing issues · ${carried.length}`),
-    ...section(input, warnings, `Warnings · ${warnings.length}`),
+    ...section(
+      input,
+      warnings,
+      `Warnings · ${warnings.length}${input.comparedToBase ? ' — new in this change' : ''}`,
+    ),
     ...section(input, input.fixed, `Fixed by this change · ${input.fixed.length}`),
   )
 
@@ -92,10 +97,15 @@ function describeRun(input: ReportInput): string[] {
       }, ${input.preExisting.length} pre-existing.`
     : ''
 
+  // As in the comment: nothing new blocking is not nothing new, and the
+  // attribution line below would say so two lines later.
+  const fresh = newWarningCount(input)
   const headline =
     input.blocking.length === 0 && input.shortfalls.length === 0
       ? input.mode === 'ratchet'
-        ? 'No new localization issues.'
+        ? fresh > 0
+          ? `No new blocking issues; ${pluralise(fresh, 'new warning')}.`
+          : 'No new localization issues.'
         : `Every language is at or above ${input.threshold}% coverage.`
       : [
           input.blocking.length > 0 ? pluralise(input.blocking.length, 'blocking issue') : '',

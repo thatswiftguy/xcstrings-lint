@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
+import { compareIssues, unifiedLanguages } from '../src/core/compare.js'
 import { defaultConfig, parseConfig, type ResolvedConfig } from '../src/core/config.js'
 import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
-import { buildReport } from '../src/lint.js'
+import { buildReport, type Mode } from '../src/lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations } from '../src/report/annotations.js'
 import { COMMENT_MARKER, isOurComment, renderComment, truncate } from '../src/report/comment.js'
 import { renderParseErrors, renderSummary } from '../src/report/summary.js'
@@ -96,6 +97,23 @@ function cleanScenario(): ReportInput {
       b: { en: 'B', de: 'Be', fr: 'Bé' },
     }),
   })
+}
+
+/** A pull request: the same catalog on the base branch and at head. */
+function comparedReport(
+  base: string,
+  head: string,
+  mode: Mode,
+  resolved: ResolvedConfig = config,
+): ReportInput {
+  const baseCatalogs = [parseXcstrings('App/Localizable.xcstrings', base)]
+  const headCatalogs = [parseXcstrings('App/Localizable.xcstrings', head)]
+  const languages = unifiedLanguages(headCatalogs, baseCatalogs)
+  const result = analyze(headCatalogs, resolved, { languages })
+  const comparison = compareIssues(result, analyze(baseCatalogs, resolved, { languages }), {
+    baseLabel: 'origin/main',
+  })
+  return buildReport(result, { config: resolved, mode, threshold: 100, filesScanned: 1, comparison })
 }
 
 /** `fr` at 50%, with every issue class switched off. Below the default threshold. */
@@ -812,5 +830,66 @@ describe('job summary', () => {
       }) as never,
     ])
     expect(rendered).toContain(`&lt;key&gt;Hi @${ZWJ}octocat&lt;/key&gt; has no value # heading`)
+  })
+})
+
+describe('against a base branch', () => {
+  const settings = {
+    extractionState: 'manual',
+    localizations: { en: unit('Settings'), de: unit('Einstellungen') },
+  }
+
+  describe('a ratchet pass', () => {
+    // The pull request adds a needs_review translation and a %d/%ld width
+    // change: both warnings, so the run passes, but both are new.
+    const base = rawCatalog({ Settings: settings })
+    const head = rawCatalog({
+      Settings: settings,
+      'Delete account': {
+        extractionState: 'manual',
+        localizations: { en: unit('Delete account'), de: unit('Konto löschen', 'needs_review') },
+      },
+      'Page %ld': {
+        extractionState: 'manual',
+        localizations: { en: unit('Page %ld'), de: unit('Seite %d') },
+      },
+    })
+
+    it('does not say there are no new issues while listing new warnings', () => {
+      // Regression: the headline said "No new localization issues" above a
+      // Warnings section holding exactly the two issues this change added, and
+      // the summary said it two lines above "2 issues new vs ...".
+      const input = comparedReport(base, head, 'ratchet')
+      expect(input.passed).toBe(true)
+      expect(input.newIssues).toHaveLength(2)
+
+      const comment = renderComment(input)
+      expect(comment).not.toContain('No new localization issues')
+      expect(comment).toContain('No new blocking issues vs `origin/main` — 2 new warnings.')
+      expect(comment).toContain('<b>Warnings</b> · 2 — new in this change, not blocking</summary>')
+
+      const summary = renderSummary(input)
+      expect(summary).not.toContain('No new localization issues')
+      expect(summary).toContain('No new blocking issues; 2 new warnings.')
+      expect(summary).toContain('2 issues new vs `origin/main`, 0 pre-existing.')
+      expect(summary).toContain('<summary>Warnings · 2 — new in this change</summary>')
+    })
+
+    it('still says nothing is new when everything was already there', () => {
+      const backlog = rawCatalog({
+        Settings: settings,
+        old_gap: { extractionState: 'manual', localizations: { en: unit('Old') } },
+      })
+      const input = comparedReport(backlog, backlog, 'ratchet')
+      expect(input.passed).toBe(true)
+      expect(input.preExisting.length).toBeGreaterThan(0)
+      expect(renderComment(input)).toContain('No new localization issues vs `origin/main`.')
+      expect(renderSummary(input)).toContain('No new localization issues.')
+    })
+  })
+
+  it('keeps "not blocking" for warnings when there is no base to compare with', () => {
+    expect(renderComment(warningScenario())).toContain('<b>Warnings</b> · 2 — not blocking</summary>')
+    expect(renderSummary(warningScenario())).toContain('<summary>Warnings · 2</summary>')
   })
 })

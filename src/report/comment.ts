@@ -3,6 +3,7 @@ import type { IssueClass } from '../core/types.js'
 import {
   carriedIssues,
   code,
+  newWarningCount,
   percent,
   pluralise,
   renderIssueBreakdown,
@@ -52,7 +53,7 @@ export function renderComment(input: ReportInput): string {
   // two very different things they are looking at.
   lines.push(
     ...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change'),
-    ...collapsedSection(input, warningIssues(input), 'Warnings', 'not blocking'),
+    ...collapsedSection(input, warningIssues(input), 'Warnings', warningsNote(input)),
   )
 
   if (input.fixed.length > 0) {
@@ -80,12 +81,25 @@ function collapsedSection(
   ]
 }
 
+/** With a base, everything in Warnings is this change's; say so. */
+function warningsNote(input: ReportInput): string {
+  return input.comparedToBase ? 'new in this change, not blocking' : 'not blocking'
+}
+
 function headline(input: ReportInput): string {
   const base = input.baseLabel ? code(input.baseLabel) : 'the base branch'
 
   if (input.blocking.length === 0) {
     if (input.shortfalls.length > 0) return `${belowThresholdSentence(input.shortfalls, input.threshold)}.`
-    if (input.mode === 'ratchet') return `No new localization issues vs ${base}.`
+    if (input.mode === 'ratchet') {
+      // Nothing new blocks, which is not the same as nothing new: a fresh
+      // needs_review or a %d/%ld change is a warning, so it passes, and it is
+      // listed below as this change's own.
+      const fresh = newWarningCount(input)
+      return fresh > 0
+        ? `No new blocking issues vs ${base} — ${pluralise(fresh, 'new warning')}.`
+        : `No new localization issues vs ${base}.`
+    }
     return passingCoverage(input)
   }
 

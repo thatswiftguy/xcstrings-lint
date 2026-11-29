@@ -143,6 +143,14 @@ export function warningIssues(input: ReportInput): Issue[] {
   return input.nonBlocking.filter((issue) => !preExisting.has(issue))
 }
 
+/**
+ * How many warnings the change introduced. Zero without a base: then nothing
+ * is known to be new, and the warnings are simply everything non-blocking.
+ */
+export function newWarningCount(input: ReportInput): number {
+  return input.comparedToBase ? warningIssues(input).length : 0
+}
+
 export interface CoverageRow {
   language: string
   percent: number
