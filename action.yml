@@ -13,14 +13,14 @@ inputs:
   mode:
     # Both modes read the whole repository and report everything. The only
     # difference is what blocks the merge.
-    description: 'full (block on every issue) | ratchet (block only on issues this change introduced)'
+    description: 'full (block on every issue, and on coverage below threshold) | ratchet (block only on issues this change introduced; threshold is not applied)'
     required: false
     default: 'full'
   threshold:
     # No default here, though unset means 100: ratchet mode warns that it does
     # not apply a threshold that was set, and with a default of '100' an
     # explicit `threshold: 100` looked the same as none.
-    description: 'Minimum coverage percent per language (mode: full only). Defaults to 100'
+    description: 'Minimum coverage percent per language (mode: full only). An extra gate on top of the config''s failOn, never a replacement for it. Defaults to 100'
     required: false
   comment:
     description: 'Post a sticky PR comment'
@@ -37,7 +37,7 @@ inputs:
     required: false
     default: 'true'
   fail:
-    description: 'Exit non-zero when issues are found'
+    description: 'Exit 1 when blocking issues are found. false does not affect exit 2 (the check could not run)'
     required: false
     default: 'true'
   github-token:
