@@ -330,27 +330,34 @@ const stringsdict = (text: string) =>
 
 describe('DOCTYPE declarations', () => {
   const tail = '<plist version="1.0"><dict><key>a</key><dict></dict></dict></plist>'
+  /** How long reading `text` takes, whether it is read or refused. */
   const timed = (text: string) => {
     const started = performance.now()
-    stringsdict(text)
+    try {
+      stringsdict(text)
+    } catch (error) {
+      expect(error).toBeInstanceOf(CatalogParseError)
+    }
     return performance.now() - started
   }
 
   // Each declaration used to search for `[` (and then `]`) all the way to the
   // end of the file, so many of them took quadratic time: about two seconds
-  // for 800 KB, and hours for a few tens of megabytes.
+  // for 800 KB, and hours for a few tens of megabytes. CF takes repeated
+  // DOCTYPEs (plutil says OK), and each is now read only up to its own `>`.
   it('skips many declarations in linear time', () => {
-    expect(timed('<!x>'.repeat(400_000) + tail)).toBeLessThan(1000)
-    expect(timed('<![>'.repeat(400_000) + tail)).toBeLessThan(1000)
+    expect(timed('<!DOCTYPE plist>'.repeat(400_000) + tail)).toBeLessThan(1000)
+    expect(timed('<!DOCTYPE plist [>'.repeat(400_000) + tail)).toBeLessThan(1000)
   })
 
-  it('still skips an internal subset, including one that contains ">"', () => {
+  it('rejects an internal subset, as CoreFoundation does', () => {
+    // plutil: "Encountered unexpected character [ on line 2 while parsing DTD"
     const subset = plist('<dict><key>a</key><dict></dict></dict>').replace(
       '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
       '[ <!ENTITY x "y"> ]>',
     )
     expect(subset).toContain('<!ENTITY')
-    expect(stringsdict(subset).map((e) => e.key)).toEqual(['a'])
+    expect(() => stringsdict(subset)).toThrow(/internal subset at line 2/)
   })
 })
 
@@ -600,6 +607,73 @@ describe('markup CoreFoundation refuses', () => {
     // "Encountered unexpected character x on line 5 while looking for close tag"
     rejectsFile(`${head}${v}\n</plist x>\n`, 5)
     rejectsFile(`${head}${v}\n</plistx>\n`, 5)
+  })
+
+  it('takes only XML whitespace between elements', () => {
+    // A no-break space (Option-Space), form feed, vertical tab or line
+    // separator between tags: "Encountered unexpected character ... while
+    // looking for open tag". Foundation then loads none of the table.
+    for (const space of ['\u00a0', '\f', '\v', '\u2028']) {
+      rejects(`<dict><key>k</key>${space}<string>v</string></dict>`, /unexpected U\+/)
+      rejects(`<dict>${space}<key>k</key><string>v</string></dict>`)
+      rejects(`<dict><key>k</key><array>${space}<string>v</string></array></dict>`)
+      rejects(`<dict>${space}</dict>`)
+      // And between the value and </plist>.
+      rejects(`<dict><key>k</key><string>v</string></dict>${space}`, /expected <\/plist>/)
+    }
+    expect(() =>
+      asStrings('<dict><key>k</key>\u00a0<string>v</string></dict>'),
+    ).toThrow(/unexpected U\+00A0, expected a tag at line 4/)
+    // Before <plist> too: "Unexpected character ... at line 1".
+    rejectsFile(`\u00a0${plist('<dict></dict>')}`, 1)
+    rejectsFile(plist('<dict></dict>').replace('<plist', '\u00a0<plist'), 3)
+  })
+
+  it('still reads a no-break space inside a value or key', () => {
+    const one = (body: string) => asStrings(body).map((e) => [e.key, e.value])
+    expect(one('<dict><key>k\u00a0</key><string>a\u00a0b</string></dict>')).toEqual([
+      ['k\u00a0', 'a\u00a0b'],
+    ])
+    // And after </plist>, where CF has stopped reading.
+    expect(
+      parseStringsFile(
+        'App/de.lproj/L.strings',
+        Buffer.from(`${plist('<dict><key>k</key><string>v</string></dict>')}\u00a0\n`),
+      ).map((e) => e.value),
+    ).toEqual(['v'])
+  })
+
+  it('rejects a declaration inside <plist>, or anything but a DOCTYPE before it', () => {
+    // "Encountered unexpected EOF"
+    rejects('<dict><key>k</key><![CDATA[x]]><string>v</string></dict>', /declaration inside/)
+    rejects('<dict><key>k</key><![CDATA[]]><string>v</string></dict>')
+    rejects('<dict><key>k</key><!ELEMENT x ANY><string>v</string></dict>')
+    rejects('<dict><key>k</key><!DOCTYPE x><string>v</string></dict>')
+    // "Malformed DTD on line 2" and "Encountered unknown tag foo on line 2"
+    const head = '<?xml version="1.0" encoding="UTF-8"?>\n'
+    const body = '<plist version="1.0"><dict></dict></plist>\n'
+    rejectsFile(`${head}<![CDATA[x]]>\n${body}`, 2, /before <plist>/)
+    rejectsFile(`${head}<!ELEMENT x ANY>\n${body}`, 2)
+    rejectsFile(`${head}<!doctype plist>\n${body}`, 2)
+    rejectsFile(`${head}<foo/>\n${body}`, 2, /expected <plist>, found <foo>/)
+    // Still read, as plutil reads them: comments, PIs, repeated DOCTYPEs.
+    const ok = `${head}<!-- c --><?pi?>\n<!DOCTYPE plist>\n<!DOCTYPE plist>\n${body}`
+    expect(parseStringsdictFile('App/de.lproj/L.stringsdict', Buffer.from(ok))).toEqual([])
+  })
+
+  it('rejects an element CoreFoundation does not know', () => {
+    // "Encountered unknown tag strng on line 4"
+    rejects('<dict><key>k</key><strng>v</strng></dict>', /unknown tag <strng>/)
+    rejects('<dict><key>k</key><foo/></dict>')
+    rejects('<dict><key>k</key><String>v</String></dict>')
+    // Every type it does know still reads.
+    const known = '<integer>1</integer><real>1.5</real><true/><false></false><data>AAAA</data>'
+    expect(
+      parseStringsdictFile(
+        'App/de.lproj/L.stringsdict',
+        Buffer.from(plist(`<dict><key>k</key><array>${known}<date>2020-01-01T00:00:00Z</date></array></dict>`)),
+      ),
+    ).toEqual([])
   })
 
   it('still reads what CoreFoundation reads', () => {

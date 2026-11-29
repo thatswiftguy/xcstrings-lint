@@ -508,14 +508,17 @@ function parsePlist(
   fail: (offset: number, message: string) => never,
 ): PlistValue | undefined {
   let i = 0
-  // Once a search for `]` has come back empty, every later one would too.
-  // Remembering that keeps a file of many `<![` declarations linear instead of
-  // rescanning to the end of the file for each one.
-  let noCloseBracketFrom = Infinity
+  // Set once `<plist>` is read: between its elements CF takes comments and
+  // processing instructions, but no declaration.
+  let inPlist = false
 
+  // Only XML's four whitespace characters separate elements. CF rejects a
+  // no-break space (Option-Space), form feed, vertical tab or U+2028 there
+  // ("unexpected character ... while looking for open tag"), and the whole
+  // table then fails to load.
   const skipTrivia = (): void => {
     for (;;) {
-      while (i < text.length && /\s/.test(text[i] as string)) i++
+      while (i < text.length && XML_SPACE.has(text[i] as string)) i++
       if (text.startsWith('<!--', i)) {
         const end = text.indexOf('-->', i + 4)
         i = end === -1 ? text.length : end + 3
@@ -527,29 +530,18 @@ function parsePlist(
         continue
       }
       if (text.startsWith('<!', i)) {
-        // DOCTYPE, possibly with an internal subset in brackets. The `[` only
-        // counts inside this declaration, so look for it no further than its
-        // `>` -- an unbounded search runs to the end of the file every time.
+        // The one declaration CF takes is a `<!DOCTYPE ...>` before
+        // `<plist>`, and not one with an internal subset in brackets.
+        // `<![CDATA[`, `<!ELEMENT`, or any of them inside `<plist>`, makes
+        // it reject the file.
         const close = text.indexOf('>', i)
-        const end = close === -1 ? text.length : close
-        let bracket = -1
-        for (let j = i + 2; j < end; j++) {
-          if (text[j] === '[') {
-            bracket = j
-            break
-          }
+        const declaration = text.slice(i, close === -1 ? text.length : close)
+        if (inPlist) fail(i, 'unexpected "<!" declaration inside <plist>')
+        if (!declaration.startsWith('<!DOCTYPE') || close === -1) {
+          fail(i, 'unexpected "<!" declaration before <plist>')
         }
-        if (bracket !== -1 && close !== -1) {
-          let endSubset = -1
-          if (bracket < noCloseBracketFrom) {
-            endSubset = text.indexOf(']', bracket)
-            if (endSubset === -1) noCloseBracketFrom = bracket
-          }
-          const after = text.indexOf('>', endSubset === -1 ? bracket : endSubset)
-          i = after === -1 ? text.length : after + 1
-        } else {
-          i = close === -1 ? text.length : close + 1
-        }
+        if (declaration.includes('[')) fail(i, 'a <!DOCTYPE> with an internal subset')
+        i = close + 1
         continue
       }
       return
@@ -563,9 +555,11 @@ function parsePlist(
     offset: number
   }
 
-  const readTag = (): Tag | undefined => {
+  /** The next tag, or undefined at the end of the file. */
+  const readTag = (expected = 'a tag'): Tag | undefined => {
     skipTrivia()
-    if (i >= text.length || text[i] !== '<') return undefined
+    if (i >= text.length) return undefined
+    if (text[i] !== '<') fail(i, `unexpected ${describeCharacter(text, i)}, expected ${expected}`)
     const offset = i
     const end = text.indexOf('>', i)
     if (end === -1) fail(i, 'unterminated tag')
@@ -627,6 +621,9 @@ function parsePlist(
     // Where a value belongs, a close tag means the value is missing:
     // `<array></dict>` would otherwise read on as a dictionary.
     if (tag.closing) fail(tag.offset, `unexpected </${tag.name}> where a value belongs`)
+    // CF rejects the whole file at a tag it does not know ("unknown tag
+    // strng"), so a misspelled `<strng>` loses every string in the table.
+    if (!PLIST_TAGS.has(tag.name)) fail(tag.offset, `unknown tag <${tag.name}>`)
     if (tag.selfClosing) {
       // The empty value, not an unknown one: plutil and Xcode write an empty
       // dictionary as `<dict/>`, and CF reads `<string/>` as "". Anything else
@@ -681,9 +678,14 @@ function parsePlist(
     }
   }
 
-  let tag = readTag()
-  while (tag && tag.name !== 'plist') tag = readTag()
+  const tag = readTag('<plist>')
   if (!tag) return undefined
+  // CF knows no element but a plist's own: `<foo/>` before `<plist>` is an
+  // "unknown tag".
+  if (tag.closing || tag.name !== 'plist') {
+    fail(tag.offset, `expected <plist>, found <${tag.closing ? '/' : ''}${tag.name}>`)
+  }
+  inPlist = true
 
   const inner = readTag()
   if (!inner || (inner.closing && inner.name === 'plist')) return undefined
@@ -693,14 +695,9 @@ function parsePlist(
   // only comments and whitespace between: a missing close tag ("unexpected
   // EOF"), stray text, or a second value ("plist can only include one
   // object"). It stops reading at `</plist>`, so whatever follows is ignored.
-  const close = readTag()
+  const close = readTag('</plist>')
   if (!close) {
-    fail(
-      i,
-      i < text.length
-        ? 'unexpected text, expected </plist>'
-        : 'expected </plist> before the end of the file',
-    )
+    fail(i, 'expected </plist> before the end of the file')
   } else if (!close.closing) {
     fail(
       close.offset,
@@ -712,8 +709,35 @@ function parsePlist(
   return root
 }
 
+/** Every element CF reads in a property list; it rejects a file with any other. */
+const PLIST_TAGS = new Set([
+  'plist',
+  'dict',
+  'key',
+  'array',
+  'string',
+  'integer',
+  'real',
+  'true',
+  'false',
+  'date',
+  'data',
+])
+
 /** Whitespace as XML, and so CF, defines it. */
 const XML_SPACE = new Set([' ', '\t', '\r', '\n'])
+
+/**
+ * One character for a message. One that does not show, or shows as a plain
+ * space, is named by code point: a no-break space quoted would read `" "`.
+ */
+function describeCharacter(text: string, offset: number): string {
+  const code = text.codePointAt(offset) ?? 0
+  const char = String.fromCodePoint(code)
+  return /^[\p{L}\p{N}\p{P}\p{S}]$/u.test(char)
+    ? `"${char}"`
+    : `U+${code.toString(16).toUpperCase().padStart(4, '0')}`
+}
 
 /** What may follow `<` in a close tag: `/`, the name, then whitespace only. */
 const CLOSE_TAG_BODY = /^\/[^\s/>]+[ \t\r\n]*$/
