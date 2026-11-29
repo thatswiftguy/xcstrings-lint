@@ -965,6 +965,32 @@ describe('sticky comment', () => {
     })
   })
 
+  it('names a Base.lproj table\'s plural issue as the source\'s, out of the target counts', () => {
+    // Base.lproj plurals are checked against the development language's
+    // grammar and reported under `Base`, which is no target language.
+    const plurals = (forms: string) =>
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>files</key><dict>' +
+      '<key>NSStringLocalizedFormatKey</key><string>%#@n@</string><key>n</key><dict>' +
+      '<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+      `<key>NSStringFormatValueTypeKey</key><string>d</string>${forms}</dict></dict></dict></plist>`
+    const files = [
+      ['App/Base.lproj/L.stringsdict', plurals('<key>other</key><string>%d files</string>')],
+      [
+        'App/de.lproj/L.stringsdict',
+        plurals('<key>one</key><string>%d Datei</string><key>other</key><string>%d Dateien</string>'),
+      ],
+    ].map(([path, text]) => ({ path: path!, buffer: Buffer.from(text!, 'utf8') }))
+    const resolved = parseConfig('pluralCoverage: error')
+    const result = analyze(assembleLegacyCatalogs(files), resolved)
+    const report = buildReport(result, { config: resolved, mode: 'full', threshold: 100, filesScanned: 2 })
+    expect(report.blocking.map((i) => [i.class, i.language])).toEqual([['pluralCoverage', 'Base']])
+    expect(report.result.languages).toEqual(['de'])
+    expect(renderComment(report)).toContain('**1 issue** — 1 key in the source language.')
+    const summary = renderSummary(report)
+    expect(summary).toContain('| `Base` (source) | 1 | **1** |')
+    expect(summary.slice(summary.indexOf('### Coverage'))).not.toContain('`Base`')
+  })
+
   it('never lets catalog text render as live Markdown', () => {
     // Keys are often the English text, so they carry HTML, links and handles;
     // a translator controls the `%#@...@` text quoted in a specifier message.
