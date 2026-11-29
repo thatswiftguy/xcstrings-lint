@@ -1,5 +1,11 @@
 import type { AnalysisResult } from './analyze.js'
-import { STATE_ISSUE_CLASSES, type Issue, type IssueClass, type ReportedSeverity } from './types.js'
+import {
+  STATE_ISSUE_CLASSES,
+  STRUCTURAL_ISSUE_CLASSES,
+  type Issue,
+  type IssueClass,
+  type ReportedSeverity,
+} from './types.js'
 
 /**
  * Telling a developer which problems are theirs.
@@ -160,6 +166,14 @@ export function compareIssues(
  * of the same kind and no more severe than itself. One that was more severe
  * is still credited: a crash that becomes a width warning was fixed, and the
  * warning is new.
+ *
+ * A translation emptied or removed takes every problem inside it along, and
+ * fixes none of them: a width warning, a plural short of a category, a copy
+ * of the source. So a new untranslated issue on a pair accounts for every
+ * left-over structural issue there no more severe than itself -- all of
+ * them, since they all went at once. A crash whose translation is removed is
+ * not credited either; nothing was repaired. A translation that is now
+ * needs_review or stale is still there, and what was fixed in it counts.
  */
 function madeWorse(
   newIssues: Issue[],
@@ -195,7 +209,27 @@ function madeWorse(
     const [base] = best === -1 ? [] : pool.splice(best, 1)
     if (base) worse.add(base)
   }
+
+  const untranslated = new Map<string, number>()
+  for (const issue of newIssues) {
+    if (!INCOMPLETE_CLASSES.has(issue.class)) continue
+    const pair = issuePair(issue)
+    untranslated.set(pair, Math.max(untranslated.get(pair) ?? 0, SEVERITY_RANK[issue.severity]))
+  }
+  for (const issue of leftOver) {
+    if (!STRUCTURAL_CLASSES.has(issue.class)) continue
+    const rank = untranslated.get(issuePair(issue, renames?.get(issue.catalog)))
+    if (rank !== undefined && SEVERITY_RANK[issue.severity] <= rank) worse.add(issue)
+  }
   return worse
+}
+
+const INCOMPLETE_CLASSES: ReadonlySet<IssueClass> = new Set(['missing', 'empty', 'new'])
+const STRUCTURAL_CLASSES: ReadonlySet<IssueClass> = new Set(STRUCTURAL_ISSUE_CLASSES)
+
+/** The (catalog, key, language) an issue is on. */
+function issuePair(issue: Issue, catalog: string = issue.catalog): string {
+  return JSON.stringify([catalog, issue.key, issue.language ?? null])
 }
 
 /**

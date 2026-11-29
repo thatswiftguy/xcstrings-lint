@@ -305,6 +305,54 @@ describe('a change that makes an existing problem worse', () => {
     expect(input.newIssues.map(describeIssue)).toEqual(['warn:formatSpecifier:items:de'])
   })
 
+  it.each([
+    ['removed', {}, 'missing'],
+    ['emptied', { de: unit('') }, 'empty'],
+  ])('credits nothing in a translation that is %s', (_, de, expected) => {
+    // Regression: the width warning in it was "fixed by this change" beside
+    // the new gap -- "1 new issue ... 1 issue fixed", with nothing repaired.
+    const input = ratchet({
+      base: text({ items: { en: unit('%lld items'), de: unit('%d Elemente'), fr: unit('%lld') } }),
+      head: text({ items: { en: unit('%lld items'), fr: unit('%lld'), ...de } }),
+    })
+    expect(input.newIssues.map(describeIssue)).toEqual([`error:${expected}:items:de`])
+    expect(input.fixed).toEqual([])
+  })
+
+  it('credits nothing in a language the change drops', () => {
+    // ru was a plural short of `many`, a warning; it is now missing.
+    const files = (ru: boolean) =>
+      text({
+        files: {
+          en: plural({ one: '%lld file', other: '%lld files' }),
+          de: plural({ one: '%lld Datei', other: '%lld Dateien' }),
+          ...(ru ? { ru: plural({ one: '%lld файл', other: '%lld файла' }) } : {}),
+        },
+      })
+    const input = ratchet({ base: files(true), head: files(false) })
+    expect(input.newIssues.map(describeIssue)).toEqual(['error:missing:files:ru'])
+    expect(input.fixed).toEqual([])
+  })
+
+  it('credits nothing in a crashing translation that is removed', () => {
+    // The crash is gone, but nothing was repaired: the string is untranslated.
+    const input = ratchet({
+      base: text({ items: { en: unit('%lld items'), de: unit('%@ Elemente'), fr: unit('%lld') } }),
+      head: text({ items: { en: unit('%lld items'), fr: unit('%lld') } }),
+    })
+    expect(input.newIssues.map(describeIssue)).toEqual(['error:missing:items:de'])
+    expect(input.fixed).toEqual([])
+  })
+
+  it('still credits a width fix in a translation now flagged for review', () => {
+    const input = ratchet({
+      base: text({ items: { en: unit('%lld items'), de: unit('%d Elemente') } }),
+      head: text({ items: { en: unit('%lld items'), de: unit('%lld Elemente', 'needs_review') } }),
+    })
+    expect(input.newIssues.map(describeIssue)).toEqual(['warn:needsReview:items:de'])
+    expect(input.fixed.map(describeIssue)).toEqual(['warn:formatSpecifier:items:de'])
+  })
+
   it('credits the branch that was fixed, not the one that was made worse', () => {
     const files = (one: string, other: string) =>
       text({
