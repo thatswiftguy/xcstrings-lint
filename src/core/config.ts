@@ -97,7 +97,7 @@ const fileSchema = z
       .min(1, 'must list at least one glob')
       // Negated entries only take files away; with nothing else listed, the
       // check would match nothing at all.
-      .refine((paths) => paths.some((pattern) => !pattern.startsWith('!')), {
+      .refine((paths) => paths.length === 0 || paths.some((pattern) => !pattern.startsWith('!')), {
         message: 'must list at least one glob that is not negated with "!"',
       })
       .optional(),
@@ -342,11 +342,11 @@ export function pathGlobs(config: ResolvedConfig): { include: string[]; exclude:
 /**
  * A matcher that also matches everything beneath a matching directory.
  *
- * `Tests`, `UITests` and `**` + `/Fixtures` name directories, and a directory
- * walk -- fast-glob's, or git's own .gitignore -- skips everything under them.
- * picomatch only ever tests the whole path, so on its own it lets those files
- * straight back in on the base side, which lists files through git rather than
- * by walking directories.
+ * An ignore such as `Tests`, or `Fixtures` at any depth, names a directory,
+ * and a directory walk -- fast-glob's, or git's own for .gitignore -- skips
+ * everything under it. picomatch only ever tests the whole path, so on its own
+ * it let those files straight back in on the base side, which lists files
+ * through git rather than by walking directories.
  */
 function matchesOrUnder(patterns: string[]): (path: string) => boolean {
   if (patterns.length === 0) return () => false

@@ -153,6 +153,8 @@ describe('invalid configuration', () => {
 
   it('rejects an empty paths list', () => {
     expect(message('paths: []')).toContain('must list at least one glob')
+    // Once: an empty list is not also "only negated globs".
+    expect(message('paths: []')).not.toContain('negated')
   })
 
   it('reports a YAML syntax error with a line, once', () => {
