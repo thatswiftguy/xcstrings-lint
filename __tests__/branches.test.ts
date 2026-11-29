@@ -646,6 +646,20 @@ describe('substitution branches', () => {
       ])
     })
 
+    it('lets a source repeat a name on purpose and leave out the count', () => {
+      // Foundation shows "Ann invited some people. Thanks, Ann!" for both: the
+      // repeated %1$@ reads no count, so nothing points to a lost argument.
+      const issues = formatIssues({
+        '%@ invited %lld people': {
+          localizations: {
+            en: unit('%1$@ invited some people. Thanks, %1$@!'),
+            de: unit('%1$@ hat Leute eingeladen. Danke, %1$@!'),
+          },
+        },
+      })
+      expect(issues).toEqual([])
+    })
+
     it('still lets a source leave out its last argument', () => {
       const issues = formatIssues({
         '%lld photos and %lld videos': {

@@ -5,7 +5,9 @@ import {
   isFormatString,
   parseFormatSpecifiers,
   type FormatMismatch,
+  type FormatSpecifier,
   type SubstitutionTable,
+  type TypeClass,
 } from '../parse/format-specifiers.js'
 import { leafLabel, leafPathLabel } from '../parse/value-node.js'
 import type { CatalogEntry, CatalogFormat, LanguageCode, Leaf, Substitution } from '../types.js'
@@ -149,17 +151,21 @@ export const formatSpecifierRule: Rule = {
       // German copy of the English mistake passed.
       const broken = new Set<Leaf>()
       if (keyIsTheContract(assessment.catalog.format, entry, source.explicit)) {
+        const keySpecifiers = parseFormatSpecifiers(entry.key)
         for (const leaf of references) {
           if (leaf.substitution !== undefined) continue
           // A plural branch may say the count in words, and an unused last
           // argument reads nothing wrong; everything else is a break. So is an
           // argument left unread because another is read twice.
-          const reread = rereadIn(leaf.unit.value, source.substitutions)
           const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
             targetSubstitutions: source.substitutions,
             formatted: true,
           }).flatMap((mismatch) => {
             if (mismatch.kind !== 'missing') return [mismatch]
+            const expected = keySpecifiers.find(
+              (specifier) => specifier.position === mismatch.position,
+            )
+            const reread = rereadIn(leaf.unit.value, source.substitutions, expected?.typeClass)
             if (reread === undefined) return []
             return [{ ...mismatch, message: `${mismatch.message}; ${reread}` }]
           })
@@ -545,13 +551,20 @@ function keyArgument(
 }
 
 /**
- * What a source string reads twice, when it does: then an argument of the key
- * it reads none of is not one it chose to leave out. xcstringstool writes an
- * unpositioned `%#@photos@` with argNum 1 as `%1$#@photos@` and does not
- * renumber the `%lld` after it, so `%#@photos@ and %lld videos` shows "5
- * photos and 5 videos" for (5, 3), and never reads the 3.
+ * What a source string reads twice, when that is why it leaves out an argument
+ * of the key: xcstringstool writes an unpositioned `%#@photos@` with argNum 1
+ * as `%1$#@photos@` and does not renumber the `%lld` after it, so `%#@photos@
+ * and %lld videos` shows "5 photos and 5 videos" for (5, 3), and never reads
+ * the 3. Only a re-read of the left-out argument's type counts: `%1$@ invited
+ * some people. Thanks, %1$@!` repeats a name on purpose and leaves out the
+ * count, which a source may do.
  */
-function rereadIn(value: string, substitutions: SubstitutionTable | undefined): string | undefined {
+function rereadIn(
+  value: string,
+  substitutions: SubstitutionTable | undefined,
+  expected: TypeClass | undefined,
+): string | undefined {
+  if (expected === undefined || expected === 'unknown') return undefined
   const specifiers = parseFormatSpecifiers(value, { substitutions })
   const read = new Set<number>()
   for (const specifier of specifiers) {
@@ -560,11 +573,10 @@ function rereadIn(value: string, substitutions: SubstitutionTable | undefined): 
       read.add(position)
       continue
     }
-    const placed = specifiers.find(
-      (other) =>
-        other.position === position &&
-        other.kind === 'substitution' &&
-        !/^%\d+\$/.test(other.raw),
+    const colliding = specifiers.filter((other) => other.position === position)
+    if (!colliding.some((other) => typeOf(other, substitutions) === expected)) continue
+    const placed = colliding.find(
+      (other) => other.kind === 'substitution' && !/^%\d+\$/.test(other.raw),
     )
     const why =
       placed === undefined
@@ -573,6 +585,18 @@ function rereadIn(value: string, substitutions: SubstitutionTable | undefined): 
     return `${specifier.raw} reads argument ${position} again${why}`
   }
   return undefined
+}
+
+/** The type a specifier reads; a substitution's is its formatSpecifier's. */
+function typeOf(
+  specifier: FormatSpecifier,
+  substitutions: SubstitutionTable | undefined,
+): TypeClass | undefined {
+  if (specifier.kind !== 'substitution') return specifier.typeClass
+  const name = specifier.substitutionName
+  const written = name === undefined ? undefined : substitutions?.[name]?.formatSpecifier
+  if (written === undefined) return undefined
+  return parseFormatSpecifiers(`%${written}`)[0]?.typeClass
 }
 
 /**
