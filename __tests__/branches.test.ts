@@ -998,7 +998,9 @@ describe('a substitution that is not all there', () => {
           en: unit('%lld files'),
           de: {
             ...unit('%lld Dateien'),
-            substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one: '%arg Datei' }) } },
+            substitutions: {
+              files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one: '%arg Datei' }) },
+            },
           },
         },
       },
@@ -1144,7 +1146,12 @@ describe('a substitution that is not all there', () => {
       const { issues, coverage } = check({
         de,
         fr: plural({ one: '%lld fichier', other: '%lld fichiers' }),
-        ru: plural({ one: '%lld файл', few: '%lld файла', many: '%lld файлов', other: '%lld файла' }),
+        ru: plural({
+          one: '%lld файл',
+          few: '%lld файла',
+          many: '%lld файлов',
+          other: '%lld файла',
+        }),
       })
       expect(issues).toEqual([])
       for (const language of ['de', 'fr', 'ru']) {
@@ -1154,7 +1161,12 @@ describe('a substitution that is not all there', () => {
 
     it('accepts it where the source says more around the one number', () => {
       for (const [key, root, argNum, translation] of [
-        ['Found %lld files', 'Found %#@files@', 1, plural({ one: '%lld Datei gefunden', other: '%lld Dateien gefunden' })],
+        [
+          'Found %lld files',
+          'Found %#@files@',
+          1,
+          plural({ one: '%lld Datei gefunden', other: '%lld Dateien gefunden' }),
+        ],
         [
           '%@ uploaded %lld photos',
           '%1$@ uploaded %2$#@files@',
@@ -1179,7 +1191,10 @@ describe('a substitution that is not all there', () => {
 
     it('does not guess which of two numbers a plural varies by', () => {
       // xcstringstool cannot infer it either, and asks for a substitution.
-      const source = withFiles('%1$lld of %2$#@files@', { argNum: 2, forms: { one: '%arg file', other: '%arg files' } })
+      const source = withFiles('%1$lld of %2$#@files@', {
+        argNum: 2,
+        forms: { one: '%arg file', other: '%arg files' },
+      })
       const translation = plural({ one: '%1$lld von %2$lld Datei', other: '%1$lld von %2$lld Dateien' })
       const { issues } = analyzeStrings({
         '%lld of %lld files': { localizations: { en: source, de: translation } },
@@ -1283,8 +1298,14 @@ describe('a substitution that is not all there', () => {
     // same German entry a blocking `missing`.
     const { issues, coverage } = analyze(
       assembleLegacyCatalogs([
-        { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(files(forms('%d Datei', '%d Dateien')))) },
-        { path: 'App/fr.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(format + files(forms('%d fichier', '%d fichiers')))) },
+        {
+          path: 'App/de.lproj/L.stringsdict',
+          buffer: Buffer.from(stringsdict(files(forms('%d Datei', '%d Dateien')))),
+        },
+        {
+          path: 'App/fr.lproj/L.stringsdict',
+          buffer: Buffer.from(stringsdict(format + files(forms('%d fichier', '%d fichiers')))),
+        },
       ]),
       defaultConfig(),
     )
