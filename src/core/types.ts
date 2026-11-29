@@ -24,7 +24,12 @@ export type ExtractionState =
   | 'stale'
   | (string & {})
 
-export type VariationKind = 'plural' | 'device'
+/**
+ * How a string varies. `width` is the String Catalog form of a stringsdict
+ * `NSStringVariableWidthRuleType`: branches keyed by a width in ems (`1`,
+ * `20`), which Xcode writes when it migrates one.
+ */
+export type VariationKind = 'plural' | 'device' | 'width'
 
 /** A point in a file, for annotations. Lines and columns are 1-based. */
 export interface SourceLocation {
@@ -56,7 +61,10 @@ export interface ValueNode {
 
 export interface VariationNode {
   kind: VariationKind
-  /** CLDR plural category (`one`, `few`, ...) or device class (`iphone`, ...) -> child. */
+  /**
+   * CLDR plural category (`one`, `few`, ...), device class (`iphone`, ...) or
+   * width (`20`) -> child.
+   */
   branches: Record<string, ValueNode>
 }
 

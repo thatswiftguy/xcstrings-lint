@@ -101,6 +101,72 @@ describe('variations', () => {
   })
 })
 
+describe('width variations', () => {
+  // The shape Xcode's own "Migrate to String Catalog" writes for a stringsdict
+  // NSStringVariableWidthRuleType, and xcstringstool compiles back to one.
+  const unit = (value: string, state = 'translated') => ({ stringUnit: { state, value } })
+  const widths = (branches: Record<string, unknown>) => ({ variations: { width: branches } })
+  const english = widths({ 1: unit('Welcome'), 20: unit('Welcome to the app') })
+  const catalog = (de: unknown, en: unknown = english) =>
+    parseXcstrings(
+      'App/L.xcstrings',
+      JSON.stringify({
+        sourceLanguage: 'en',
+        version: '1.3',
+        strings: { welcome_banner: { extractionState: 'migrated', localizations: { en, de } } },
+      }),
+    )
+  const issuesFor = (de: unknown, en?: unknown) =>
+    analyze([catalog(de, en)], defaultConfig()).issues.map((i) => [i.class, i.language, i.detail])
+
+  it('reads them as a width group rather than dropping them', () => {
+    const de = catalog(widths({ 1: unit('Willkommen'), 20: unit('Willkommen in der App') }))
+      .entries[0]!.localizations.de!
+    expect(de.variations!.map((g) => g.kind)).toEqual(['width'])
+    expect(collectLeaves(de).map((l) => [leafPathLabel(l.path), l.unit.value])).toEqual([
+      ['width.1', 'Willkommen'],
+      ['width.20', 'Willkommen in der App'],
+    ])
+  })
+
+  it('still drops a kind xcstringstool rejects', () => {
+    const gendered = catalog({ variations: { gender: { male: unit('Er') } } })
+    expect(gendered.entries[0]!.localizations.de!.variations).toBeUndefined()
+  })
+
+  it('finds nothing wrong with a complete translation, and no orphan either', () => {
+    const complete = catalog(widths({ 1: unit('Willkommen'), 20: unit('Willkommen in der App') }))
+    const { issues, coverage } = analyze([complete], defaultConfig())
+    expect(issues).toEqual([])
+    expect(coverage.de).toMatchObject({ translated: 1, percent: 100 })
+  })
+
+  it('checks each width branch on its own', () => {
+    expect(issuesFor(widths({ 1: unit('Willkommen'), 20: unit('') }))).toEqual([
+      ['empty', 'de', 'width.20'],
+    ])
+    expect(issuesFor(widths({ 1: unit('Willkommen'), 20: unit('Willkommen', 'new') }))).toEqual([
+      ['new', 'de', 'width.20'],
+    ])
+  })
+
+  it('finds width groups nested under a device, and plurals nested under a width', () => {
+    const nested = catalog({
+      variations: {
+        device: {
+          iphone: widths({
+            1: { variations: { plural: { one: unit('%lld Ding'), other: unit('%lld Dinge') } } },
+          }),
+        },
+      },
+    }).entries[0]!.localizations.de!
+    expect([...leafShape(nested)]).toEqual([
+      'device.iphone / width.1 / plural.one',
+      'device.iphone / width.1 / plural.other',
+    ])
+  })
+})
+
 describe('substitutions', () => {
   it('parses named substitutions with their own plural trees', () => {
     const catalog = parse('variations.xcstrings')

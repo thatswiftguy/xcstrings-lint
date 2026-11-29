@@ -15,7 +15,9 @@ import {
   type VariationNode,
 } from '../types.js'
 
-const VARIATION_KINDS = new Set<string>(['plural', 'device'])
+// Every kind xcstringstool compiles. It rejects any other with "Invalid
+// combination of variation type", so an unknown kind is never content.
+const VARIATION_KINDS = new Set<string>(['plural', 'device', 'width'])
 
 /**
  * Parse a `.xcstrings` String Catalog.
