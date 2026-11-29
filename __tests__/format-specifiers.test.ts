@@ -356,10 +356,39 @@ describe('a literal percent sign in a string nothing formats', () => {
     expect(compareFormatSpecifiers('Half (50%) of it', "Bunun %50'si")).toEqual([])
   })
 
+  it('accepts German, which runs the % into a suffix', () => {
+    // Duden spells it `50%ig`; nothing formats the string, so it shows as is.
+    expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu 50%iger Rabatt')).toEqual([])
+    expect(compareFormatSpecifiers('100% secure', '100%ige Sicherheit')).toEqual([])
+    expect(compareFormatSpecifiers('Fully secure', '100%ig sicher')).toEqual([])
+    expect(compareFormatSpecifiers('Up to 50% off', 'Hasta 50%de descuento')).toEqual([])
+  })
+
   it('still reports a real specifier a translation invents', () => {
     expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu %@ Rabatt')).toEqual([
       expect.objectContaining({ kind: 'extra', position: 1, found: '%@' }),
     ])
+    // A placeholder, not a suffix: it has a length, a position, or no word after it.
+    for (const [target, found] of [
+      ['%@s Rabatt', '%@'],
+      ['%lldx Rabatt', '%lld'],
+      ['%1$dx Rabatt', '%1$d'],
+      ['%d Rabatt', '%d'],
+      ['Rabatt: %d', '%d'],
+    ]) {
+      expect(compareFormatSpecifiers('Discount', target!), target).toEqual([
+        expect.objectContaining({ kind: 'extra', position: 1, found }),
+      ])
+    }
+  })
+
+  it('still reads a % run into a word as an argument in a string that is formatted', () => {
+    expect(compareFormatSpecifiers('%lld%% off', '%lld %ige Ermäßigung')).toEqual([
+      expect.objectContaining({ kind: 'extra', position: 2, found: '%i' }),
+    ])
+    // And whether the source is formatted is still read strictly: `%dh %dm`
+    // is a duration with two arguments, not prose.
+    expect(isFormatString('%dh %dm')).toBe(true)
   })
 
   it('still reads `% d` as an argument in a string that is formatted', () => {
@@ -639,6 +668,8 @@ describe('through the whole check', () => {
       'Up to 50% off': {
         localizations: { de: unit('Bis zu 50 % Rabatt'), ru: unit('Скидка до 50%') },
       },
+      'Save 50% now': { localizations: { de: unit('Jetzt 50%ige Ersparnis') } },
+      'Fully secure': { localizations: { de: unit('100%ig sicher') } },
       sale_banner: {
         localizations: {
           en: unit('Save 50% today'),

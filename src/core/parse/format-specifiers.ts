@@ -174,6 +174,14 @@ export interface ScanOptions {
    * that is never formatted; see `isFormatString`.
    */
   literalPercents?: boolean
+  /**
+   * With `literalPercents`, also read a bare `%` and one conversion letter
+   * that run straight into a word as prose -- German `50%ige` and `100%ig`,
+   * Spanish `50%de`. Right for a translation of a string nothing formats,
+   * which shows it as typed. Not for deciding whether a string is formatted:
+   * `%dh %dm` would read as prose.
+   */
+  wordSuffixes?: boolean
 }
 
 /**
@@ -326,7 +334,14 @@ export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): 
     // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
     // Neither Swift nor Xcode ever writes that flag, so in a string nothing
     // formats it is prose: skip just the `%` and read on from there.
-    if (options.literalPercents && position === undefined && flags.includes(' ')) {
+    // `50%ige` scans as `%i` with a word after it. A placeholder someone
+    // means has a length (`%lld`), a position, or no letter straight after.
+    const suffix =
+      options.wordSuffixes === true &&
+      i === start + 2 &&
+      /[A-Za-z]/.test(conversion) &&
+      /\p{L}/u.test(value[i] ?? '')
+    if (options.literalPercents && position === undefined && (flags.includes(' ') || suffix)) {
       i = start + 1
       continue
     }
@@ -373,7 +388,8 @@ export function parseFormatSpecifiers(value: string, options: ScanOptions = {}):
  *
  * Known gap: with no space, `100%complete` and `50%off` still read as `%c`
  * and `%o`, because `%d` with no space before the next word is a real
- * specifier too.
+ * specifier too -- `%dh %dm`. A translation of a string this says is not
+ * formatted is read more leniently; see `ScanOptions.wordSuffixes`.
  */
 export function isFormatString(value: string): boolean {
   return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0
@@ -559,7 +575,7 @@ export function compareFormatSpecifiers(
   // which the source decides: a translator's unescaped `% d` in a formatted
   // string reads an argument that was never passed.
   const formatted = options.formatted ?? isFormatString(source)
-  const scanOptions = { literalPercents: !formatted }
+  const scanOptions = { literalPercents: !formatted, wordSuffixes: !formatted }
   const sourceScan = scanFormatSpecifiers(source, scanOptions)
   const targetScan = scanFormatSpecifiers(target, scanOptions)
   const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options
