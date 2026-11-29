@@ -188,21 +188,33 @@ export const formatSpecifierRule: Rule = {
             }
           }
 
-          // No source branches to go by -- the key is the source string --
-          // but the substitution says what its argument is, and the format
-          // string is held to the source through it. A branch may leave the
-          // argument out, but must not read it as something else.
-          if (declared === undefined) return undefined
+          // No source branches to go by -- the key is the source string, or
+          // only the translation has this substitution -- but the
+          // substitution says what its argument is, and the format string is
+          // held to the source through it. A branch may leave the argument
+          // out, but must not read it as something else.
+          //
+          // One declared with no formatSpecifier is typed by xcstringstool
+          // from the key's argument it reads, whatever the source language
+          // says, and its branches kept as written: `%@ Dateien` under the
+          // key `%lld files` crashed with nothing to compare it with.
+          const keyType =
+            declared === undefined && format === 'xcstrings'
+              ? keyArgument(entry.key, leaf.substitution, pair.leaves, substitutions)
+              : undefined
+          const argument = declared ?? keyType
+          if (argument === undefined) return undefined
           const mismatches = compareFormatSpecifiers('%arg', leaf.unit.value, {
             formatted: true,
-            sourceArgument: declared,
+            sourceArgument: argument,
             targetArgument: declared,
           }).filter((m) => m.kind !== 'missing' && m.kind !== 'extra')
+          const from = keyType === undefined ? '' : ', as the key does'
           return {
             reference: '%arg',
-            argument: declared,
+            argument,
             mismatches,
-            detail: `${leaf.substitution} reads %${declared}`,
+            detail: `${leaf.substitution} reads %${argument}${from}`,
           }
         }
 
@@ -372,6 +384,31 @@ function untypedSubstitutions(
     }
   }
   return [...found].map(([name, substitution]) => ({ name, substitution }))
+}
+
+/**
+ * The type xcstringstool gives a catalog substitution declared without one:
+ * the key's conversion at the argument the substitution reads -- `lld` for
+ * the key `%lld files`, even under an English `%d files`. With no number
+ * there it refuses the catalog ("Plural variation requires referencing the
+ * number"), so there is nothing to hold the branches to.
+ */
+function keyArgument(
+  key: string,
+  name: string,
+  leaves: Leaf[],
+  substitutions: Substitutions,
+): string | undefined {
+  if (!isFormatString(key)) return undefined
+  const reference = leaves
+    .filter((leaf) => leaf.substitution === undefined)
+    .flatMap((leaf) => parseFormatSpecifiers(leaf.unit.value, { substitutions }))
+    .find((specifier) => specifier.kind === 'substitution' && specifier.substitutionName === name)
+  if (reference === undefined) return undefined
+  const read = parseFormatSpecifiers(key).find(
+    (specifier) => specifier.kind === 'conversion' && specifier.position === reference.position,
+  )
+  return read?.conversion === undefined ? undefined : `${read.length ?? ''}${read.conversion}`
 }
 
 /**

@@ -1537,6 +1537,45 @@ describe('a substitution that is not all there', () => {
     expect(issues(de('eine Datei', '%lld Dateien'))).toEqual([])
   })
 
+  it('blocks an untyped substitution only the translation has whose branches misread the count', () => {
+    // Regression: with no source substitution to hold its branches to and no
+    // formatSpecifier of its own, a branch was compared with nothing.
+    // xcstringstool types it from the key's argument -- `lld` for `%lld
+    // files`, even under an English `%d files` -- and keeps `%@ Dateien` as
+    // written: German crashed for 5 files, at 100%.
+    const de = (root: string, argNum: number, one: string, other: string) => ({
+      ...unit(root),
+      substitutions: { files: { argNum, ...plural({ one, other }) } },
+    })
+    const issues = (key: string, en: unknown, localization: unknown) =>
+      analyzeStrings({ [key]: { localizations: { en, de: localization } } })
+        .issues.filter((i) => i.class === 'formatSpecifier' && i.language === 'de')
+        .map((i) => `${i.severity} ${i.message} | ${i.detail}`)
+    const english = plural({ one: '%lld file', other: '%lld files' })
+    expect(issues('%lld files', english, de('%#@files@', 1, '%@ Datei', '%@ Dateien'))).toEqual([
+      'error de [files / plural.one]: expected %arg at position 1, found %@ | files reads %lld, as the key does',
+      'error de [files / plural.other]: expected %arg at position 1, found %@ | files reads %lld, as the key does',
+    ])
+    // Under a plain English string, at the argument it reads.
+    const has = de('%@ hat %#@files@', 2, '%lld Datei', '%@ Dateien')
+    expect(issues('%@ has %lld files', unit('%@ has %lld files'), has)).toEqual([
+      'error de [files / plural.other]: expected %arg at position 1, found %@ | files reads %lld, as the key does',
+    ])
+    // Read as the key's type, it renders "5 Dateien".
+    const typed = de('%#@files@', 1, '%lld Datei', '%lld Dateien')
+    expect(issues('%lld files', unit('%d files'), typed)).toEqual([])
+    // One that declares its type is held to that, as before.
+    const declared = {
+      ...unit('%#@files@'),
+      substitutions: { files: { argNum: 1, formatSpecifier: 'lld', ...plural({ one: '%arg Datei', other: '%@ Dateien' }) } },
+    }
+    expect(issues('%lld files', english, declared)).toEqual([
+      'error de [files / plural.other]: expected %arg at position 1, found %@ | files reads %lld',
+    ])
+    // A key with no number to go by: xcstringstool refuses the catalog.
+    expect(issues('files', english, de('%#@files@', 1, '%@ Datei', '%@ Dateien'))).toEqual([])
+  })
+
   it('blocks a stringsdict entry with no format string in a table with no source file', () => {
     // Regression: with no en.lproj, the identifier key had no source string,
     // and the check for a format key only ran against one. German passed at
