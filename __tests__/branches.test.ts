@@ -602,3 +602,73 @@ describe('duplicate source strings in substitutions', () => {
     expect(issuesFor('photo')).toEqual(['files_count'])
   })
 })
+
+describe('plural coverage of a substitution', () => {
+  const counted = (files: Record<string, string>, folders: Record<string, string>) => ({
+    ...unit('%1$#@files@ in %2$#@folders@'),
+    substitutions: {
+      files: { argNum: 1, formatSpecifier: 'lld', ...plural(files) },
+      folders: { argNum: 2, formatSpecifier: 'lld', ...plural(folders) },
+    },
+  })
+  const en = counted(
+    { one: '%arg file', other: '%arg files' },
+    { one: '%arg folder', other: '%arg folders' },
+  )
+  const complete = { one: '%arg plik', few: '%arg pliki', many: '%arg plików', other: '%arg pliku' }
+  const short = { one: '%arg plik', other: '%arg pliku' }
+  const messages = (pl: unknown) =>
+    analyzeStrings({ '%lld files in %lld folders': { localizations: { en, pl } } })
+      .issues.filter((i) => i.class === 'pluralCoverage')
+      .map((i) => i.message)
+
+  it('names the substitution that is short', () => {
+    expect(messages(counted(complete, short))).toEqual([
+      'pl [folders] is missing the few, many plural categories',
+    ])
+  })
+
+  it('gives two short substitutions two different lines', () => {
+    expect(messages(counted(short, short))).toEqual([
+      'pl [files] is missing the few, many plural categories',
+      'pl [folders] is missing the few, many plural categories',
+    ])
+  })
+
+  it('names a stringsdict variable the same way', () => {
+    const variable = (name: string, forms: Record<string, string>) =>
+      `<key>${name}</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>` +
+      '<key>NSStringFormatValueTypeKey</key><string>d</string>' +
+      Object.entries(forms)
+        .map(([k, v]) => `<key>${k}</key><string>${v}</string>`)
+        .join('') +
+      '</dict>'
+    const table = (files: Record<string, string>, folders: Record<string, string>) =>
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>count</key><dict>' +
+      '<key>NSStringLocalizedFormatKey</key><string>%#@files@ in %#@folders@</string>' +
+      variable('files', files) +
+      variable('folders', folders) +
+      '</dict></dict></plist>'
+    const { issues } = analyze(
+      assembleLegacyCatalogs([
+        {
+          path: 'App/en.lproj/L.stringsdict',
+          buffer: Buffer.from(table({ one: '%d file', other: '%d files' }, { one: '%d folder', other: '%d folders' })),
+        },
+        {
+          path: 'App/pl.lproj/L.stringsdict',
+          buffer: Buffer.from(
+            table(
+              { one: '%d plik', few: '%d pliki', many: '%d plików', other: '%d pliku' },
+              { one: '%d folder', other: '%d folderów' },
+            ),
+          ),
+        },
+      ]),
+      defaultConfig(),
+    )
+    expect(issues.filter((i) => i.class === 'pluralCoverage').map((i) => i.message)).toEqual([
+      'pl [folders] is missing the few, many plural categories',
+    ])
+  })
+})

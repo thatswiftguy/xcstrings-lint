@@ -1,6 +1,7 @@
 import { missingPluralCategories } from '../cldr-plurals.js'
 import {
   findVariationGroups,
+  leafLabel,
   leafPathLabel,
   type FoundVariationGroup,
 } from '../parse/value-node.js'
@@ -36,7 +37,11 @@ export const pluralCoverageRule: Rule = {
           if (!known || missing.length === 0) continue
 
           const label = leafPathLabel(found.path)
-          const where = found.path.length > 0 ? ` [${label}]` : ''
+          // Named after the substitution it is in: a string with `files` and
+          // `folders` has a plural group in each, and two identical lines in
+          // the comment could not say which argument is short.
+          const named = leafLabel(found)
+          const where = named === '' ? '' : ` [${named}]`
           report({
             class: 'pluralCoverage',
             key: entry.key,
