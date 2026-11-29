@@ -1,6 +1,6 @@
 import type { CatalogParseError } from '../core/types.js'
 import { COMMENT_MARKER, truncate } from './comment.js'
-import { code, pluralise } from './model.js'
+import { code, escapeText, pluralise } from './model.js'
 
 /**
  * Reports for a run that stopped before it reached a verdict.
@@ -22,7 +22,9 @@ export function unreadableFiles(errors: CatalogParseError[]): RunProblem {
   return {
     headline: `Could not read ${pluralise(errors.length, 'catalog file')}, so this commit has no verdict.`,
     detail: [
-      ...errors.map((error) => `- ${code(error.file)} — ${error.message}`),
+      // The messages quote what could not be read -- keys, tags, values -- so
+      // they are escaped here as the job summary escapes them.
+      ...errors.map((error) => `- ${code(error.file)} — ${escapeText(error.message)}`),
       '',
       '_This is a file problem, not a translation gap._',
     ].join('\n'),

@@ -175,6 +175,22 @@ describe('a run that cannot reach a verdict', () => {
     })
   })
 
+  it('renders the catalog text an unreadable-file message quotes inert', async () => {
+    // Regression: the job summary escaped these messages and the comment did
+    // not, so a quoted key could ping someone, or open an HTML comment that hid
+    // the rest of the report.
+    const hostile = JSON.stringify({ sourceLanguage: 'en', strings: { '@octocat <!-- hi': 'flat' } })
+    await withProject({ 'App/L.xcstrings': hostile }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir })
+      expect(await runAction(rt)).toBe(2)
+      const comment = seen.comments[0]!
+      expect(comment).toContain('must be a JSON object')
+      expect(comment).not.toContain('@octocat')
+      expect(comment).toContain('&lt;!-- hi')
+      expect(isOurComment(comment)).toBe(true)
+    })
+  })
+
   it('still respects comment: false', async () => {
     await withProject({ 'App/L.xcstrings': conflicted }, async (dir) => {
       const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { comment: 'false' } })
