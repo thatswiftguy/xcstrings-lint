@@ -255,7 +255,10 @@ function assessPair(
  *
  * By name, which is what Xcode writes in every language. A stringsdict
  * variable is the translator's to name, though, and one renamed is still the
- * same argument: matched by where the two format strings reference them.
+ * same argument: matched by the argument each format string reads it at. In
+ * a catalog that is its argNum, not where it is written: xcstringstool
+ * compiles German `%#@fotos@ von %@` with argNum 2 to `%2$#@fotos@ von %@`,
+ * which translates an English `%@ has %#@photos@`.
  */
 function matchSubstitutions(
   source: SourceReference,
@@ -273,10 +276,10 @@ function matchSubstitutions(
 
   const taken = new Set(matched.values())
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
-  const sourcePositions = [...referencedPositions(sourceRoot)].filter(
+  const sourcePositions = [...referencedPositions(sourceRoot, source.substitutions)].filter(
     ([name]) => Object.hasOwn(sources, name) && !taken.has(name),
   )
-  const targetPositions = referencedPositions(targetRoot)
+  const targetPositions = referencedPositions(targetRoot, substitutions)
   for (const name of renamed) {
     const position = targetPositions.get(name)
     const counterparts = sourcePositions.filter(([, at]) => at === position)
@@ -288,11 +291,18 @@ function matchSubstitutions(
   return matched
 }
 
-/** The argument each `%#@name@` in these strings stands at, by name; the first wins. */
-function referencedPositions(leaves: Leaf[]): Map<string, number> {
+/**
+ * The argument each `%#@name@` in these strings reads, by name; the first
+ * wins. Read as the format check reads them, so the two agree on which
+ * substitution translates which.
+ */
+function referencedPositions(
+  leaves: Leaf[],
+  substitutions: Record<string, Substitution> | undefined,
+): Map<string, number> {
   const positions = new Map<string, number>()
   for (const leaf of leaves) {
-    for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+    for (const specifier of parseFormatSpecifiers(leaf.unit.value, { substitutions })) {
       const name = specifier.substitutionName
       if (specifier.kind === 'substitution' && name !== undefined && !positions.has(name)) {
         positions.set(name, specifier.position)

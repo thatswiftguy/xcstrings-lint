@@ -656,6 +656,56 @@ describe('substitution branches', () => {
     ])
   })
 
+  it('pairs a renamed catalog substitution by the argument its argNum reads', () => {
+    // Regression: renamed ones were paired by where they are written, which
+    // is not where xcstringstool reads them. German "%#@fotos@ von %@" with
+    // argNum 2 compiles to "%2$#@fotos@ von %@" and renders "5 Fotos von
+    // Anna", but was "missing photos / plural.one, photos / plural.other";
+    // the two-substitution reorder, "In 5 Ordnern: 1 Datei", was paired
+    // crosswise and blocked as two swapped argNums.
+    const photos = (root: string, name: string, one: string, other: string) =>
+      substituted(root, { [name]: { argNum: 2, formatSpecifier: 'lld', forms: { one, other } } })
+    const anna = analyzeStrings({
+      '%@ has %lld photos': {
+        localizations: {
+          en: photos('%@ has %#@photos@', 'photos', '%arg photo', '%arg photos'),
+          de: photos('%#@fotos@ von %@', 'fotos', '%arg Foto', '%arg Fotos'),
+        },
+      },
+    })
+    expect(anna.issues).toEqual([])
+    expect(anna.coverage.de).toMatchObject({ translated: 1 })
+
+    const lld = (argNum: number, one: string, other: string) => ({
+      argNum,
+      formatSpecifier: 'lld',
+      forms: { one, other },
+    })
+    const de = substituted('In %#@ordner@: %#@dateien@', {
+      dateien: lld(1, '%arg Datei', '%arg Dateien'),
+      ordner: lld(2, '%arg Ordner', '%arg Ordnern'),
+    })
+    const en = substituted('%#@files@ in %#@folders@', {
+      files: lld(1, '%arg file', '%arg files'),
+      folders: lld(2, '%arg folder', '%arg folders'),
+    })
+    const strings = { '%lld files in %lld folders': { localizations: { en, de } } }
+    expect(analyzeStrings(strings).issues).toEqual([])
+
+    // Still held to the branches of the one it translates.
+    const broken = analyzeStrings({
+      '%@ has %lld photos': {
+        localizations: {
+          en: photos('%@ has %#@photos@', 'photos', '%arg photo', '%arg photos'),
+          de: photos('%#@fotos@ von %@', 'fotos', '%arg Foto', '%@ Fotos'),
+        },
+      },
+    })
+    expect(described(broken.issues)).toEqual([
+      'error formatSpecifier %@ has %lld photos de source: %arg photos',
+    ])
+  })
+
   it('checks every branch of the substitutions xcstringstool writes under each device', () => {
     // Regression: an identical German copy of this read as eight errors.
     const device = (body: string) =>
