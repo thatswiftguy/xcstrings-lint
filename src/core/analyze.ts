@@ -102,6 +102,7 @@ export function analyze(
 
     const assessment = assessCatalog(catalog, {
       sourceLanguage,
+      developmentLanguage: development,
       targets: candidates.filter(
         (language) =>
           // A language whose file of this table the user ignored is not

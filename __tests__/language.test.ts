@@ -296,6 +296,33 @@ describe('one development language, and Base as its other name', () => {
     expect(developmentLanguage([xcstrings('de')], 'fr')).toBe('fr')
     expect(developmentLanguage([xcstrings('de')], 'Base')).toBe('de')
   })
+
+  it('checks the plural forms of a Base.lproj stringsdict in the development language', () => {
+    // Regression: CLDR has no `Base`, so a Base.lproj plural that forgot
+    // `one` -- "1 files" for every English user -- was never looked at.
+    const plurals = (forms: string) =>
+      '<?xml version="1.0"?><plist version="1.0"><dict><key>files</key><dict>' +
+      '<key>NSStringLocalizedFormatKey</key><string>%#@n@</string><key>n</key><dict>' +
+      '<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>' +
+      `<key>NSStringFormatValueTypeKey</key><string>d</string>${forms}</dict></dict></dict></plist>`
+    const files = {
+      'App/Base.lproj/L.stringsdict': plurals('<key>other</key><string>%d files</string>'),
+      'App/de.lproj/L.stringsdict': plurals(
+        '<key>one</key><string>%d Datei</string><key>other</key><string>%d Dateien</string>',
+      ),
+    }
+    check(files, '', (result) => {
+      const found = result.report.issues.filter((i) => i.class === 'pluralCoverage')
+      expect(found.map((i) => [i.language, i.message, i.detail])).toEqual([
+        ['Base', 'Base [n] is missing the one plural category', 'has other (Base is en)'],
+      ])
+    })
+    // Held to the development language's grammar, not to English's: Japanese
+    // has only `other`.
+    check(files, 'sourceLanguage: ja', (result) => {
+      expect(result.report.issues.filter((i) => i.class === 'pluralCoverage')).toEqual([])
+    })
+  })
 })
 
 describe('a table with no development-language file', () => {

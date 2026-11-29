@@ -1,4 +1,5 @@
 import { requiredPluralCategories } from './cldr-plurals.js'
+import { BASE } from './language.js'
 import { isFormatString, parseFormatSpecifiers } from './parse/format-specifiers.js'
 import { collectLeaves, findVariationGroups, leafLabel, leafPathLabel } from './parse/value-node.js'
 import {
@@ -98,6 +99,13 @@ export interface EntryAssessment {
 export interface CatalogAssessment {
   catalog: Catalog
   sourceLanguage: LanguageCode
+  /**
+   * The language the source strings are written in, for looking up its
+   * grammar: the source language, or for a table translated from Base.lproj,
+   * the development language. CLDR knows no `Base`, so a Base.lproj plural
+   * short of a category English needs went unchecked.
+   */
+  sourceLocale: LanguageCode
   /** Target languages assessed for this catalog, sorted, source excluded. */
   targets: LanguageCode[]
   /** Entries in scope: translatable and not ignored. */
@@ -106,6 +114,8 @@ export interface CatalogAssessment {
 
 export interface AssessOptions {
   sourceLanguage: LanguageCode
+  /** The scan's development language: what Base.lproj is written in. */
+  developmentLanguage: LanguageCode
   targets: LanguageCode[]
   /** Returns true for a key the user asked us to skip. */
   ignoresKey: (key: string) => boolean
@@ -113,6 +123,7 @@ export interface AssessOptions {
 
 export function assessCatalog(catalog: Catalog, options: AssessOptions): CatalogAssessment {
   const { sourceLanguage, ignoresKey } = options
+  const sourceLocale = sourceLanguage === BASE ? options.developmentLanguage : sourceLanguage
   const targets = options.targets.filter((language) => language !== sourceLanguage).sort()
 
   const entries: EntryAssessment[] = []
@@ -131,7 +142,7 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
     })
   }
 
-  return { catalog, sourceLanguage, targets, entries }
+  return { catalog, sourceLanguage, sourceLocale, targets, entries }
 }
 
 /**
