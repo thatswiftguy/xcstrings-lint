@@ -138,7 +138,7 @@ export function assessCatalog(catalog: Catalog, options: AssessOptions): Catalog
     entries.push({
       entry,
       source,
-      pairs: targets.map((language) => assessPair(entry, language, source)),
+      pairs: targets.map((language) => assessPair(entry, language, source, catalog.format)),
       ...(sourceEmpty ? { sourceEmpty } : {}),
     })
   }
@@ -166,6 +166,7 @@ function assessPair(
   entry: CatalogEntry,
   language: LanguageCode,
   source: SourceReference,
+  format: CatalogFormat,
 ): PairAssessment {
   const localization = entry.localizations[language]
   if (!localization) return missingPair(language, entry.loc)
@@ -186,13 +187,6 @@ function assessPair(
         (label) => `${counted.name} / ${label}`,
       )
     : absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language)
-  // One set: a plural short of `other` is short of it whichever way it is read.
-  const absent = [
-    ...new Set([
-      ...rootAbsent,
-      ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
-    ]),
-  ]
   // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
   // forms and nothing to put them in: Foundation throws when it is looked up.
   // That is so whatever the source says, and in a table with no source file
@@ -200,9 +194,23 @@ function assessPair(
   // no leaves at all the pair is already missing, so an empty `direct` here
   // means substitutions and nothing else.
   const noFormat = direct.length === 0
+  // The same one level down: a device or width branch with no format string
+  // of its own throws on that device. Its branches are then no more missing
+  // than the branch itself.
+  const hollow = noFormat || format === 'xcstrings' ? [] : hollowBranches(localization)
+  const inHollow = (label: string): boolean =>
+    hollow.some((branch) => label === branch || label.startsWith(`${branch} / `))
+  // One set: a plural short of `other` is short of it whichever way it is read.
+  const absent = [
+    ...new Set([
+      ...rootAbsent,
+      ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+    ]),
+  ].filter((label) => !inHollow(label))
   const gaps = [
     ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
     ...(noFormat ? ['no format string for its substitutions'] : []),
+    ...hollow.map((branch) => `${branch} has no format string`),
     ...undefinedSubstitutions(direct, localization.substitutions).map(
       ({ name }) => `%#@${name}@ names no substitution`,
     ),
@@ -247,6 +255,24 @@ function assessPair(
     loc: winner.loc,
     ...pair,
   }
+}
+
+/**
+ * The device and width branches of a stringsdict entry with nothing in them,
+ * by label: one with no NSStringLocalizedFormatKey, whose plural forms the
+ * reader files apart because nothing shows them.
+ */
+function hollowBranches(node: ValueNode): string[] {
+  const hollow: string[] = []
+  for (const kind of ['device', 'width'] as const) {
+    for (const { path, group } of findVariationGroups(node, kind)) {
+      for (const [branch, child] of Object.entries(group.branches)) {
+        if (child.unit || child.set || (child.variations?.length ?? 0) > 0) continue
+        hollow.push(leafPathLabel([...path, { kind, branch }]))
+      }
+    }
+  }
+  return hollow
 }
 
 /**

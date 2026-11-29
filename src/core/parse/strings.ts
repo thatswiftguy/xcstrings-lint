@@ -483,11 +483,14 @@ function readRuleDict(
   }
 
   const [only] = plurals
-  if (path.length > 0 && plurals.length === 1 && only) {
+  if (path.length > 0 && plurals.length === 1 && only && node.unit !== undefined) {
     // Inside a device or width branch, the one plural is how that branch
     // varies -- `device.iphone / plural.one`, exactly as a String Catalog
     // writes it -- so each device's forms are checked against the same
-    // device's source forms.
+    // device's source forms. Not in a branch with no format string: its
+    // plural is shown nowhere, and folded in it made the branch look
+    // translated (Foundation throws looking the key up on that device).
+    // Filed apart, it leaves the branch empty, which is reported as such.
     const [name, plural] = only
     groups.push(...(plural.variations ?? []))
     // Its value type has nowhere to go on the branch, and Foundation shows

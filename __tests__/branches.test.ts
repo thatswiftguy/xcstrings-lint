@@ -1757,6 +1757,46 @@ describe('a substitution that is not all there', () => {
     expect(coverage.fr).toMatchObject({ translated: 1 })
   })
 
+  it('blocks a stringsdict device branch with no format string, with or without a source', () => {
+    // Regression: the branch's one plural was folded into it, so it looked
+    // translated, and only a source's own device.mac leaf showed the gap.
+    // Foundation throws looking the key up on a Mac either way.
+    const device = (mac: string, iphone: string) =>
+      '<key>NSStringDeviceSpecificRuleType</key><dict>' +
+      `<key>mac</key><dict>${mac}</dict><key>iphone</key><dict>${iphone}</dict></dict>`
+    const english = format + files(forms('%d file', '%d files'))
+    const complete = format + files(forms('%d Datei', '%d Dateien'))
+    const hollow = files(forms('%d Datei', '%d Dateien'))
+    const run = (withSource: boolean, de: string) =>
+      analyze(
+        assembleLegacyCatalogs([
+          ...(withSource
+            ? [
+                {
+                  path: 'App/en.lproj/L.stringsdict',
+                  buffer: Buffer.from(stringsdict(device(english, english))),
+                },
+              ]
+            : []),
+          { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(de)) },
+          {
+            path: 'App/fr.lproj/L.stringsdict',
+            buffer: Buffer.from(stringsdict(device(complete, complete).replaceAll('Datei', 'fichier'))),
+          },
+        ]),
+        defaultConfig(),
+      )
+    for (const withSource of [false, true]) {
+      const { issues, coverage } = run(withSource, device(hollow, complete))
+      expect(described(issues), `source: ${withSource}`).toEqual([
+        'error missing file_count de device.mac has no format string',
+      ])
+      expect(coverage.de).toMatchObject({ translated: 0 })
+      expect(coverage.fr).toMatchObject({ translated: 1 })
+      expect(described(run(withSource, device(complete, complete)).issues)).toEqual([])
+    }
+  })
+
   it('blocks a stringsdict variable without other where the source has no plural', () => {
     // Regression: a flat English string, or no English file at all, left
     // the German variable unchecked, at 100%.
