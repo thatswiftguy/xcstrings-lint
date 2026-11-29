@@ -5,6 +5,14 @@ import { CatalogParseError, type Issue } from '../core/types.js'
 import { exitCodeFor, type LintResult } from '../lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations, type Annotation } from '../report/annotations.js'
 import { renderComment, truncate } from '../report/comment.js'
+import {
+  crashed,
+  renderCouldNotRunComment,
+  renderCouldNotRunSummary,
+  stoppedBy,
+  unreadableFiles,
+  type RunProblem,
+} from '../report/could-not-run.js'
 import { warningIssues, type ReportInput } from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
 import { readInputs, type ActionInputs } from './inputs.js'
@@ -49,13 +57,19 @@ export async function runAction(rt: ActionRuntime): Promise<ExitCode> {
     return await check(rt)
   } catch (error) {
     if (error instanceof ConfigError || error instanceof BaseRefError) {
-      return misconfigured(rt, error.message)
+      return couldNotRun(rt, { code: 2, failure: error.message, problem: stoppedBy(error.message) })
     }
     if (error instanceof CatalogParseError) {
-      return misconfigured(rt, `${error.file}: ${error.message}`)
+      const message = `${error.file}: ${error.message}`
+      return couldNotRun(rt, { code: 2, failure: message, problem: stoppedBy(message) })
     }
-    rt.setFailed(error instanceof Error ? error.stack || error.message : String(error))
-    return 1
+    // A bug in the action, not in the code under review, so not exit 2 -- but
+    // the comment from the last push is just as stale.
+    return couldNotRun(rt, {
+      code: 1,
+      failure: error instanceof Error ? error.stack || error.message : String(error),
+      problem: crashed(error instanceof Error ? error.message : String(error)),
+    })
   }
 }
 
@@ -75,11 +89,13 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
     }
     const hidden = result.parseErrors.length - shown.length
     if (hidden > 0) rt.info(`+ ${hidden} more — see the job summary`)
-    await rt.writeSummary(renderParseErrors(result.parseErrors))
-    return misconfigured(
-      rt,
-      `Could not read ${result.parseErrors.length} catalog file(s). The job summary lists each one.`,
-    )
+    return couldNotRun(rt, {
+      code: 2,
+      failure: `Could not read ${result.parseErrors.length} catalog file(s). The job summary lists each one.`,
+      problem: unreadableFiles(result.parseErrors),
+      summary: renderParseErrors(result.parseErrors),
+      filesScanned: result.report.filesScanned,
+    })
   }
 
   const report = result.report
@@ -220,8 +236,45 @@ function failureSummary(errors: number, shortfalls: number, inputs: ActionInputs
   return `${parts.join('; ')}.`
 }
 
-/** Exit 2: the tool is misconfigured, as distinct from failing translations. */
-function misconfigured(rt: ActionRuntime, message: string): ExitCode {
-  rt.setFailed(message)
-  return 2
+interface Stop {
+  /** 2 when the tool is misconfigured, as distinct from failing translations. */
+  code: ExitCode
+  /** The setFailed line. */
+  failure: string
+  problem: RunProblem
+  /** The job summary, when something better than the generic one exists. */
+  summary?: string
+  filesScanned?: number
+}
+
+/**
+ * End a run that never reached a verdict, and say so on every surface.
+ *
+ * Returning early used to skip the comment and the outputs, so the sticky
+ * comment kept the previous push's verdict -- "passed" on a PR whose catalog no
+ * longer parses -- and `passed` was empty, which a later step reading
+ * `passed == 'false'` takes for a pass. Nothing here can change the exit code:
+ * the run already failed, and reporting that is best effort.
+ */
+async function couldNotRun(rt: ActionRuntime, stop: Stop): Promise<ExitCode> {
+  rt.setFailed(stop.failure)
+  try {
+    const body = renderCouldNotRunComment(stop.problem)
+    rt.setOutput('passed', 'false')
+    if (stop.filesScanned !== undefined) rt.setOutput('files-scanned', String(stop.filesScanned))
+    rt.setOutput('report', truncate(body, MAX_REPORT_OUTPUT))
+    await rt.writeSummary(stop.summary ?? renderCouldNotRunSummary(stop.problem))
+    if (commentWanted(rt)) await rt.postComment(body)
+  } catch (error) {
+    rt.info(`could not report the failure: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  return stop.code
+}
+
+/**
+ * The `comment` input, read without validating it: the input that failed
+ * validation may be this one. Only an explicit false keeps the comment off.
+ */
+function commentWanted(rt: ActionRuntime): boolean {
+  return !['false', 'False', 'FALSE'].includes(rt.getInput('comment').trim())
 }

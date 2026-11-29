@@ -1,6 +1,9 @@
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { runAction } from '../src/action/run.js'
-import { COMMENT_MARKER } from '../src/report/comment.js'
+import { ConfigError } from '../src/core/config.js'
+import { COMMENT_MARKER, isOurComment } from '../src/report/comment.js'
 import { fixturePath } from './helpers.js'
 import {
   catalog,
@@ -111,6 +114,107 @@ describe('exit codes', () => {
     }
     expect(await runAction(rt)).toBe(1)
     expect(seen.failed.join('\n')).toMatch(/TypeError: boom/)
+  })
+})
+
+describe('a run that cannot reach a verdict', () => {
+  const conflicted = '{\n<<<<<<< HEAD\n  "sourceLanguage": "en"\n=======\n}\n'
+
+  it('replaces the previous verdict in the sticky comment', async () => {
+    await withProject({ 'App/L.xcstrings': translated }, async (dir) => {
+      // One comment, edited in place, as postComment does on a real PR.
+      let sticky = ''
+      const post = async (body: string) => void (sticky = body)
+
+      expect(await runAction(fakeRuntime({ cwd: dir, postComment: post }).rt)).toBe(0)
+      expect(sticky).toContain('**passed**')
+
+      writeFileSync(join(dir, 'App/L.xcstrings'), conflicted)
+      const { rt, seen } = fakeRuntime({ cwd: dir, postComment: post })
+      expect(await runAction(rt)).toBe(2)
+      expect(sticky).not.toContain('passed')
+      expect(sticky).toContain('could not run')
+      expect(sticky).toContain('App/L.xcstrings')
+      // The next good run must find this comment rather than post a second one.
+      expect(isOurComment(sticky)).toBe(true)
+      expect(seen.outputs).toMatchObject({ passed: 'false', 'files-scanned': '1' })
+      expect(seen.outputs.report).toBe(sticky)
+    })
+  })
+
+  it.each([
+    ['an invalid input', { threshold: '90%' }, /threshold must be a number/],
+    ['an invalid comment input itself', { comment: 'yes' }, /comment must be true or false/],
+    ['a missing named config', { config: 'nope.yml' }, /config file not found/],
+  ])('reports %s on the comment and in the summary', async (_, inputs, message) => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs })
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.comments).toHaveLength(1)
+    expect(seen.comments[0]).toContain('could not run')
+    expect(seen.comments[0]).toMatch(message)
+    expect(seen.summaries[0]).toMatch(message)
+    expect(seen.outputs.passed).toBe('false')
+    // Nothing was scanned, so that output stays unset rather than claiming 0.
+    expect(seen.outputs['files-scanned']).toBeUndefined()
+  })
+
+  it('reports globs that match nothing', async () => {
+    await withProject({ 'README.md': 'no catalogs here' }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.comments[0]).toMatch(/no catalog files matched/)
+    })
+  })
+
+  it('reports ratchet mode without a base', async () => {
+    await withRepo({ 'App/L.xcstrings': translated }, {}, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { mode: 'ratchet' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.comments[0]).toMatch(/Ratchet mode/)
+      expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
+  it('still respects comment: false', async () => {
+    await withProject({ 'App/L.xcstrings': conflicted }, async (dir) => {
+      const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { comment: 'false' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.comments).toEqual([])
+      expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
+  it('keeps exit 2 when the comment cannot be posted', async () => {
+    await withProject({ 'App/L.xcstrings': conflicted }, async (dir) => {
+      const { rt, seen } = fakeRuntime({
+        cwd: dir,
+        postComment: async () => {
+          throw new Error('HTTP 500')
+        },
+      })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed).toHaveLength(1)
+    })
+  })
+
+  it('reports a crash too, and keeps it at exit 1', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    rt.lint = () => {
+      throw new TypeError('boom')
+    }
+    expect(await runAction(rt)).toBe(1)
+    expect(seen.comments[0]).toContain('failed unexpectedly')
+    expect(seen.comments[0]).toContain('```\nboom\n```')
+    expect(seen.outputs.passed).toBe('false')
+  })
+
+  it('fences an error message that itself contains backticks', async () => {
+    const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+    rt.lint = () => {
+      throw new ConfigError('bad `paths`:\n```\n- x\n```')
+    }
+    expect(await runAction(rt)).toBe(2)
+    expect(seen.comments[0]).toContain('````\nbad `paths`')
   })
 })
 
