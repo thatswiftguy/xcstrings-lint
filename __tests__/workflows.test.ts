@@ -1,5 +1,14 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,8 +36,17 @@ interface Workflow {
   jobs: Record<string, { steps?: Step[] }>
 }
 
+const workflowFiles = readdirSync(join(root, '.github', 'workflows')).filter((f) => f.endsWith('.yml'))
+
 const workflow = (file: string): Workflow =>
   parseYaml(readRepoFile('.github', 'workflows', file)) as Workflow
+
+const allSteps = (): { file: string; job: string; step: Step }[] =>
+  workflowFiles.flatMap((file) =>
+    Object.entries(workflow(file).jobs).flatMap(([job, { steps }]) =>
+      (steps ?? []).map((step) => ({ file, job, step })),
+    ),
+  )
 
 function findStep(file: string, job: string, name: string): Step {
   const step = workflow(file).jobs[job]?.steps?.find((s) => s.name === name)
@@ -276,5 +294,81 @@ describe('the release workflow', () => {
     expect(repo.release('v2.1.1')).toContain('--latest=false')
     expect(repo.major('v2')).toBe('2.1.1')
     expect(repo.major('v3')).toBe('3.0.0')
+  })
+})
+
+describe('the self-check workflow', () => {
+  // A translation can put any text into the report: a `%1$#@name@` reference
+  // runs to the next "@", newlines included, and is quoted back verbatim. This
+  // one closes a heredoc whose delimiter is REPORT and runs a command.
+  const hostile = (heading: string) =>
+    [
+      '<!-- xcstrings-lint -->',
+      `## xcstrings-lint: ${heading}`,
+      '- `Files: %lld` — de: found %9$#@',
+      'REPORT',
+      'touch pwned',
+      "cat <<'REPORT'",
+      '@ at position 9, which the source does not have',
+      '- Missing translations, Duplicate keys, format specifier',
+      "- a key with `backticks`, $(touch pwned-too) and 'quotes'",
+    ].join('\n')
+
+  it('never pastes an expression into a script', () => {
+    // The runner substitutes `${{ }}` as text before the shell parses the
+    // script, so any value containing catalog text can rewrite the script.
+    // Values reach scripts through `env:` instead.
+    const offenders = allSteps()
+      .filter(({ step }) => step.run?.includes('${{'))
+      .map(({ file, job, step }) => `${file} > ${job} > ${step.name ?? step.uses ?? '?'}`)
+    expect(offenders).toEqual([])
+  })
+
+  it('writes the report to disk verbatim, without running any of it', () => {
+    const home = sandbox()
+    const report = hostile('Pre-existing issues')
+    const result = runStep('self-check.yml', 'finds-every-issue-class', 'Assert the report names each kind of problem', {
+      cwd: home,
+      home,
+      values: { 'steps.check.outputs.report': report },
+    })
+    expect(existsSync(join(home, 'pwned'))).toBe(false)
+    expect(existsSync(join(home, 'pwned-too'))).toBe(false)
+    expect(result.status, result.output).toBe(0)
+    expect(readFileSync(join(home, 'report.md'), 'utf8')).toBe(`${report}\n`)
+  })
+
+  it('reads the ratchet report the same way', () => {
+    const home = sandbox()
+    const report = hostile('Pre-existing issues')
+    const result = runStep(
+      'self-check.yml',
+      'ratchet-separates-new-from-pre-existing',
+      'Assert the backlog is reported, not blamed on this PR',
+      {
+        cwd: home,
+        home,
+        values: { 'steps.check.outputs.report': report, 'steps.check.outputs.pre-existing-count': '3' },
+      },
+    )
+    expect(existsSync(join(home, 'pwned'))).toBe(false)
+    expect(result.status, result.output).toBe(0)
+    expect(readFileSync(join(home, 'report.md'), 'utf8')).toBe(`${report}\n`)
+  })
+
+  it('reads the coverage JSON without letting a language code break out of its quotes', () => {
+    const home = sandbox()
+    const result = runStep('self-check.yml', 'finds-every-issue-class', 'Assert it caught them', {
+      cwd: home,
+      home,
+      values: {
+        'steps.check.outputs.passed': 'false',
+        'steps.check.outputs.issue-count': '4',
+        'steps.check.outputs.warning-count': '2',
+        'steps.check.outputs.coverage': `{"de":50,"x'; touch pwned; echo '":0}`,
+      },
+    })
+    expect(existsSync(join(home, 'pwned'))).toBe(false)
+    expect(result.status, result.output).toBe(0)
   })
 })
