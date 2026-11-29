@@ -802,6 +802,59 @@ describe('substitution branches', () => {
     ])
   })
 
+  describe('a written position its argNum contradicts', () => {
+    // xcstringstool keeps a written `%1$#@files@`, so argument 1 picks the
+    // plural form, but compiles the branches' `%arg` to `%2$lld` when argNum
+    // is 2: "5 Datei in 5 Ordnern" for 1 file in 5 folders.
+    const lld = (argNum: number | undefined, forms: Record<string, string>) => ({
+      formatSpecifier: 'lld',
+      forms,
+      ...(argNum === undefined ? {} : { argNum }),
+    })
+    const files = (argNum?: number) => lld(argNum, { one: '%arg file', other: '%arg files' })
+    const folders = (argNum?: number) => lld(argNum, { one: '%arg folder', other: '%arg folders' })
+    const dateien = (argNum?: number) => lld(argNum, { one: '%arg Datei', other: '%arg Dateien' })
+    const ordner = (argNum?: number) => lld(argNum, { one: '%arg Ordner', other: '%arg Ordnern' })
+    const en = substituted('%#@files@ in %#@folders@', { files: files(), folders: folders() })
+    const messages = (localizations: Record<string, unknown>, key = '%lld files in %lld folders') =>
+      formatIssues({ [key]: { localizations } }).map((i) => [i.language, i.message, i.fingerprint])
+    const contradicted = (language: string) => [
+      language,
+      `${language} [files]: %1$#@files@ picks its form from argument 1, but its branches show argument 2`,
+      JSON.stringify(['files', 1, 'writtenArgNum']),
+    ]
+
+    it('blocks a translation when the source has no argNum', () => {
+      // Regression: passed once the unpositioned %#@folders@ was read at its
+      // argNum 2, where the source reads it.
+      const de = substituted('%1$#@files@ in %#@folders@', { files: dateien(2), folders: ordner(2) })
+      expect(messages({ en, de })).toEqual([contradicted('de')])
+      const both = substituted('%1$#@files@ in %2$#@folders@', { files: dateien(2), folders: ordner(2) })
+      expect(messages({ en, de: both })).toEqual([contradicted('de')])
+    })
+
+    it('blocks the source language itself', () => {
+      const source = substituted('%1$#@files@ in %2$#@folders@', { files: files(2), folders: folders(2) })
+      expect(messages({ en: source })).toEqual([contradicted('en')])
+    })
+
+    it('blocks a translation with no source string to compare with', () => {
+      const de = substituted('%1$#@files@ in %2$#@folders@', { files: dateien(2), folders: ordner(2) })
+      expect(messages({ de }, 'files.count')).toEqual([contradicted('de')])
+    })
+
+    it('accepts a written position that is its argNum, and branches that show no count', () => {
+      const de = substituted('%1$#@files@ in %#@folders@', { files: dateien(1), folders: ordner(2) })
+      expect(messages({ en, de })).toEqual([])
+      // Worded branches show no argument, so argNum changes nothing they show.
+      const worded = substituted('%1$#@files@ in %2$#@folders@', {
+        files: lld(2, { one: 'eine Datei', other: 'mehrere Dateien' }),
+        folders: ordner(2),
+      })
+      expect(messages({ en, de: worded }).filter(([, message]) => message?.includes('picks'))).toEqual([])
+    })
+  })
+
   it('pairs a renamed catalog substitution by the argument its argNum reads', () => {
     // Regression: renamed ones were paired by where they are written, which
     // is not where xcstringstool reads them. German "%#@fotos@ von %@" with

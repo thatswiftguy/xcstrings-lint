@@ -61,6 +61,47 @@ export const formatSpecifierRule: Rule = {
         untyped(pair.language, pair.leaves, entry.localizations[pair.language]?.substitutions)
       }
 
+      // A position written out that the substitution's own argNum
+      // contradicts. Nothing compares it with the source when the source has
+      // no argNum, or where the source is wrong the same way, so it is read
+      // in each language on its own, the source and a table with no source
+      // included. One whose argNum or position is not the source's is
+      // reported as that, once.
+      if (format === 'xcstrings') {
+        const sourceReads = substitutionPositions(
+          source.leaves.filter((leaf) => leaf.substitution === undefined),
+          source.substitutions,
+        )
+        const contradicted = (
+          language: LanguageCode,
+          leaves: Leaf[],
+          table: Substitutions,
+          translates: ReadonlyMap<string, string> = new Map(),
+        ): void => {
+          for (const { name, raw, position, argNum, substitution } of writtenAgainstArgNum(leaves, table)) {
+            const from = translates.get(name) ?? name
+            if ((source.substitutions?.[from]?.argNum ?? argNum) !== argNum) continue
+            if (!(sourceReads.get(from)?.includes(position) ?? true)) continue
+            report({
+              class: 'formatSpecifier',
+              key: entry.key,
+              language,
+              loc: substitution.loc,
+              message:
+                `${language} [${name}]: ${raw} picks its form from argument ${position}, ` +
+                `but its branches show argument ${argNum}`,
+              detail: `argNum ${argNum}`,
+              fingerprint: JSON.stringify([name, position, 'writtenArgNum']),
+            })
+          }
+        }
+        if (source.explicit) contradicted(assessment.sourceLanguage, source.leaves, source.substitutions)
+        for (const pair of pairs) {
+          const table = entry.localizations[pair.language]?.substitutions
+          contradicted(pair.language, pair.leaves, table, pair.substitutionSources)
+        }
+      }
+
       // Without a source string there is nothing to compare against, and
       // guessing one invents a mismatch for every key that is an identifier
       // rather than a sentence.
@@ -413,6 +454,63 @@ function untypedSubstitutions(
     }
   }
   return found
+}
+
+/** The arguments each `%#@name@` in these strings reads, as the format check reads them. */
+function substitutionPositions(leaves: Leaf[], substitutions: Substitutions): Map<string, number[]> {
+  const reads = new Map<string, number[]>()
+  for (const leaf of leaves) {
+    for (const { kind, substitutionName: name, position } of parseFormatSpecifiers(leaf.unit.value, {
+      substitutions,
+    })) {
+      if (kind !== 'substitution' || name === undefined) continue
+      reads.set(name, [...(reads.get(name) ?? []), position])
+    }
+  }
+  return reads
+}
+
+interface WrittenArgNum {
+  name: string
+  /** As written: `%1$#@files@`. */
+  raw: string
+  position: number
+  argNum: number
+  substitution: Substitution
+}
+
+/**
+ * Each `%n$#@name@` in these format strings whose substitution's argNum names
+ * another argument than n, where a branch shows it. xcstringstool keeps the
+ * written `%1$#@files@`, so argument 1 picks the plural form, and compiles
+ * the branches' `%arg` to the argument argNum names: with argNum 2, "5 Datei
+ * in 5 Ordnern" for 1 file in 5 folders. Branches that say the count in
+ * words show no argument, so argNum changes nothing there. One per
+ * substitution and position, however many device branches write it.
+ */
+function writtenAgainstArgNum(leaves: Leaf[], substitutions: Substitutions): WrittenArgNum[] {
+  const table = substitutions ?? {}
+  const found = new Map<string, WrittenArgNum>()
+  for (const leaf of leaves) {
+    if (leaf.substitution !== undefined) continue
+    // Without the table, a position is explicit only where it is written.
+    for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+      const { kind, substitutionName: name, position, explicitPosition, raw } = specifier
+      if (kind !== 'substitution' || name === undefined || !explicitPosition) continue
+      const substitution = Object.hasOwn(table, name) ? table[name] : undefined
+      const argNum = substitution?.argNum
+      if (substitution === undefined || argNum === undefined || argNum === position) continue
+      if (!Number.isInteger(argNum) || argNum < 1) continue
+      const shows = leaves.some(
+        (branch) =>
+          branch.substitution === name &&
+          parseFormatSpecifiers(branch.unit.value).some((specifier) => specifier.kind === 'argument'),
+      )
+      const id = `${name}\u0000${position}`
+      if (shows && !found.has(id)) found.set(id, { name, raw, position, argNum, substitution })
+    }
+  }
+  return [...found.values()]
 }
 
 /**
