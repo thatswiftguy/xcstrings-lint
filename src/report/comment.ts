@@ -1,3 +1,5 @@
+import type { ThresholdShortfall } from '../core/coverage.js'
+import type { IssueClass } from '../core/types.js'
 import {
   carriedIssues,
   code,
@@ -82,13 +84,7 @@ function headline(input: ReportInput): string {
   const base = input.baseLabel ? code(input.baseLabel) : 'the base branch'
 
   if (input.blocking.length === 0) {
-    if (input.shortfalls.length > 0) {
-      return (
-        `**${pluralise(input.shortfalls.length, 'language')}** below the ${input.threshold}% threshold: ` +
-        input.shortfalls.map((s) => `${code(s.language)} at ${s.percent}%`).join(', ') +
-        '.'
-      )
-    }
+    if (input.shortfalls.length > 0) return `${belowThresholdSentence(input.shortfalls, input.threshold)}.`
     if (input.mode === 'ratchet') return `No new localization issues vs ${base}.`
     return passingCoverage(input)
   }
@@ -101,7 +97,44 @@ function headline(input: ReportInput): string {
   // not a fact anyone needs.
   const where = languages > 0 ? ` across ${pluralise(languages, 'language')}` : ''
 
-  return `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
+  const issues = `**${pluralise(input.blocking.length, noun)}**${against} — ${pluralise(keys, 'key')}${where}.`
+
+  const residual = residualShortfalls(input)
+  if (residual.length === 0) return issues
+  const fixing = input.blocking.length === 1 ? 'it' : 'them'
+  return `${issues} Fixing ${fixing} still leaves ${belowThresholdSentence(residual, input.threshold)}.`
+}
+
+function belowThresholdSentence(shortfalls: ThresholdShortfall[], threshold: number): string {
+  return (
+    `**${pluralise(shortfalls.length, 'language')}** below the ${percent(threshold)} threshold: ` +
+    shortfalls.map((s) => `${code(s.language)} at ${percent(s.percent)}`).join(', ')
+  )
+}
+
+/** The classes that are one untranslated string each, so fixing one lifts coverage. */
+const INCOMPLETE: ReadonlySet<IssueClass> = new Set(['missing', 'empty', 'new'])
+
+/**
+ * Languages that stay below the threshold once every listed issue is fixed.
+ *
+ * The comment counts issues and leaves percentages to the job summary, and
+ * under the default failOn that is the whole story: every untranslated string
+ * blocks, so fixing the list clears the shortfall too. With missing or new
+ * moved to warnOn it is not. The run fails on a de crash *and* on fr's
+ * coverage, and a comment naming only the crash sends the author back for a
+ * second failure it never mentioned.
+ */
+function residualShortfalls(input: ReportInput): ThresholdShortfall[] {
+  return input.shortfalls.filter((shortfall) => {
+    // A required language no catalog has: nothing listed can fix that.
+    if (shortfall.translatable === 0) return true
+    const fixable = input.blocking.filter(
+      (issue) => issue.language === shortfall.language && INCOMPLETE.has(issue.class),
+    ).length
+    // The same comparison belowThreshold makes, on the counts after the fix.
+    return ((shortfall.translated + fixable) / shortfall.translatable) * 100 < shortfall.threshold
+  })
 }
 
 /**

@@ -507,6 +507,61 @@ describe('sticky comment', () => {
     expect(renderComment(cleanScenario())).toContain('Every language is fully translated across 1 file.')
   })
 
+  describe('when the run fails on issues and on the threshold', () => {
+    // `Count %lld` crashes in de; fr has 2 of 4 strings. Unless missing blocks,
+    // the listed issue is not why fr fails, and fixing it alone fails again.
+    const crashAndGap = (failOn: string) =>
+      reportFor(
+        {
+          'App/Localizable.xcstrings': catalog({
+            a: { en: 'A', de: 'Ah', fr: 'Aa' },
+            b: { en: 'B', de: 'Be', fr: null },
+            c: { en: 'C', de: 'Ce', fr: null },
+            'Count %lld': { en: 'Count %lld', de: 'Anzahl %@', fr: 'Compte %lld' },
+          }),
+        },
+        { config: parseConfig(failOn), threshold: 90 },
+      )
+
+    it('names a shortfall the listed issues do not explain', () => {
+      // Regression: the comment named only the de crash, so fr's coverage was
+      // a reason for failing that the comment never gave.
+      for (const failOn of ['failOn: [empty, new]\nwarnOn: [missing]', 'failOn: [empty, new]\nwarnOn: []']) {
+        const input = crashAndGap(failOn)
+        expect(input.blocking.map((i) => [i.class, i.language])).toEqual([['formatSpecifier', 'de']])
+        expect(input.shortfalls.map((s) => s.language)).toEqual(['fr'])
+        expect(renderComment(input)).toContain(
+          '**1 issue** — 1 key across 1 language. ' +
+            'Fixing it still leaves **1 language** below the 90% threshold: `fr` at 50%.',
+        )
+      }
+    })
+
+    it('names it when only some of its gaps block', () => {
+      // fr: one missing string blocks, two `new` ones do not; 2 of 4 is not 90%.
+      const input = reportFor(
+        {
+          'App/Localizable.xcstrings': rawCatalog({
+            a: { extractionState: 'manual', localizations: { en: unit('A'), fr: unit('Aa') } },
+            b: { extractionState: 'manual', localizations: { en: unit('B') } },
+            c: { extractionState: 'manual', localizations: { en: unit('C'), fr: unit('Ce', 'new') } },
+            d: { extractionState: 'manual', localizations: { en: unit('D'), fr: unit('De', 'new') } },
+          }),
+        },
+        { config: parseConfig('failOn: [missing]\nwarnOn: [new]'), threshold: 90 },
+      )
+      expect(input.blocking.map((i) => i.key)).toEqual(['b'])
+      expect(renderComment(input)).toContain('below the 90% threshold: `fr` at 25%.')
+    })
+
+    it('leaves out a shortfall that fixing the listed issues clears', () => {
+      // Every missing string blocks by default, so the list is the whole story.
+      const input = crashAndGap('failOn: [missing, empty, new]')
+      expect(input.shortfalls.map((s) => s.language)).toEqual(['fr'])
+      expect(renderComment(input)).not.toContain('threshold')
+    })
+  })
+
   it('counts keys and languages rather than percentages when issues exist', () => {
     expect(renderComment(failingScenario())).not.toMatch(/\d%/)
   })
