@@ -19,7 +19,8 @@ async function main(): Promise<void> {
       setFailed: (message) => core.setFailed(message),
       setOutput: (name, value) => core.setOutput(name, value),
       writeSummary,
-      postComment: (body) => postComment(body, { token: core.getInput('github-token') }),
+      postComment: (body, instance) =>
+        postComment(body, { token: core.getInput('github-token'), instance }),
       lint: runLint,
     })
   } catch (error) {

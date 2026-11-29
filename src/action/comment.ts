@@ -1,6 +1,7 @@
 import * as core from '@actions/core'
 import * as github from '@actions/github'
 import { isOurComment } from '../report/comment.js'
+import { instanceOf } from './comment-instance.js'
 
 /** What the comment reads from the run: `github.context`, or a stand-in in tests. */
 export type CommentContext = Pick<typeof github.context, 'payload' | 'eventName' | 'repo'>
@@ -13,6 +14,8 @@ export interface CommentLog {
 
 export interface PostCommentOptions {
   token: string
+  /** The CommentInstance id: which of the PR's reports is this run's. */
+  instance: string
   /** Defaults to the runner's: `github.context`, a client for `token`, `@actions/core`. */
   context?: CommentContext
   octokit?: ReturnType<typeof github.getOctokit>
@@ -21,7 +24,8 @@ export interface PostCommentOptions {
 
 /**
  * Post or update the sticky comment: the oldest comment this token wrote that
- * ends in the marker, or a new one when there is none.
+ * ends in the marker and belongs to this instance, or a new one when there is
+ * none. Duplicates of it are removed.
  *
  * Never fatal. On a pull request from a fork the token is read-only and this
  * 403s; that is a permissions fact about forks, not a problem with the code
@@ -48,25 +52,59 @@ export async function postComment(body: string, options: PostCommentOptions): Pr
   try {
     const octokit = options.octokit ?? github.getOctokit(options.token)
     const { owner, repo } = context.repo
+    const listOurs = async () =>
+      (
+        await octokit.paginate(octokit.rest.issues.listComments, {
+          owner,
+          repo,
+          issue_number: issueNumber,
+          per_page: 100,
+        })
+      ).filter((comment) => isOurComment(comment.body))
+    const update = async (id: number) => {
+      await octokit.rest.issues.updateComment({ owner, repo, comment_id: id, body })
+      log.debug(`updated comment ${id}`)
+    }
+    const remove = async (duplicates: Listed[]) => {
+      for (const duplicate of duplicates) {
+        try {
+          await octokit.rest.issues.deleteComment({ owner, repo, comment_id: duplicate.id })
+          log.debug(`deleted duplicate comment ${duplicate.id}`)
+        } catch (error) {
+          // Most likely another run removed it first.
+          log.debug(`could not delete duplicate comment ${duplicate.id}: ${(error as Error).message}`)
+        }
+      }
+    }
 
-    const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+    const candidates = await listOurs()
+    const mine = candidates.length > 0 ? await identify(octokit) : () => false
+    const found = pick(candidates.filter((comment) => mine(comment.user)), options.instance)
+    if (found.keep) {
+      await update(found.keep.id)
+      await remove(found.extras)
+      return
+    }
+
+    const { data: created } = await octokit.rest.issues.createComment({
       owner,
       repo,
       issue_number: issueNumber,
-      per_page: 100,
+      body,
     })
-
-    const candidates = comments.filter((comment) => isOurComment(comment.body))
-    const mine = candidates.length > 0 ? await identify(octokit) : () => false
-    // Listed oldest first, so every run settles on the same one.
-    const existing = candidates.find((comment) => mine(comment.user))
-
-    if (existing) {
-      await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body })
-      log.debug(`updated comment ${existing.id}`)
-    } else {
-      await octokit.rest.issues.createComment({ owner, repo, issue_number: issueNumber, body })
-      log.debug('created a new comment')
+    log.debug(`created comment ${created.id}`)
+    // Two runs that both found nothing have both just created one. Each settles
+    // on the oldest -- the same choice in every run -- and puts its report
+    // there, so they end with one comment rather than a second left to go
+    // stale. The comment just created says who this token is. The report is
+    // already posted, so a failure here is not worth a warning.
+    try {
+      const me = created.user ? byLogin(created.user.login) : mine
+      const settled = pick((await listOurs()).filter((comment) => me(comment.user)), options.instance)
+      if (settled.keep && settled.keep.id !== created.id) await update(settled.keep.id)
+      await remove(settled.extras)
+    } catch (error) {
+      log.debug(`could not check for a duplicate comment: ${(error as Error).message}`)
     }
   } catch (error) {
     const status = (error as { status?: number }).status
@@ -105,6 +143,27 @@ function fromFork(context: CommentContext): boolean {
 
 type Author = { login: string; type: string } | null | undefined
 
+interface Listed {
+  id: number
+  body?: string | null | undefined
+}
+
+/**
+ * This instance's comment among ours, and any duplicates of it.
+ *
+ * The oldest stamped with the instance; failing that, the oldest with no
+ * stamp at all, which a version from before instances wrote and the first
+ * run to find adopts. A comment stamped for another instance is another job's
+ * report and is never touched -- that is what the stamp is for.
+ */
+function pick<T extends Listed>(ours: T[], instance: string): { keep: T | undefined; extras: T[] } {
+  const stamped = ours.filter((comment) => instanceOf(comment.body) === instance)
+  const pool =
+    stamped.length > 0 ? stamped : ours.filter((comment) => instanceOf(comment.body) === undefined)
+  const [keep, ...extras] = [...pool].sort((a, b) => a.id - b.id)
+  return { keep, extras }
+}
+
 /**
  * Who the token posts as, so that only a comment it wrote is taken for ours.
  *
@@ -121,11 +180,15 @@ async function identify(
 ): Promise<(author: Author) => boolean> {
   try {
     const { viewer } = await octokit.graphql<{ viewer: { login: string } }>('query { viewer { login } }')
-    const me = loginKey(viewer.login)
-    return (author) => author != null && loginKey(author.login) === me
+    return byLogin(viewer.login)
   } catch {
     return (author) => author?.type === 'Bot'
   }
+}
+
+function byLogin(login: string): (author: Author) => boolean {
+  const me = loginKey(login)
+  return (author) => author != null && loginKey(author.login) === me
 }
 
 /** REST says `github-actions[bot]` where GraphQL may say `github-actions`. */

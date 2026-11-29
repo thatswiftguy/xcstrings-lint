@@ -25,6 +25,8 @@ export interface Recorded {
   summaries: string[]
   /** Every comment body the run tried to post. */
   comments: string[]
+  /** The instance each of those was posted for. */
+  commentInstances: string[]
 }
 
 export interface FakeRuntimeOptions {
@@ -44,6 +46,7 @@ export function fakeRuntime(options: FakeRuntimeOptions): { rt: ActionRuntime; s
     outputs: {},
     summaries: [],
     comments: [],
+    commentInstances: [],
   }
   const inputs = options.inputs ?? {}
   const rt: ActionRuntime = {
@@ -58,9 +61,10 @@ export function fakeRuntime(options: FakeRuntimeOptions): { rt: ActionRuntime; s
     },
     setOutput: (name, value) => void (seen.outputs[name] = value),
     writeSummary: async (markdown) => void seen.summaries.push(markdown),
-    postComment: async (body) => {
+    postComment: async (body, instance) => {
       seen.comments.push(body)
-      await options.postComment?.(body)
+      seen.commentInstances.push(instance)
+      await options.postComment?.(body, instance)
     },
     lint: (actionInputs) =>
       lint({

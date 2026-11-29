@@ -35,8 +35,11 @@ export interface FakeGitHubOptions {
   /** What GraphQL `viewer` answers: a login, or an HTTP status for a refusal. */
   viewer?: string | number
   comments?: Array<Omit<FakeComment, 'id'> & { id?: number }>
-  /** Refuse requests whose "METHOD /path" starts with a key, with that status. */
-  refuse?: Record<string, number>
+  /**
+   * Refuse requests whose "METHOD /path" starts with a key, with that status;
+   * or only after letting the first `after` of them through.
+   */
+  refuse?: Record<string, number | { status: number; after: number }>
   pageSize?: number
   /** Hold every comment listing this long, so two runs can both list first. */
   listDelayMs?: number
@@ -66,8 +69,10 @@ export async function startFakeGitHub(options: FakeGitHubOptions = {}): Promise<
     calls.push(call)
     const payload = await readJson(req)
 
-    for (const [prefix, status] of Object.entries(options.refuse ?? {})) {
-      if (call.startsWith(prefix)) {
+    for (const [prefix, rule] of Object.entries(options.refuse ?? {})) {
+      if (!call.startsWith(prefix)) continue
+      const { status, after } = typeof rule === 'number' ? { status: rule, after: 0 } : rule
+      if (calls.filter((seen) => seen.startsWith(prefix)).length > after) {
         return send(res, status, { message: 'Resource not accessible by integration' })
       }
     }

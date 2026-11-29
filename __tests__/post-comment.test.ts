@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { postComment, type PostCommentOptions } from '../src/action/comment.js'
+import { instanceOf, stampInstance } from '../src/action/comment-instance.js'
 import { COMMENT_MARKER, isOurComment } from '../src/report/comment.js'
 import {
   ACTIONS_BOT,
@@ -25,6 +26,12 @@ const report = (verdict: string) => `### xcstrings-lint — **${verdict}**\n\n<s
 const LIST = `GET /repos/${OWNER}/${REPO}/issues/${PR}/comments`
 const CREATE = `POST /repos/${OWNER}/${REPO}/issues/${PR}/comments`
 const update = (id: number) => `PATCH /repos/${OWNER}/${REPO}/issues/comments/${id}`
+const remove = (id: number) => `DELETE /repos/${OWNER}/${REPO}/issues/comments/${id}`
+
+const DEFAULT = 'config=.xcstrings-lint.yml'
+const APP = 'config=app.yml'
+const WIDGET = 'config=widget.yml'
+const stamped = (verdict: string, instance: string) => stampInstance(report(verdict), { id: instance })
 
 let api: FakeGitHub | undefined
 afterEach(async () => {
@@ -37,6 +44,7 @@ async function post(body: string, setup: FakeGitHubOptions = {}, options: Partia
   const log = recordingLog()
   await postComment(body, {
     token: 'fake-token',
+    instance: DEFAULT,
     context: prContext(),
     octokit: octokitFor(api),
     log,
@@ -193,5 +201,97 @@ describe('postComment', () => {
   it('warns, and does not throw, on any other API error', async () => {
     const { log } = await post(report('passed'), { refuse: { [LIST]: 500 } })
     expect(log.warnings.join('\n')).toMatch(/Could not post the comment/)
+  })
+})
+
+describe('one sticky comment per instance', () => {
+  /** Several runs against one PR, as successive jobs or pushes would be. */
+  function onePr(setup: FakeGitHubOptions = {}) {
+    let server: Promise<FakeGitHub> | undefined
+    return async (body: string, instance: string) => {
+      server ??= startFakeGitHub(setup).then((started) => (api = started))
+      const started = await server
+      await postComment(body, {
+        token: 'fake-token',
+        instance,
+        context: prContext(),
+        octokit: octokitFor(started),
+        log: recordingLog(),
+      })
+    }
+  }
+  const bodies = () => api!.comments.map((c) => c.body)
+
+  it('keeps jobs that check different configs on separate comments', async () => {
+    const run = onePr()
+    await run(stamped('failed', APP), APP)
+    await run(stamped('passed', WIDGET), WIDGET)
+    // The widget job passing must not replace the app job's failure.
+    expect(bodies()).toEqual([stamped('failed', APP), stamped('passed', WIDGET)])
+
+    await run(stamped('passed', APP), APP)
+    expect(bodies()).toEqual([stamped('passed', APP), stamped('passed', WIDGET)])
+  })
+
+  it('adopts its comment from before instances existed, and stamps it', async () => {
+    const { writes, api } = await post(stamped('passed', DEFAULT), {
+      comments: [{ id: 5, body: report('failed'), user: ACTIONS_BOT }],
+    })
+    expect(writes).toEqual([update(5)])
+    expect(instanceOf(api.comments[0]?.body)).toBe(DEFAULT)
+  })
+
+  it('never touches a comment stamped for another instance', async () => {
+    const theirs = { id: 5, body: stamped('failed', WIDGET), user: ACTIONS_BOT }
+    const { writes, api } = await post(stamped('passed', APP), { comments: [theirs] }, { instance: APP })
+    expect(writes).toEqual([CREATE])
+    expect(api.comments.find((c) => c.id === 5)?.body).toBe(theirs.body)
+  })
+
+  it('prefers its stamped comment over an unstamped one', async () => {
+    const { writes } = await post(
+      stamped('passed', APP),
+      {
+        comments: [
+          { id: 5, body: report('failed'), user: ACTIONS_BOT },
+          { id: 6, body: stamped('failed', APP), user: ACTIONS_BOT },
+        ],
+      },
+      { instance: APP },
+    )
+    expect(writes).toEqual([update(6)])
+  })
+
+  it('removes duplicates of its own comment, and nobody else’s', async () => {
+    const { writes, log } = await post(
+      stamped('passed', APP),
+      {
+        comments: [
+          { id: 5, body: stamped('failed', APP), user: ACTIONS_BOT },
+          { id: 6, body: stamped('failed', APP), user: ACTIONS_BOT },
+          { id: 7, body: stamped('failed', APP), user: ALICE },
+          { id: 8, body: stamped('failed', WIDGET), user: ACTIONS_BOT },
+        ],
+        // A duplicate that cannot be removed is not worth a warning.
+        refuse: { [remove(6)]: 403 },
+      },
+      { instance: APP },
+    )
+    expect(writes).toEqual([update(5), remove(6)])
+    expect(log.warnings).toEqual([])
+  })
+
+  it('does not warn when only the duplicate check after posting fails', async () => {
+    const { writes, log } = await post(stamped('passed', APP), { refuse: { [LIST]: { status: 500, after: 1 } } }, { instance: APP })
+    expect(writes).toEqual([CREATE])
+    expect(log.warnings).toEqual([])
+  })
+
+  it('ends with one comment when two runs both found none and both created one', async () => {
+    const run = onePr({ listDelayMs: 50 })
+    await Promise.all([run(stamped('first', APP), APP), run(stamped('second', APP), APP)])
+    expect(api!.calls.filter((call) => call === CREATE)).toHaveLength(2)
+    expect(api!.comments).toHaveLength(1)
+    expect(instanceOf(api!.comments[0]?.body)).toBe(APP)
   })
 })

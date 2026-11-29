@@ -15,6 +15,7 @@ import {
 } from '../report/could-not-run.js'
 import { warningIssues, type ReportInput } from '../report/model.js'
 import { renderParseErrors, renderSummary } from '../report/summary.js'
+import { readCommentInstance, stampInstance, type CommentInstance } from './comment-instance.js'
 import { readInputs, type ActionInputs } from './inputs.js'
 
 /** Action outputs have a size limit; the full report lives in the job summary. */
@@ -39,8 +40,11 @@ export interface ActionRuntime {
   setFailed(message: string): void
   setOutput(name: string, value: string): void
   writeSummary(markdown: string): Promise<void>
-  /** Upsert the sticky comment. Expected never to throw. */
-  postComment(body: string): Promise<void>
+  /**
+   * Upsert the sticky comment belonging to `instance` (a CommentInstance id).
+   * Expected never to throw.
+   */
+  postComment(body: string, instance: string): Promise<void>
   /** The engine call. Injected so the wiring of its options stays in `main.ts`. */
   lint(inputs: ActionInputs): LintResult
 }
@@ -75,6 +79,7 @@ export async function runAction(rt: ActionRuntime): Promise<ExitCode> {
 
 async function check(rt: ActionRuntime): Promise<ExitCode> {
   const inputs = readInputs((name) => rt.getInput(name))
+  const instance = readCommentInstance((name) => rt.getInput(name))
   const result = rt.lint(inputs)
 
   if (result.parseErrors.length > 0) {
@@ -111,14 +116,14 @@ async function check(rt: ActionRuntime): Promise<ExitCode> {
     if (dropped > 0) report.annotationsDropped = dropped
   }
 
-  const body = renderComment(report)
+  const body = stampInstance(renderComment(report), instance)
   await rt.writeSummary(renderSummary(report))
   setOutputs(rt, report, body)
   const code = conclude(rt, report, inputs, failing)
 
   // Last, so that a comment which cannot be posted -- that is a warning -- does
   // not take the slot just kept for the closing line.
-  if (inputs.comment) await rt.postComment(body)
+  if (inputs.comment) await rt.postComment(body, instance.id)
   return code
 }
 
@@ -259,12 +264,16 @@ interface Stop {
 async function couldNotRun(rt: ActionRuntime, stop: Stop): Promise<ExitCode> {
   rt.setFailed(stop.failure)
   try {
-    const body = renderCouldNotRunComment(stop.problem)
+    // Without a valid instance there is no telling which comment is this
+    // job's, so none is touched; the failure above already names the input.
+    const instance = commentInstance(rt)
+    const rendered = renderCouldNotRunComment(stop.problem)
+    const body = instance ? stampInstance(rendered, instance) : rendered
     rt.setOutput('passed', 'false')
     if (stop.filesScanned !== undefined) rt.setOutput('files-scanned', String(stop.filesScanned))
     rt.setOutput('report', truncate(body, MAX_REPORT_OUTPUT))
     await rt.writeSummary(stop.summary ?? renderCouldNotRunSummary(stop.problem))
-    if (commentWanted(rt)) await rt.postComment(body)
+    if (instance && commentWanted(rt)) await rt.postComment(body, instance.id)
   } catch (error) {
     rt.info(`could not report the failure: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -277,4 +286,12 @@ async function couldNotRun(rt: ActionRuntime, stop: Stop): Promise<ExitCode> {
  */
 function commentWanted(rt: ActionRuntime): boolean {
   return !['false', 'False', 'FALSE'].includes(rt.getInput('comment').trim())
+}
+
+function commentInstance(rt: ActionRuntime): CommentInstance | undefined {
+  try {
+    return readCommentInstance((name) => rt.getInput(name))
+  } catch {
+    return undefined
+  }
 }

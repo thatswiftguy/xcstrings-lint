@@ -248,6 +248,51 @@ describe('outputs and surfaces on a completed run', () => {
     expect(off.seen.comments).toEqual([])
   })
 
+  describe('says which job the comment belongs to', () => {
+    it('stamps the default instance without changing what the comment shows', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN })
+      await runAction(rt)
+      expect(seen.commentInstances).toEqual(['config=.xcstrings-lint.yml'])
+      expect(seen.comments[0]).toMatch(
+        /<sub>1 file checked · <!-- xcstrings-lint:config=\.xcstrings-lint\.yml --><!-- xcstrings-lint --><\/sub>$/,
+      )
+      expect(seen.outputs.report).toBe(seen.comments[0])
+    })
+
+    it('gives a job with its own config its own comment, and names the config', async () => {
+      await withProject({ 'App/L.xcstrings': translated, 'ci/app.yml': '' }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { config: 'ci/app.yml' } })
+        expect(await runAction(rt)).toBe(0)
+        expect(seen.commentInstances).toEqual(['config=ci/app.yml'])
+        expect(seen.comments[0]).toContain('`ci/app.yml` · <!-- xcstrings-lint:config=ci/app.yml -->')
+      })
+    })
+
+    it('uses comment-tag when given', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs: { 'comment-tag': 'ratchet' } })
+      await runAction(rt)
+      expect(seen.commentInstances).toEqual(['tag=ratchet'])
+    })
+
+    it('stamps a could-not-run comment too, so the next good run replaces it', async () => {
+      await withProject({ 'App/L.xcstrings': '{ nope', 'ci/app.yml': '' }, async (dir) => {
+        const { rt, seen } = fakeRuntime({ cwd: dir, inputs: { config: 'ci/app.yml' } })
+        expect(await runAction(rt)).toBe(2)
+        expect(seen.commentInstances).toEqual(['config=ci/app.yml'])
+        expect(seen.comments[0]).toContain('<!-- xcstrings-lint:config=ci/app.yml -->')
+      })
+    })
+
+    it('exits 2 on a tag that cannot be stamped, and touches no comment', async () => {
+      const { rt, seen } = fakeRuntime({ cwd: CLEAN, inputs: { 'comment-tag': 'a b' } })
+      expect(await runAction(rt)).toBe(2)
+      expect(seen.failed.join('\n')).toMatch(/comment-tag/)
+      // Without a valid instance there is no knowing which comment is ours.
+      expect(seen.comments).toEqual([])
+      expect(seen.outputs.passed).toBe('false')
+    })
+  })
+
   it('emits no issue annotations when annotations are off', async () => {
     const { rt, seen } = fakeRuntime({ cwd: BROKEN, inputs: { annotations: 'false' } })
     await runAction(rt)
