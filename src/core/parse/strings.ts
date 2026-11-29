@@ -80,6 +80,7 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
 }
 
 function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
+  rejectBinaryPlist(filePath, buffer)
   const text = decodeTextFile(buffer)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {
@@ -89,6 +90,12 @@ function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
   const fail = (offset: number, message: string): never => {
     const { line, column } = index.locate(offset)
     throw new CatalogParseError(filePath, `${message} at line ${line}, column ${column}`, line, column)
+  }
+
+  // CF loads an XML property list as a strings table just as happily, and
+  // plutil writes one on request.
+  if (/^\s*<(?:\?xml|!DOCTYPE|!--|plist)/.test(text)) {
+    return xmlStringsEntries(filePath, parsePlist(text, at, fail))
   }
 
   const entries: StringsEntry[] = []
@@ -186,6 +193,41 @@ function readStringsTable(filePath: string, buffer: Buffer): StringsEntry[] {
   }
 
   return entries
+}
+
+/** The entries of a strings table written as an XML property list. */
+function xmlStringsEntries(filePath: string, root: PlistValue | undefined): StringsEntry[] {
+  if (!root || root.type !== 'dict') {
+    throw new CatalogParseError(filePath, 'expected a <plist> containing a <dict>')
+  }
+  return root.entries.map(({ key, loc, value }) => {
+    if (value.type === 'string') return { key, value: value.value, loc }
+    // The device cannot use it as a string, so neither can we guess one.
+    throw new CatalogParseError(
+      filePath,
+      `the value for "${key}" is not a <string> at line ${value.loc.line}`,
+      value.loc.line,
+      value.loc.column,
+    )
+  })
+}
+
+/**
+ * Refuse a compiled binary plist up front.
+ *
+ * Xcode compiles `.strings` and `.stringsdict` to this for iOS, so one in the
+ * repository is a build product -- usually inside a vendored SDK -- and never
+ * something to lint. Read as text, it fell into the UTF-16 heuristic and failed
+ * with a line of mojibake that did not say what the file was.
+ */
+function rejectBinaryPlist(filePath: string, buffer: Buffer): void {
+  if (buffer.subarray(0, 6).toString('latin1') === 'bplist') {
+    throw new CatalogParseError(
+      filePath,
+      'compiled binary property list (an Xcode build product, not a source file); ' +
+        'exclude it with ignore.files',
+    )
+  }
 }
 
 const SIMPLE_ESCAPES = new Map<string, string>([
@@ -304,6 +346,7 @@ export function parseStringsdictFile(filePath: string, buffer: Buffer): Stringsd
 }
 
 function readStringsdict(filePath: string, buffer: Buffer): StringsdictEntry[] {
+  rejectBinaryPlist(filePath, buffer)
   const text = decodeTextFile(buffer)
   const index = new LineIndex(text)
   const at = (offset: number): SourceLocation => {

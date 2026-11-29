@@ -442,6 +442,71 @@ describe('character references', () => {
   })
 })
 
+describe('tables that are property lists', () => {
+  const thrown = (parse: () => unknown): CatalogParseError => {
+    try {
+      parse()
+    } catch (error) {
+      return error as CatalogParseError
+    }
+    throw new Error('expected a parse error')
+  }
+
+  it('reads an XML plist .strings table, which CoreFoundation loads too', () => {
+    // What `plutil -convert xml1` writes for {"greeting":"Hallo","count":"%d Dateien"}.
+    const entries = parseStringsFile(
+      'App/de.lproj/L.strings',
+      Buffer.from(
+        plist(
+          '<dict>\n\t<key>count</key>\n\t<string>%d Dateien</string>\n' +
+            '\t<key>greeting</key>\n\t<string>Hallo &amp; tschüss</string>\n</dict>',
+        ),
+      ),
+    )
+    expect(entries.map((e) => [e.key, e.value, e.loc.line])).toEqual([
+      ['count', '%d Dateien', 5],
+      ['greeting', 'Hallo & tschüss', 7],
+    ])
+  })
+
+  it('reports the missing keys of an XML plist table', () => {
+    const catalogs = assembleLegacyCatalogs([
+      { path: 'App/en.lproj/L.strings', buffer: Buffer.from('"a" = "A";\n"b" = "B";\n') },
+      {
+        path: 'App/de.lproj/L.strings',
+        buffer: Buffer.from(plist('<dict><key>a</key><string>Ah</string></dict>')),
+      },
+    ])
+    const { issues } = analyze(catalogs, defaultConfig())
+    expect(issues.map((i) => [i.class, i.key, i.language])).toEqual([['missing', 'b', 'de']])
+  })
+
+  it('rejects an XML plist table whose value is not a string', () => {
+    const error = thrown(() =>
+      parseStringsFile(
+        'App/de.lproj/L.strings',
+        Buffer.from(plist('<dict><key>n</key><integer>3</integer></dict>')),
+      ),
+    )
+    expect(error).toBeInstanceOf(CatalogParseError)
+    expect(error.message).toMatch(/the value for "n" is not a <string>/)
+  })
+
+  it('says a compiled binary plist is a build product, for either extension', () => {
+    // Mostly NULs, which used to trip the UTF-16 heuristic and read as CJK.
+    const small = Buffer.concat([Buffer.from('bplist00'), Buffer.alloc(64)])
+    // Hardly any, which used to read `bplist00` as a bare key.
+    const large = Buffer.concat([Buffer.from('bplist00'), Buffer.from('x'.repeat(400))])
+    for (const buffer of [small, large]) {
+      for (const parse of [parseStringsFile, parseStringsdictFile]) {
+        const error = thrown(() => parse('Vendor/de.lproj/L.strings', buffer))
+        expect(error).toBeInstanceOf(CatalogParseError)
+        expect(error.message).toMatch(/^compiled binary property list .* ignore\.files$/)
+      }
+    }
+  })
+})
+
 describe('lproj layout', () => {
   it('pulls the language and table out of a path', () => {
     expect(legacyFileInfo('App/Resources/de.lproj/Localizable.strings')).toEqual({

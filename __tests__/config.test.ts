@@ -46,6 +46,23 @@ describe('defaults', () => {
     expect(matches('DerivedData/x.xcstrings')).toBe(false)
     expect(matches('App/README.md')).toBe(false)
   })
+
+  it('always skips vendored frameworks, whose tables are compiled build products', () => {
+    const matches = createPathMatcher(config)
+    expect(
+      matches('Frameworks/Acme.xcframework/ios-arm64/Acme.framework/de.lproj/Localizable.strings'),
+    ).toBe(false)
+    expect(matches('Vendor/Foo.framework/Resources/fr.lproj/Localizable.strings')).toBe(false)
+    expect(matches('Vendor/Foo.framework/Versions/A/Resources/fr.lproj/L.stringsdict')).toBe(false)
+  })
+
+  it('still reads source tables in bundles and packages', () => {
+    // Settings.bundle is translated by hand; skipping every .bundle would hide
+    // its gaps for good, since nothing can take an entry off the list again.
+    const matches = createPathMatcher(config)
+    expect(matches('App/Settings.bundle/de.lproj/Root.strings')).toBe(true)
+    expect(matches('Pkg/Sources/Pkg/Resources/de.lproj/Localizable.strings')).toBe(true)
+  })
 })
 
 describe('parsing', () => {

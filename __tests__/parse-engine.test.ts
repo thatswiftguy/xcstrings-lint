@@ -42,6 +42,37 @@ describe('legacy .strings', () => {
   })
 })
 
+describe('vendored frameworks', () => {
+  it('leaves compiled and foreign-language framework tables out of a zero-config run', () => {
+    const bplist = Buffer.concat([Buffer.from('bplist00'), Buffer.alloc(64)])
+    const utf16 = (text: string) =>
+      Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])
+    const unit = (value: string) => ({ stringUnit: { state: 'translated', value } })
+    const vendor = 'Frameworks/Acme.xcframework/ios-arm64/Acme.framework'
+    const mac = 'Vendor/Kit.framework/Versions/A/Resources'
+    project(
+      {
+        'App/App.xcstrings': JSON.stringify({
+          sourceLanguage: 'en',
+          strings: { hello: { localizations: { en: unit('Hello'), de: unit('Hallo') } } },
+        }),
+        [`${vendor}/en.lproj/Localizable.strings`]: bplist,
+        [`${vendor}/de.lproj/Localizable.strings`]: bplist,
+        // A macOS build keeps text tables -- in languages the app never ships.
+        [`${mac}/en.lproj/Kit.strings`]: utf16('"ok" = "OK";\n'),
+        [`${mac}/fr.lproj/Kit.strings`]: utf16('"ok" = "OK";\n'),
+        [`${mac}/ja.lproj/Kit.strings`]: utf16('"ok" = "OK";\n'),
+      },
+      (dir) => {
+        const result = run(dir)
+        expect(result.parseErrors).toEqual([])
+        expect(result.report.issues).toEqual([])
+        expect(exitCodeFor(result)).toBe(0)
+      },
+    )
+  })
+})
+
 describe('legacy .stringsdict', () => {
   it('exits 2 naming the file for a character reference CoreFoundation refuses', () => {
     // `&#x110000;` is past U+10FFFF. It used to escape as a RangeError: exit 1,
