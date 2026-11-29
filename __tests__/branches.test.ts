@@ -1526,10 +1526,91 @@ describe('a substitution that is not all there', () => {
       JSON.stringify(['files', 'valueType']),
     ]
 
-    it('blocks it in a translation, absent or empty', () => {
+    const blank = (language: string, name = 'files') => [
+      'error',
+      'formatSpecifier',
+      language,
+      `${language} [${name}]: the variable's NSStringFormatValueTypeKey is empty, so Foundation shows (null)`,
+      JSON.stringify([name, 'valueType']),
+    ]
+
+    it('blocks it in a translation, absent, empty or only spaces', () => {
       expect(typeless(typed, untyped(''))).toEqual([reported('de')])
       const empty = '<key>NSStringFormatValueTypeKey</key><string></string>'
-      expect(typeless(typed, untyped(empty))).toEqual([reported('de')])
+      expect(typeless(typed, untyped(empty))).toEqual([blank('de')])
+      const spaces = '<key>NSStringFormatValueTypeKey</key><string> </string>'
+      expect(typeless(typed, untyped(spaces))).toEqual([blank('de')])
+    })
+
+    it('blocks one used only inside another variable', () => {
+      // "%1$d Dateien in %2$#@folders@" renders "1 Datei in (null)".
+      const nested = (folders: string, a: string, b: string, file: string, many: string) =>
+        '<key>NSStringLocalizedFormatKey</key><string>%#@files@</string>' +
+        files(forms(`%1$d ${file} in %2$#@folders@`, `%1$d ${many} in %2$#@folders@`)) +
+        '<key>folders</key><dict>' +
+        `<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>${folders}` +
+        forms(`%d ${a}`, `%d ${b}`) +
+        '</dict>'
+      const d = '<key>NSStringFormatValueTypeKey</key><string>d</string>'
+      const en = (spec: string) => nested(spec, 'folder', 'folders', 'file', 'files')
+      const de = (spec: string) => nested(spec, 'Ordner', 'Ordnern', 'Datei', 'Dateien')
+      const folders = (language: string) => [
+        'error',
+        'formatSpecifier',
+        language,
+        `${language} [folders]: the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)`,
+        JSON.stringify(['folders', 'valueType']),
+      ]
+      expect(typeless(en(d), de(d))).toEqual([])
+      expect(typeless(en(d), de(''))).toEqual([folders('de')])
+      expect(typeless(en(''), de(d))).toEqual([folders('en')])
+    })
+
+    it('blocks it with no source file to compare with', () => {
+      // A table with only de.lproj, and a key only de has: each renders
+      // "(null)", and passed with no issue or an orphan warning.
+      const only = analyze(
+        assembleLegacyCatalogs([
+          { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(untyped(''))) },
+        ]),
+        defaultConfig(),
+      ).issues.map((i) => [i.severity, i.class, i.language, i.message, i.fingerprint])
+      expect(only).toEqual([reported('de')])
+
+      const orphan = analyze(
+        assembleLegacyCatalogs([
+          {
+            path: 'App/en.lproj/L.stringsdict',
+            buffer: Buffer.from(stringsdict('<key>x</key><string>y</string>')),
+          },
+          { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(untyped(''))) },
+        ]),
+        defaultConfig(),
+      ).issues.filter((i) => i.class === 'formatSpecifier')
+      expect(orphan.map((i) => [i.language, i.message])).toEqual([[reported('de')[2], reported('de')[3]]])
+    })
+
+    it('blocks a device branch whose one plural has none', () => {
+      // A device branch with a single plural is read as that branch's own
+      // plural; its missing value type still renders "(null)" on that device.
+      const device = (mac: string) =>
+        '<key>NSStringDeviceSpecificRuleType</key><dict>' +
+        `<key>mac</key><dict>${format}${files(forms('%d Datei', '%d Dateien'), mac)}</dict>` +
+        `<key>iphone</key><dict>${format}${files(forms('%d Datei', '%d Dateien'))}</dict>` +
+        '</dict>'
+      const english = device('<key>NSStringFormatValueTypeKey</key><string>d</string>')
+        .replaceAll('Dateien', 'files')
+        .replaceAll('Datei', 'file')
+      expect(typeless(english, device('<key>NSStringFormatValueTypeKey</key><string>d</string>'))).toEqual(
+        [],
+      )
+      expect(typeless(english, device('')).map((i) => [i[0], i[2], i[3]])).toEqual([
+        [
+          'error',
+          'de',
+          'de [files (device.mac)]: the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)',
+        ],
+      ])
     })
 
     it('blocks it in the source, once', () => {
@@ -1566,6 +1647,50 @@ describe('a substitution that is not all there', () => {
       ],
     ])
     expect(issues(de('eine Datei', '%lld Dateien'))).toEqual([])
+  })
+
+  it('blocks a catalog substitution whose formatSpecifier is empty, whatever its branches say', () => {
+    // xcstringstool writes NSStringFormatValueTypeKey "" (or " ") as it is,
+    // and Foundation shows "(null)" for every count, `%lld` branches too.
+    const de = (formatSpecifier: string, one: string, other: string) => ({
+      ...unit('%#@files@'),
+      substitutions: { files: { argNum: 1, formatSpecifier, ...plural({ one, other }) } },
+    })
+    const issues = (localizations: Record<string, unknown>) =>
+      analyzeStrings({ files_k: { extractionState: 'manual', localizations } })
+        .issues.filter((i) => i.class === 'formatSpecifier')
+        .map((i) => [i.language, i.message])
+    const empty = "the substitution's formatSpecifier is empty, so Foundation shows (null)"
+    expect(issues({ en, de: de('', 'eine Datei', '%lld Dateien') })).toEqual([['de', `de [files]: ${empty}`]])
+    expect(issues({ en, de: de('', '%arg Datei', '%arg Dateien') })).toEqual([['de', `de [files]: ${empty}`]])
+    expect(issues({ en, de: de(' ', '%arg Datei', '%arg Dateien') })).toEqual([['de', `de [files]: ${empty}`]])
+    // In the source too: xcstringstool compiles it, and English shows "(null)".
+    expect(issues({ en: de('', '%arg file', '%arg files') })).toEqual([['en', `en [files]: ${empty}`]])
+  })
+
+  it('blocks an untyped catalog substitution used only inside another one', () => {
+    // xcstringstool compiles it; German renders "1 Datei in 0x1p-1073rg Ordnern".
+    const sub = (argNum: number, one: string, other: string, formatSpecifier?: string) => ({
+      argNum,
+      ...(formatSpecifier === undefined ? {} : { formatSpecifier }),
+      ...plural({ one, other }),
+    })
+    const localization = (files: [string, string], folders: [string, string], type?: string) => ({
+      ...unit('%#@files@'),
+      substitutions: {
+        files: sub(1, `%arg ${files[0]} in %#@folders@`, `%arg ${files[1]} in %#@folders@`, 'lld'),
+        folders: sub(2, `%arg ${folders[0]}`, `%arg ${folders[1]}`, type),
+      },
+    })
+    const english = localization(['file', 'files'], ['folder', 'folders'], 'lld')
+    const issues = (de: unknown) =>
+      analyzeStrings({ k: { extractionState: 'manual', localizations: { en: english, de } } })
+        .issues.filter((i) => i.class === 'formatSpecifier')
+        .map((i) => i.message)
+    expect(issues(localization(['Datei', 'Dateien'], ['Ordner', 'Ordnern'], 'lld'))).toEqual([])
+    expect(issues(localization(['Datei', 'Dateien'], ['Ordner', 'Ordnern']))).toEqual([
+      'de [folders]: the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed and it shows as a hex number',
+    ])
   })
 
   it('blocks an untyped substitution only the translation has whose branches misread the count', () => {

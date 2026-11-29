@@ -488,7 +488,18 @@ function readRuleDict(
     // varies -- `device.iphone / plural.one`, exactly as a String Catalog
     // writes it -- so each device's forms are checked against the same
     // device's source forms.
-    groups.push(...(only[1].variations ?? []))
+    const [name, plural] = only
+    groups.push(...(plural.variations ?? []))
+    // Its value type has nowhere to go on the branch, and Foundation shows
+    // "(null)" without one. So an untyped one keeps an entry, with the type
+    // and no branches, for the format check to find it by.
+    if (plural.formatSpecifier === undefined || plural.formatSpecifier.trim() === '') {
+      const { loc: at, formatSpecifier } = plural
+      substitutions[`${name} (${leafPathLabel(path)})`] = {
+        loc: at,
+        ...(formatSpecifier === undefined ? {} : { formatSpecifier }),
+      }
+    }
   } else {
     for (const [name, substitution] of plurals) {
       // Several branches routinely define the same name (xcstringstool

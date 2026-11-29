@@ -38,6 +38,29 @@ export const formatSpecifierRule: Rule = {
   run({ assessment, report }) {
     const { format } = assessment.catalog
     for (const { entry, source, pairs } of assessment.entries) {
+      // A substitution whose type the build never learns shows no number in
+      // the language that left it out, source or translation, and the
+      // comparison has no type to hold either side to. That is so of one
+      // language on its own, so it needs no source: a table with no source
+      // file, or a key only the translation has, shows "(null)" the same.
+      const untyped = (language: LanguageCode, leaves: Leaf[], table: Substitutions): void => {
+        const isSource = language === assessment.sourceLanguage
+        for (const { name, substitution, blank } of untypedSubstitutions(format, leaves, table, isSource)) {
+          report({
+            class: 'formatSpecifier',
+            key: entry.key,
+            language,
+            loc: substitution.loc,
+            message: `${language} [${name}]: ${untypedMessage(format, blank)}`,
+            fingerprint: JSON.stringify([name, 'valueType']),
+          })
+        }
+      }
+      if (source.explicit) untyped(assessment.sourceLanguage, source.leaves, source.substitutions)
+      for (const pair of pairs) {
+        untyped(pair.language, pair.leaves, entry.localizations[pair.language]?.substitutions)
+      }
+
       // Without a source string there is nothing to compare against, and
       // guessing one invents a mismatch for every key that is an identifier
       // rather than a sentence.
@@ -73,28 +96,6 @@ export const formatSpecifierRule: Rule = {
             fingerprint: JSON.stringify([name, 'undefinedSubstitution']),
           })
         }
-      }
-
-      // A substitution whose type the build never learns shows no number in
-      // the language that left it out, source or translation, and the
-      // comparison has no type to hold either side to.
-      const untyped = (language: LanguageCode, leaves: Leaf[], table: Substitutions): void => {
-        for (const { name, substitution } of untypedSubstitutions(format, leaves, table)) {
-          report({
-            class: 'formatSpecifier',
-            key: entry.key,
-            language,
-            loc: substitution.loc,
-            message: `${language} [${name}]: ${untypedMessage(format)}`,
-            fingerprint: JSON.stringify([name, 'valueType']),
-          })
-        }
-      }
-      // xcstringstool refuses a catalog whose source substitution has none
-      // ("Plural variation requires referencing the number"), so the build
-      // already says so there.
-      if (source.explicit && format !== 'xcstrings') {
-        untyped(assessment.sourceLanguage, source.leaves, source.substitutions)
       }
 
       // The source language's own strings, held to the key where the key is
@@ -133,7 +134,6 @@ export const formatSpecifierRule: Rule = {
 
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
-        untyped(pair.language, pair.leaves, substitutions)
 
         const compare = (leaf: Leaf): Comparison | undefined => {
           if (leaf.substitution === undefined) {
@@ -336,54 +336,78 @@ type Substitutions = Record<string, Substitution> | undefined
 
 /**
  * Why an untyped substitution shows no number. A legacy table's
- * substitutions are its stringsdict variables.
+ * substitutions are its stringsdict variables. A type written as "" (or
+ * spaces) is the same as none to Foundation: xcstringstool copies a catalog's
+ * blank formatSpecifier into NSStringFormatValueTypeKey as it is.
  */
-const untypedMessage = (format: CatalogFormat): string =>
+const untypedMessage = (format: CatalogFormat, blank: boolean): string =>
   format === 'xcstrings'
-    ? 'the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed ' +
-      'and it shows as a hex number'
-    : 'the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)'
+    ? blank
+      ? "the substitution's formatSpecifier is empty, so Foundation shows (null)"
+      : 'the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed ' +
+        'and it shows as a hex number'
+    : blank
+      ? "the variable's NSStringFormatValueTypeKey is empty, so Foundation shows (null)"
+      : 'the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)'
 
 /**
- * The substitutions these strings' format strings use whose type the build
- * never learns, by the name each is filed under.
+ * The substitutions these strings show whose type the build never learns, by
+ * the name each is filed under. `blank` when the type is written but empty.
  *
- * A stringsdict variable with no NSStringFormatValueTypeKey shows "(null)"
- * for every count, whatever its branches say. A catalog substitution with no
- * formatSpecifier is given the source's type, but xcstringstool leaves its
- * `%arg` as typed, which reads as `%a`: "0x1p-1074rg Datei". With the count
- * written out as `%lld` it renders, so only `%arg` is reported there.
+ * A stringsdict variable with no NSStringFormatValueTypeKey, or an empty one,
+ * shows "(null)" for every count, whatever its branches say; so does a
+ * catalog substitution whose formatSpecifier is "". One with no
+ * formatSpecifier at all is given the source's type, but xcstringstool leaves
+ * its `%arg` as typed, which reads as `%a`: "0x1p-1074rg Datei". With the
+ * count written out as `%lld` it renders, so only `%arg` is reported there --
+ * and never in the source language, whose catalog xcstringstool refuses
+ * ("Plural variation requires referencing the number").
  *
- * Not seen: a stringsdict device branch with a single plural, which is read
- * as that branch's own plural and keeps no table entry.
+ * Shown means reached from a format string: named there, or in the branches
+ * of a substitution that is -- `%1$d Dateien in %2$#@folders@` shows
+ * `folders`. One nothing reaches is never shown.
  */
 function untypedSubstitutions(
   format: CatalogFormat,
   leaves: Leaf[],
   substitutions: Substitutions,
-): Array<{ name: string; substitution: Substitution }> {
+  isSource: boolean,
+): Array<{ name: string; substitution: Substitution; blank: boolean }> {
   const table = substitutions ?? {}
-  const found = new Map<string, Substitution>()
-  for (const leaf of leaves) {
-    if (leaf.substitution !== undefined) continue
-    for (const { kind, substitutionName } of parseFormatSpecifiers(leaf.unit.value)) {
+  const found: Array<{ name: string; substitution: Substitution; blank: boolean }> = []
+  const reached = new Set<string>()
+  // Each string to read, with the device or width branch it is under: a
+  // stringsdict device branch files its plurals under its own label, and a
+  // plural it folds into its own variations keeps only its type there.
+  const queue = leaves
+    .filter((leaf) => leaf.substitution === undefined)
+    .map((leaf) => ({ value: leaf.unit.value, scope: leafPathLabel(leaf.path) }))
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    const { value, scope } = next
+    for (const { kind, substitutionName } of parseFormatSpecifiers(value)) {
       if (kind !== 'substitution' || substitutionName === undefined) continue
-      // A stringsdict device branch files its plurals under its own label.
-      const scoped = `${substitutionName} (${leafPathLabel(leaf.path)})`
-      const name = leaf.path.length > 0 && Object.hasOwn(table, scoped) ? scoped : substitutionName
+      const scoped = `${substitutionName} (${scope})`
+      const name = scope !== '' && Object.hasOwn(table, scoped) ? scoped : substitutionName
       const substitution = Object.hasOwn(table, name) ? table[name] : undefined
-      if (substitution === undefined || substitution.formatSpecifier) continue
-      const shown =
-        format !== 'xcstrings' ||
-        leaves.some(
-          (branch) =>
-            branch.substitution === name &&
-            parseFormatSpecifiers(branch.unit.value).some((s) => s.kind === 'argument'),
+      if (substitution === undefined || reached.has(name)) continue
+      reached.add(name)
+      const branches = leaves.filter((leaf) => leaf.substitution === name)
+      queue.push(...branches.map((leaf) => ({ value: leaf.unit.value, scope })))
+
+      const declared = substitution.formatSpecifier
+      if (declared !== undefined && declared.trim() !== '') continue
+      const blank = declared !== undefined
+      if (format === 'xcstrings' && !blank) {
+        if (isSource) continue
+        const readsArg = branches.some((branch) =>
+          parseFormatSpecifiers(branch.unit.value).some((s) => s.kind === 'argument'),
         )
-      if (shown) found.set(name, substitution)
+        if (!readsArg) continue
+      }
+      found.push({ name, substitution, blank })
     }
   }
-  return [...found].map(([name, substitution]) => ({ name, substitution }))
+  return found
 }
 
 /**
