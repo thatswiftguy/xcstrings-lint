@@ -55,6 +55,8 @@ export interface FormatSpecifier {
   explicitPosition: boolean
   offset: number
   conversion?: string
+  /** The flag characters as written, e.g. `-0`. Unset when there are none. */
+  flags?: string
   length?: string
   typeClass?: TypeClass
   width?: WidthClass
@@ -162,6 +164,15 @@ export interface FormatScan {
   malformed: MalformedSpecifier[]
 }
 
+export interface ScanOptions {
+  /**
+   * Read a sequential conversion with the space flag as a literal `%` and
+   * the word after it -- `50% off` rather than `% o`. Right for a string
+   * that is never formatted; see `isFormatString`.
+   */
+  literalPercents?: boolean
+}
+
 /**
  * Tokenise a string the way Foundation's formatter does.
  *
@@ -170,7 +181,7 @@ export interface FormatScan {
  * this does too, rather than holding translations to C99's order and calling
  * strings that work malformed.
  */
-export function scanFormatSpecifiers(value: string): FormatScan {
+export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): FormatScan {
   const specifiers: FormatSpecifier[] = []
   const malformed: MalformedSpecifier[] = []
   let implicit = 0
@@ -247,11 +258,13 @@ export function scanFormatSpecifiers(value: string): FormatScan {
       }
     }
 
+    let flags = ''
     let length: string | undefined
     let conversion: string | undefined
     while (i < value.length) {
       const c = value[i] as string
       if (FLAGS.includes(c)) {
+        flags += c
         i++
       } else if (isDigit(c)) {
         let end = i
@@ -297,6 +310,14 @@ export function scanFormatSpecifiers(value: string): FormatScan {
       continue
     }
 
+    // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
+    // Neither Swift nor Xcode ever writes that flag, so in a string nothing
+    // formats it is prose: skip just the `%` and read on from there.
+    if (options.literalPercents && position === undefined && flags.includes(' ')) {
+      i = start + 1
+      continue
+    }
+
     // C reads width, then precision, then the value -- so the stars take the
     // implicit positions before the conversion does.
     const resolvedStars = stars.map(({ role, explicit }) => ({
@@ -310,6 +331,7 @@ export function scanFormatSpecifiers(value: string): FormatScan {
       explicitPosition: position !== undefined,
       offset: start,
       conversion,
+      ...(flags === '' ? {} : { flags }),
       ...(length === undefined ? {} : { length }),
       typeClass,
       width: widthOf(typeClass, length),
@@ -321,8 +343,27 @@ export function scanFormatSpecifiers(value: string): FormatScan {
 }
 
 /** Every specifier in `value` that reads an argument. */
-export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
-  return scanFormatSpecifiers(value).specifiers
+export function parseFormatSpecifiers(value: string, options: ScanOptions = {}): FormatSpecifier[] {
+  return scanFormatSpecifiers(value, options).specifiers
+}
+
+/**
+ * Whether `value` looks like a string that is formatted with arguments, as
+ * opposed to prose with a percent sign in it.
+ *
+ * Xcode only formats a string it extracted with an interpolation, and in one
+ * of those it writes every literal `%` as `%%` -- so `Up to 50% off` is
+ * shown exactly as typed and its `% o` reads nothing. A string with `%%` is
+ * written to be formatted, and so is one with any specifier other than a
+ * sequential one with the space flag. `%1$ d` is still a specifier: nobody
+ * types `1$` into prose.
+ *
+ * Known gap: with no space, `100%complete` and `50%off` still read as `%c`
+ * and `%o`, because `%d` with no space before the next word is a real
+ * specifier too.
+ */
+export function isFormatString(value: string): boolean {
+  return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0
 }
 
 export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed'
@@ -346,6 +387,13 @@ export interface FormatComparisonOptions {
   /** Substitution tables, used to resolve `%#@name@` down to a real conversion. */
   sourceSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
   targetSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
+  /**
+   * Whether the strings are formatted with arguments at runtime. Defaults to
+   * `isFormatString(source)`. Pass it when that depends on more than this one
+   * string: a plural branch that names no argument is still formatted with
+   * the entry's arguments.
+   */
+  formatted?: boolean
 }
 
 interface Resolved {
@@ -452,12 +500,11 @@ function distinctByDisplay(occurrences: Resolved[]): Resolved[] {
 }
 
 /**
- * A malformed `%` in the translation. Only a string that gets formatted can be
- * broken by one -- nothing formats a string with no arguments, so its `%`
- * shows as typed -- and a slip the source makes too is the source's problem.
+ * A malformed `%` in a translation that gets formatted. In one that does not,
+ * the `%` shows as typed; and a slip the source makes too is the source's
+ * problem.
  */
 function malformedIn(source: FormatScan, target: FormatScan): FormatMismatch[] {
-  if (source.specifiers.length === 0) return []
   const inSource = new Set(source.malformed.map((m) => m.raw))
   const seen = new Set<string>()
   const out: FormatMismatch[] = []
@@ -486,13 +533,18 @@ export function compareFormatSpecifiers(
   target: string,
   options: FormatComparisonOptions = {},
 ): FormatMismatch[] {
-  const sourceScan = scanFormatSpecifiers(source)
-  const targetScan = scanFormatSpecifiers(target)
+  // Whether a `%` is prose depends on whether anything formats the string,
+  // which the source decides: a translator's unescaped `% d` in a formatted
+  // string reads an argument that was never passed.
+  const formatted = options.formatted ?? isFormatString(source)
+  const scanOptions = { literalPercents: !formatted }
+  const sourceScan = scanFormatSpecifiers(source, scanOptions)
+  const targetScan = scanFormatSpecifiers(target, scanOptions)
   const sourceMap = byPosition(sourceScan.specifiers, options.sourceSubstitutions)
   const targetMap = byPosition(targetScan.specifiers, options.targetSubstitutions)
 
   // Reported first because it explains the shifted positions that follow.
-  const mismatches: FormatMismatch[] = malformedIn(sourceScan, targetScan)
+  const mismatches: FormatMismatch[] = formatted ? malformedIn(sourceScan, targetScan) : []
 
   const positions = [...new Set([...sourceMap.keys(), ...targetMap.keys()])].sort((a, b) => a - b)
 

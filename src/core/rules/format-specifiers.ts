@@ -1,5 +1,5 @@
 import { referenceLeafFor } from '../assess.js'
-import { compareFormatSpecifiers } from '../parse/format-specifiers.js'
+import { compareFormatSpecifiers, isFormatString } from '../parse/format-specifiers.js'
 import { leafPathLabel } from '../parse/value-node.js'
 import type { Rule } from './rule.js'
 
@@ -21,6 +21,11 @@ export const formatSpecifierRule: Rule = {
       // rather than a sentence.
       if (!source.reliable) continue
 
+      // Every branch is formatted with the entry's arguments, even one that
+      // names none of them, so whether a `%` is prose is decided per entry:
+      // `100 % sicher` in a plural `one` branch still reads an argument.
+      const formatted = source.leaves.some((leaf) => isFormatString(leaf.unit.value))
+
       for (const pair of pairs) {
         const substitutions = entry.localizations[pair.language]?.substitutions
 
@@ -32,6 +37,7 @@ export const formatSpecifierRule: Rule = {
           const mismatches = compareFormatSpecifiers(reference.unit.value, leaf.unit.value, {
             sourceSubstitutions: source.substitutions,
             targetSubstitutions: substitutions,
+            formatted,
           })
 
           for (const mismatch of mismatches) {

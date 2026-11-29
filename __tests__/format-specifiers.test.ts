@@ -3,9 +3,11 @@ import { analyze } from '../src/core/analyze.js'
 import { defaultConfig } from '../src/core/config.js'
 import {
   compareFormatSpecifiers,
+  isFormatString,
   parseFormatSpecifiers,
   scanFormatSpecifiers,
 } from '../src/core/parse/format-specifiers.js'
+import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import type { Issue } from '../src/core/types.js'
 
@@ -236,6 +238,74 @@ describe('a % that is not a format specifier', () => {
   })
 })
 
+describe('a literal percent sign in a string nothing formats', () => {
+  // Xcode keeps `Up to 50% off` unescaped when it has no interpolation, and
+  // nothing formats it, so `% o` there is prose -- not an octal integer with
+  // the space flag. Translations of it display exactly as typed.
+  it('does not read `50% off` as a specifier', () => {
+    for (const value of [
+      'Up to 50% off',
+      '100% complete',
+      'Save 50% today',
+      "Économisez 50 % aujourd'hui",
+      'Save 50%, today',
+      '(50%)',
+    ]) {
+      expect(parseFormatSpecifiers(value, { literalPercents: true }), value).toEqual([])
+    }
+    // The skip starts just after the `%`, so a real specifier behind it counts.
+    expect(raws('Up to 50% off').length).toBe(1)
+    expect(
+      parseFormatSpecifiers('%1$@ is 50% off', { literalPercents: true }).map((f) => f.raw),
+    ).toEqual(['%1$@'])
+  })
+
+  it('tells a string that gets formatted from one that does not', () => {
+    expect(isFormatString('Up to 50% off')).toBe(false)
+    expect(isFormatString('discount %')).toBe(false)
+    expect(isFormatString('Hello')).toBe(false)
+    expect(isFormatString('%lld%% complete')).toBe(true)
+    expect(isFormatString('100%% sure')).toBe(true)
+    expect(isFormatString('Hello %@')).toBe(true)
+    expect(isFormatString('%1$ d')).toBe(true)
+  })
+
+  it('accepts translations that move or drop the percent sign', () => {
+    expect(compareFormatSpecifiers('Up to 50% off', 'Скидка до 50%')).toEqual([])
+    expect(compareFormatSpecifiers('Save 50% today', 'Heute 50% sparen')).toEqual([])
+    expect(compareFormatSpecifiers('Save 50% today', "Économisez 50 % aujourd'hui")).toEqual([])
+    expect(compareFormatSpecifiers('100% complete', 'Zu 100 % abgeschlossen')).toEqual([])
+    expect(compareFormatSpecifiers('Save 50%, today only', 'Только сегодня скидка 50%')).toEqual(
+      [],
+    )
+  })
+
+  it('still reports a real specifier a translation invents', () => {
+    expect(compareFormatSpecifiers('Up to 50% off', 'Bis zu %@ Rabatt')).toEqual([
+      expect.objectContaining({ kind: 'extra', position: 1, found: '%@' }),
+    ])
+  })
+
+  it('still reads `% d` as an argument in a string that is formatted', () => {
+    // String(format: "%lld % de descuento", 50) reads an argument nobody passed.
+    expect(compareFormatSpecifiers('%lld%% off', '%lld % de descuento')).toEqual([
+      expect.objectContaining({ kind: 'extra', position: 2, found: '% d' }),
+    ])
+    expect(compareFormatSpecifiers('%lld%% off', '%lld %% de descuento')).toEqual([])
+    expect(compareFormatSpecifiers('100%% sure', '100 % sicher')).toEqual([
+      expect.objectContaining({ kind: 'extra', position: 1, found: '% s' }),
+    ])
+  })
+
+  it('lets the caller say the string is formatted when the source cannot', () => {
+    // A plural `one` branch that names no argument is still formatted.
+    expect(compareFormatSpecifiers('One file', 'Eine Datei, 100 % sicher')).toEqual([])
+    expect(
+      compareFormatSpecifiers('One file', 'Eine Datei, 100 % sicher', { formatted: true }),
+    ).toEqual([expect.objectContaining({ kind: 'extra', position: 1, found: '% s' })])
+  })
+})
+
 describe('* width and precision', () => {
   // A `*` reads its own int argument before the value, so `%*d` takes two.
   // Dropping it shifts every later argument by one, which is a crash when the
@@ -454,6 +524,59 @@ describe('through the whole check', () => {
     expect(issues[0]!.message).toBe(
       'de: found %lI, which is not a format specifier: it prints as text and reads no argument',
     )
+  })
+
+  it('passes translations of a string with a literal percent sign', () => {
+    const issues = formatIssues({
+      // Xcode writes the key unescaped and adds no `en` localization.
+      'Up to 50% off': {
+        localizations: { de: unit('Bis zu 50 % Rabatt'), ru: unit('Скидка до 50%') },
+      },
+      sale_banner: {
+        localizations: {
+          en: unit('Save 50% today'),
+          fr: unit("Économisez 50 % aujourd'hui"),
+          de: unit('Heute 50% sparen'),
+        },
+      },
+    })
+    expect(issues).toEqual([])
+  })
+
+  it('passes them in a legacy .strings table too', () => {
+    const catalogs = assembleLegacyCatalogs([
+      {
+        path: 'App/en.lproj/Localizable.strings',
+        buffer: Buffer.from('"promo" = "Save 50% today";\n"Up to 50% off" = "Up to 50% off";\n'),
+      },
+      {
+        path: 'App/de.lproj/Localizable.strings',
+        buffer: Buffer.from('"promo" = "Heute 50% sparen";\n"Up to 50% off" = "Bis zu 50%";\n'),
+      },
+    ])
+    const { issues } = analyze(catalogs, defaultConfig())
+    expect(issues.filter((issue) => issue.class === 'formatSpecifier')).toEqual([])
+  })
+
+  it('still reads `% s` in a plural branch of a formatted string as an argument', () => {
+    // `one` names no argument, but it is formatted with the count all the same.
+    const plural = (one: string, other: string) => ({
+      variations: { plural: { one: unit(one), other: unit(other) } },
+    })
+    const issues = formatIssues({
+      files: {
+        localizations: {
+          en: plural('One file', '%lld files'),
+          de: plural('Eine Datei, 100 % sicher', '%lld Dateien'),
+        },
+      },
+    })
+    expect(issues).toEqual([
+      expect.objectContaining({
+        severity: 'error',
+        message: expect.stringMatching(/^de \[plural\.one\]: .*% s/),
+      }),
+    ])
   })
 
   it('blocks a translation that drops a * width', () => {
