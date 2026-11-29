@@ -584,6 +584,37 @@ describe('substitution branches', () => {
     ])
   })
 
+  it('names both value types when a retyped variable is also repositioned or renamed', () => {
+    // Foundation crashes on both; the position and the name alone are legal.
+    const en = {
+      folders: format('%1$#@folders@') + variable('folders', 'd', '%d folder', '%d folders'),
+    }
+    expect(
+      legacy(en, {
+        folders: format('%#@folders@') + variable('folders', '@', '%d Ordner', '%d Ordner'),
+      }).issues.map((i) => i.message),
+    ).toEqual(['de: expected %1$#@folders@ (%d) at position 1, found %#@folders@ (%@)'])
+    const renamed = {
+      folders: format('%#@folders@') + variable('folders', 'd', '%d folder', '%d folders'),
+    }
+    expect(
+      legacy(renamed, {
+        folders: format('%#@ordner@') + variable('ordner', '@', '%d Ordner', '%d Ordner'),
+      }).issues.map((i) => i.message),
+    ).toEqual(['de: expected %#@folders@ (%d) at position 1, found %#@ordner@ (%@)'])
+    // The same position and name differences with the type kept pass.
+    expect(
+      legacy(en, {
+        folders: format('%#@folders@') + variable('folders', 'd', '%d Ordner', '%d Ordner'),
+      }).issues,
+    ).toEqual([])
+    expect(
+      legacy(renamed, {
+        folders: format('%#@ordner@') + variable('ordner', 'd', '%d Ordner', '%d Ordner'),
+      }).issues,
+    ).toEqual([])
+  })
+
   it('blocks a stringsdict that swaps two variables of one type without positions', () => {
     // Each %#@var@ reads the argument at its own place in the format key:
     // "In %#@folders@: %#@files@" shows "In 1 Ordner: 5 Dateien" for 1 file

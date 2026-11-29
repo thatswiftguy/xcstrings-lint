@@ -6,6 +6,7 @@ import {
   isFormatString,
   parseFormatSpecifiers,
   scanFormatSpecifiers,
+  type SubstitutionTable,
 } from '../src/core/parse/format-specifiers.js'
 import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
@@ -293,6 +294,41 @@ describe('comparison', () => {
       compareFormatSpecifiers('%#@files@', '%@ Dateien', { sourceSubstitutions: files('lld') })[0]!
         .message,
     ).toBe('expected %#@files@ at position 1, found %@')
+  })
+
+  it('names the declared types when two references differ only harmlessly', () => {
+    // A position written out, or a renamed variable, is legal on its own; the
+    // message has to name the types, or it points only at that difference.
+    const message = (
+      source: string,
+      target: string,
+      sourceSubstitutions: SubstitutionTable,
+      targetSubstitutions: SubstitutionTable,
+    ): string[] =>
+      compareFormatSpecifiers(source, target, { sourceSubstitutions, targetSubstitutions }).map(
+        (m) => m.message,
+      )
+    expect(
+      message('%1$#@folders@', '%#@folders@', { folders: { formatSpecifier: 'd' } }, {
+        folders: { formatSpecifier: '@' },
+      }),
+    ).toEqual(['expected %1$#@folders@ (%d) at position 1, found %#@folders@ (%@)'])
+    expect(
+      message('%#@folders@', '%#@ordner@', { folders: { formatSpecifier: 'd' } }, {
+        ordner: { formatSpecifier: '@' },
+      }),
+    ).toEqual(['expected %#@folders@ (%d) at position 1, found %#@ordner@ (%@)'])
+    // The same differences with one type are no problem at all.
+    expect(
+      message('%1$#@folders@', '%#@folders@', { folders: { formatSpecifier: 'd' } }, {
+        folders: { formatSpecifier: 'd' },
+      }),
+    ).toEqual([])
+    expect(
+      message('%#@folders@', '%#@ordner@', { folders: { formatSpecifier: 'd' } }, {
+        ordner: { formatSpecifier: 'd' },
+      }),
+    ).toEqual([])
   })
 
   it('says nothing about strings with no specifiers', () => {

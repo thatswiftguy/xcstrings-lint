@@ -486,15 +486,19 @@ interface Resolved {
 }
 
 /**
- * How to name the two sides of a type or width mismatch. A substitution
- * retyped in the translation reads `%#@photos@` on both, so each is named
+ * How to name the two sides of a type or width mismatch. When both are
+ * substitution or `%arg` references, their tokens say nothing about the
+ * types that differ: a retyped `%#@photos@` reads the same on both sides,
+ * and `%1$#@folders@` against a retyped `%#@folders@` (or a renamed
+ * `%#@ordner@`) points only at a difference that is legal. So each is named
  * with its declared type -- "expected %#@photos@ (%lld) ..., found
- * %#@photos@ (%@)" -- or the message names no difference at all.
+ * %#@photos@ (%@)". A plain conversion on either side already names a type.
  */
 function spellings(reference: Resolved, occurrence: Resolved): [string, string] {
-  if (reference.display !== occurrence.display) return [reference.display, occurrence.display]
-  const typed = ({ display, declared }: Resolved): string =>
-    declared === undefined ? display : `${display} (%${declared})`
+  if (reference.declared === undefined || occurrence.declared === undefined) {
+    return [reference.display, occurrence.display]
+  }
+  const typed = ({ display, declared }: Resolved): string => `${display} (%${declared})`
   return [typed(reference), typed(occurrence)]
 }
 
