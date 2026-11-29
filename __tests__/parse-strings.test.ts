@@ -106,6 +106,47 @@ describe('.strings parsing', () => {
   })
 })
 
+describe('the ";" terminator', () => {
+  const strings = (text: string) => parseStringsFile('App/de.lproj/L.strings', Buffer.from(text))
+  const thrown = (text: string): CatalogParseError => {
+    try {
+      strings(text)
+    } catch (error) {
+      return error as CatalogParseError
+    }
+    throw new Error('expected a parse error')
+  }
+
+  // CoreFoundation rejects the whole table when any entry lacks its `;`, the
+  // last one included, so every key in that language falls back at runtime.
+  it('is required on the last entry too', () => {
+    const error = thrown('"a" = "Eins";\n"b" = "Zwei"\n')
+    expect(error).toBeInstanceOf(CatalogParseError)
+    expect(error.message).toMatch(/expected ";" after the value for "b"/)
+    // On the entry that is missing it, not past the end of the file.
+    expect(error.line).toBe(2)
+  })
+
+  it('is required at end of file with no trailing newline', () => {
+    expect(thrown('"a" = "Eins";\n"b" = "Zwei"').line).toBe(2)
+  })
+
+  it('is required after the "key" shorthand and a bare word', () => {
+    expect(thrown('"a" = "Eins";\n"b"\n').message).toMatch(/after the value for "b"/)
+    expect(thrown('a = b').message).toMatch(/after the value for "a"/)
+  })
+
+  it('is not satisfied by a trailing comment', () => {
+    expect(thrown('"a" = "Eins" // note\n').line).toBe(1)
+  })
+
+  it('still accepts empty and comment-only files and a comment after the last entry', () => {
+    expect(strings('')).toEqual([])
+    expect(strings('/* only a comment */\n')).toEqual([])
+    expect(strings('"a" = "Eins"; // c\n/* end */\n').map((e) => e.value)).toEqual(['Eins'])
+  })
+})
+
 describe('.stringsdict parsing', () => {
   const entries = parseStringsdictFile(
     'App/en.lproj/Localizable.stringsdict',

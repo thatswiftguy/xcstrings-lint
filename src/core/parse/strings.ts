@@ -136,6 +136,7 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
 
     const keyOffset = i
     const key = text[i] === '"' ? readQuoted() : readBare()
+    let valueEnd = i
 
     skipTrivia()
     let value: string
@@ -143,14 +144,19 @@ export function parseStringsFile(filePath: string, buffer: Buffer): StringsEntry
       i++
       skipTrivia()
       value = text[i] === '"' ? readQuoted() : readBare()
+      valueEnd = i
       skipTrivia()
     } else {
       // `"key";` -- the value is the key.
       value = key
     }
 
+    // The terminator is required on every entry, the last one included.
+    // CoreFoundation rejects the whole file without it, so every string in the
+    // table -- not just this one -- goes missing at runtime. At end of file,
+    // point at the entry that is missing it rather than past the last line.
     if (text[i] === ';') i++
-    else if (i < text.length) fail(i, `expected ";" after the value for "${key}"`)
+    else fail(i < text.length ? i : valueEnd, `expected ";" after the value for "${key}"`)
 
     entries.push({
       key,
