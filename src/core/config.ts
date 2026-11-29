@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { parse as parseYaml, YAMLParseError } from 'yaml'
 import picomatch from 'picomatch'
 import { z } from 'zod'
+import { canonicalLanguage } from './language.js'
 import {
   ALL_ISSUE_CLASSES,
   STATE_ISSUE_CLASSES,
@@ -302,8 +303,14 @@ function resolve(config: ConfigFile): ResolvedConfig {
 
   return {
     paths: config.paths ?? DEFAULT_PATHS,
-    ...(config.sourceLanguage === undefined ? {} : { sourceLanguage: config.sourceLanguage }),
-    ...(config.required === undefined ? {} : { required: config.required }),
+    // Spelled as the parsers spell them, so `required: [pt_BR]` matches the
+    // `pt-BR` a String Catalog writes.
+    ...(config.sourceLanguage === undefined
+      ? {}
+      : { sourceLanguage: canonicalLanguage(config.sourceLanguage) }),
+    ...(config.required === undefined
+      ? {}
+      : { required: [...new Set(config.required.map(canonicalLanguage))] }),
     severity,
     ignoreKeys: config.ignore?.keys ?? [],
     ignoreKeyPatterns: config.ignore?.patterns ?? [],

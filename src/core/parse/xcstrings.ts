@@ -1,4 +1,5 @@
 import { parseTree, printParseErrorCode, type Node, type ParseError } from 'jsonc-parser'
+import { canonicalLanguage } from '../language.js'
 import { LineIndex, stripBom } from './line-index.js'
 import {
   asCatalogParseError,
@@ -72,7 +73,8 @@ function readCatalog(filePath: string, raw: string): Catalog {
     throw new CatalogParseError(filePath, 'expected the file to contain a JSON object')
   }
 
-  const sourceLanguage = stringProp(root, 'sourceLanguage') ?? 'en'
+  const declared = stringProp(root, 'sourceLanguage')
+  const sourceLanguage = declared === undefined ? 'en' : canonicalLanguage(declared)
   const version = stringProp(root, 'version')
 
   const stringsNode = propValue(root, 'strings')
@@ -150,10 +152,15 @@ function parseEntry(node: Node, keyLoc: SourceLocation, r: EntryReader): Catalog
 
   for (const prop of uniqueProps(localizationsNode)) {
     if (prop.key === '') continue
+    const language = canonicalLanguage(prop.key)
+    // `pt_BR` and `pt-BR` in one entry are one language twice. The block
+    // spelled the way the rest of the catalog spells it is the one read,
+    // whichever comes first, so the answer never depends on key order.
+    if (language !== prop.key && language in localizations) continue
     const path = `localizations.${prop.key}`
     const value = objectAt(prop, path, r)
-    const inLanguage = { ...r, language: prop.key }
-    localizations[prop.key] = parseLocalization(value, locOf(prop, r), inLanguage, path)
+    const inLanguage = { ...r, language }
+    localizations[language] = parseLocalization(value, locOf(prop, r), inLanguage, path)
   }
 
   const comment = stringProp(node, 'comment')
@@ -393,7 +400,8 @@ function noteRepeats(node: Node | undefined, path: string, r: EntryReader): void
       continue
     }
     // A repeated language block belongs to that language.
-    const language = r.language ?? (path === 'localizations' ? prop.key : undefined)
+    const language =
+      r.language ?? (path === 'localizations' ? canonicalLanguage(prop.key) : undefined)
     r.duplicates.push({
       key: r.key,
       loc: locOf(prop, r),

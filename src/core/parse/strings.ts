@@ -15,6 +15,7 @@ import {
   type VariationStep,
 } from '../types.js'
 import { type PluralCategory } from '../cldr-plurals.js'
+import { canonicalLanguage } from '../language.js'
 import { leafPathLabel } from './value-node.js'
 
 const PLURAL_CATEGORIES = new Set<string>(['zero', 'one', 'two', 'few', 'many', 'other'])
@@ -698,7 +699,10 @@ function dictionary<T>(): Record<string, T> {
 export interface LegacyFileInfo {
   /** Directory that holds the `.lproj` folders. */
   baseDir: string
-  /** Language folder name with `.lproj` removed. */
+  /**
+   * Language folder name with `.lproj` removed, in its canonical spelling:
+   * `pt_BR.lproj` is `pt-BR`, as a String Catalog writes it.
+   */
   language: string
   /** Table name, e.g. `Localizable`. */
   table: string
@@ -717,7 +721,7 @@ export function legacyFileInfo(path: string): LegacyFileInfo | undefined {
 
   return {
     baseDir: posix.dirname(posix.dirname(normalized)),
-    language: folder.slice(0, -'.lproj'.length),
+    language: canonicalLanguage(folder.slice(0, -'.lproj'.length)),
     table: file.slice(0, -(extension.length + 1)),
     extension,
   }
