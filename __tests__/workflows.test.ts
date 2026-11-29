@@ -370,6 +370,49 @@ describe('the dist/ drift guards', () => {
   })
 })
 
+describe('the Node runtime', () => {
+  // CI builds and tests on the Node in .nvmrc. The runtime action.yml
+  // declares is the one consumers get, so the two must name the same major,
+  // and so must the types the code is checked against.
+  const major = Number.parseInt(readRepoFile('.nvmrc').trim(), 10)
+  const pkg = JSON.parse(readRepoFile('package.json')) as {
+    engines?: { node?: string }
+    devDependencies?: Record<string, string>
+  }
+
+  it('declares the Node major CI tests on', () => {
+    const action = parseYaml(readRepoFile('action.yml')) as { runs?: { using?: string } }
+    expect(action.runs?.using).toBe(`node${major}`)
+  })
+
+  it('checks types and engines against that same major', () => {
+    expect(pkg.engines?.node).toBe(`>=${major}`)
+    expect(pkg.devDependencies?.['@types/node']).toMatch(new RegExp(`^\\^${major}\\.`))
+  })
+
+  // GitHub removed Node 20 from its runners, and an action on a node20 major
+  // runs on a runtime it never declared. These are the first majors of each
+  // action that run on node24. An action missing here has to be looked up and
+  // added before a workflow can use it.
+  const firstNode24Major: Record<string, number> = {
+    'actions/checkout': 5,
+    'actions/setup-node': 5,
+  }
+
+  it('uses only actions that run on node24', () => {
+    const outdated = allSteps()
+      .map(({ file, step }) => ({ file, uses: step.uses }))
+      .filter((s): s is { file: string; uses: string } => s.uses !== undefined && !s.uses.startsWith('./'))
+      .filter(({ uses }) => {
+        const [name = '', ref = ''] = uses.split('@')
+        const minimum = firstNode24Major[name]
+        return minimum === undefined || Number.parseInt(ref.replace(/^v/, ''), 10) < minimum
+      })
+      .map(({ file, uses }) => `${file}: ${uses}`)
+    expect(outdated).toEqual([])
+  })
+})
+
 describe('the self-check workflow', () => {
   // A translation can put any text into the report: a `%1$#@name@` reference
   // runs to the next "@", newlines included, and is quoted back verbatim. This
