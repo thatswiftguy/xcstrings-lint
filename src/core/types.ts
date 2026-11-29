@@ -157,6 +157,14 @@ export interface Catalog {
   languages: LanguageCode[]
   /** Keys declared more than once. Empty for a well-formed catalog. */
   duplicateKeys: DuplicateKey[]
+  /**
+   * Legacy tables only: languages whose file for this table matched
+   * `ignore.files`. Ignoring one language's file means "do not check this
+   * table in that language" -- never "this table has no translations in it".
+   * Deliberately not part of `languages`, so an ignored file makes nothing a
+   * target anywhere else. Sorted; absent when nothing was ignored.
+   */
+  excludedLanguages?: LanguageCode[]
 }
 
 /**

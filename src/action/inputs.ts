@@ -1,4 +1,5 @@
 import { ConfigError, DEFAULT_CONFIG_PATH } from '../core/config.js'
+import type { BaseTarget } from '../core/revision.js'
 import type { Mode } from '../lint.js'
 
 export interface ActionInputs {
@@ -71,29 +72,62 @@ function readThreshold(get: InputReader): number {
   return value
 }
 
+/**
+ * The parts of the event that say what to compare against. Payload values are
+ * passed in untyped, as the event has them, and validated here.
+ */
 export interface BaseRefSource {
   /** `payload.pull_request.base.ref`, when the event has one. */
-  pullRequestBase?: string | undefined
+  pullRequestBase?: unknown
+  /** `payload.pull_request.base.sha`: the base tip the event's merge commit was built on. */
+  pullRequestBaseSha?: unknown
   /** `$GITHUB_BASE_REF`. */
-  environment?: string | undefined
+  environment?: unknown
+  /** `payload.merge_group.base_ref`, e.g. `refs/heads/main`. */
+  mergeGroupBase?: unknown
+  /** `payload.merge_group.base_sha`: the commit the merge group was built on. */
+  mergeGroupBaseSha?: unknown
   /** `payload.before` on a push. */
-  pushBefore?: string | undefined
+  pushBefore?: unknown
 }
 
 /**
  * Work out what to compare against.
  *
- * Pull requests give a base branch. Pushes do not, but `payload.before` is the
- * commit the branch was at, which is the right comparison for a push -- so
- * `on: push` gets the new-versus-pre-existing split too, without anyone having
- * to configure it. Undefined simply means no split; only ratchet mode treats
- * that as fatal.
+ * Pull requests give a base branch. A merge group gives the exact commit it
+ * was built on, with its branch as the fallback -- and a repository with a
+ * merge queue has to run a required check on `merge_group` too, or nothing can
+ * merge. Pushes give no branch, but `payload.before` is the commit the branch
+ * was at, which is the right comparison for a push -- so `on: push` gets the
+ * new-versus-pre-existing split too, without anyone having to configure it.
+ * Undefined simply means no split; only ratchet mode treats that as fatal.
  */
-export function detectBaseRef(source: BaseRefSource): string | undefined {
-  if (source.pullRequestBase) return source.pullRequestBase
-  if (source.environment) return source.environment
-  // All-zeros means the branch did not exist before this push.
-  const before = source.pushBefore
-  if (before && !/^0+$/.test(before)) return before
-  return undefined
+export function detectBaseRef(source: BaseRefSource): BaseTarget | undefined {
+  const pullRequestBranch = text(source.pullRequestBase) ?? text(source.environment)
+  if (pullRequestBranch) {
+    const mergeParent = commitId(source.pullRequestBaseSha)
+    return { branch: pullRequestBranch, ...(mergeParent ? { mergeParent } : {}) }
+  }
+
+  const mergeGroupBranch = text(source.mergeGroupBase)?.replace(/^refs\/heads\//, '')
+  const mergeGroupCommit = commitId(source.mergeGroupBaseSha)
+  if (mergeGroupBranch || mergeGroupCommit) {
+    return {
+      ...(mergeGroupBranch ? { branch: mergeGroupBranch } : {}),
+      ...(mergeGroupCommit ? { commit: mergeGroupCommit } : {}),
+    }
+  }
+
+  const before = commitId(source.pushBefore)
+  return before ? { commit: before } : undefined
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/** A commit id from the payload. All zeros means "none": a branch that did not exist before. */
+function commitId(value: unknown): string | undefined {
+  const id = text(value)
+  return id && /^[0-9a-f]{4,64}$/i.test(id) && !/^0+$/.test(id) ? id : undefined
 }

@@ -1,15 +1,19 @@
-import { isAbsolute, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { isAbsolute, join, posix } from 'node:path'
 import { analyze, type AnalysisResult } from './core/analyze.js'
 import { compareIssues, unifiedLanguages, type Comparison } from './core/compare.js'
-import { ConfigError, loadConfig, type ResolvedConfig } from './core/config.js'
+import { ConfigError, createPathMatcher, loadConfig, type ResolvedConfig } from './core/config.js'
 import { belowThreshold, type ThresholdShortfall } from './core/coverage.js'
-import { scan, scanWorkingTree } from './core/scan.js'
+import { legacyFileInfo } from './core/parse/strings.js'
+import { isCatalogPath, scan, scanWorkingTree } from './core/scan.js'
 import {
   BaseRefError,
   gitRevisionFiles,
   resolveBaseRevision,
+  sparseCheckoutExclusions,
+  type BaseTarget,
 } from './core/revision.js'
-import type { CatalogParseError, Issue } from './core/types.js'
+import { CatalogParseError, type Catalog, type Issue } from './core/types.js'
 import type { ReportInput } from './report/model.js'
 
 /**
@@ -30,11 +34,21 @@ export interface LintOptions {
   mode?: Mode
   /** Minimum coverage percent per language. Not applied in ratchet mode. */
   threshold?: number
-  /** Base branch to compare against, e.g. `main`. */
+  /** Base branch to compare against, e.g. `main`. Shorthand for `base: { branch }`. */
   baseRef?: string | undefined
+  /**
+   * What to compare against, as the triggering event describes it -- see
+   * `detectBaseRef`. Takes precedence over `baseRef`.
+   */
+  base?: BaseTarget | undefined
   /** Allow a git fetch when the base ref is missing. On in CI, off locally. */
   allowFetch?: boolean
   onNotice?: ((message: string) => void) | undefined
+  /**
+   * For something the reader should see, not just find in the log: a base
+   * comparison that is only approximate. Falls back to `onNotice`.
+   */
+  onWarning?: ((message: string) => void) | undefined
   /** Injected for tests; defaults to loading from disk. */
   config?: ResolvedConfig | undefined
 }
@@ -45,6 +59,10 @@ export interface LintResult {
   /**
    * Files that could not be read at all. Always fatal (exit 2): reporting 100%
    * coverage for a file we failed to parse would be worse than stopping.
+   *
+   * Files in the working tree, plus -- in ratchet mode only -- a file whose
+   * copy on the base could not be read while head still has it: see
+   * `unreadableOnBase`.
    */
   parseErrors: CatalogParseError[]
 }
@@ -66,7 +84,7 @@ export function lint(options: LintOptions): LintResult {
   const mode = options.mode ?? 'full'
   const threshold = options.threshold ?? 100
 
-  const head = scanWorkingTree(options.cwd, config)
+  const head = scanWorkingTree(options.cwd, config, { onNotice: options.onNotice })
 
   // Finding nothing is a configuration error, not a pass. A linter that reports
   // "every language is fully translated" because its globs match no files is
@@ -80,22 +98,27 @@ export function lint(options: LintOptions): LintResult {
     )
   }
 
-  const baseline = resolveBaseline(options, config, mode)
+  const sparse = sparseCheckoutExclusions(options.cwd)
+  if (sparse) noticeSparseCheckout(sparse, config, options.onNotice)
+
+  const baseline = resolveBaseline(options, config, mode, sparse)
   const languages = unifiedLanguages(head.catalogs, baseline?.scan.catalogs ?? [])
   const result = analyze(head.catalogs, config, { languages })
 
+  // The base is held to its own languages, not the union: a language this
+  // change adds has no backlog to inherit. Assessing the base against it gave
+  // every one of its gaps a base twin, so a pull request adding Italian to one
+  // key passed ratchet with the rest filed as "not introduced by this change".
   const comparison = baseline
-    ? compareIssues(result, analyze(baseline.scan.catalogs, config, { languages }), {
+    ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
         baseLabel: baseline.label,
-        baseErrors: baseline.scan.errors,
+        renames: movedCatalogs(baseline, head.catalogs, options),
       })
     : undefined
 
   return {
     config,
-    // A base we could not parse makes every head issue look new, so it is just
-    // as fatal as one on our own side.
-    parseErrors: [...head.errors, ...(comparison?.baseErrors ?? [])],
+    parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched)],
     report: buildReport(result, {
       config,
       mode,
@@ -112,23 +135,183 @@ interface Baseline {
 }
 
 /**
+ * Base files ratchet mode could not read, as errors that say the bad copy is
+ * the base's.
+ *
+ * Ratchet stops on these rather than calling every issue in the file new: it
+ * has nothing to compare the file with, and failing a change for a hundred
+ * problems it did not introduce is the one thing it exists not to do. But the
+ * file is broken on the base, not here -- the line is the base copy's, and the
+ * copy here may parse fine -- so the message says so and carries no line.
+ *
+ * A file this change deleted is not one of them: nothing at head can look new
+ * for want of it, and stopping would leave no way to merge the deletion.
+ */
+function unreadableOnBase(
+  baseline: Baseline | undefined,
+  headFiles: string[],
+): CatalogParseError[] {
+  if (!baseline) return []
+  const atHead = new Set(headFiles)
+  return baseline.scan.errors
+    .filter((error) => atHead.has(error.file))
+    .map(
+      (error) =>
+        new CatalogParseError(
+          error.file,
+          `unreadable at ${baseline.label}, the base this change is compared against: ` +
+            `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
+            'the change that repairs it with mode: full.',
+        ),
+    )
+}
+
+/**
+ * Where each catalog this change moved is now: base path -> head path.
+ *
+ * Moving a catalog, or a `Resources` tree of `.lproj` folders, into a package
+ * changes no translation, but every issue in it changed path -- so ratchet
+ * blocked a zero-line move on the file's whole backlog, and the comment listed
+ * the same keys as new and as fixed. Git's own rename detection decides what
+ * moved; the content still has to be the same catalog, which a path alone
+ * cannot tell.
+ *
+ * Only a clean move counts: the old path is gone at head, the new one did not
+ * exist at the base, and nothing else moved onto it. A copy, a split or a
+ * merge of two catalogs is compared path by path as before, which errs
+ * towards calling an issue new. If git cannot say, nothing is mapped.
+ */
+function movedCatalogs(
+  baseline: Baseline,
+  headCatalogs: Catalog[],
+  options: LintOptions,
+): Map<string, string> {
+  const before = new Set(baseline.scan.catalogs.map((catalog) => catalog.path))
+  const after = new Set(headCatalogs.map((catalog) => catalog.path))
+  const moved = new Map<string, string>()
+  // Nothing left the base's paths, so nothing can have moved: skip the diff.
+  if ([...before].every((path) => after.has(path))) return moved
+
+  let output: string
+  try {
+    output = execFileSync(
+      'git',
+      [
+        'diff',
+        '--name-status',
+        '-z',
+        '--find-renames',
+        '--diff-filter=R',
+        // Paths relative to `cwd`, as both scans list them.
+        '--relative',
+        '--no-color',
+        baseline.label,
+        '--',
+        '*.xcstrings',
+        '*.strings',
+        '*.stringsdict',
+      ],
+      {
+        cwd: options.cwd,
+        encoding: 'utf8',
+        maxBuffer: Infinity,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+  } catch (error) {
+    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim()
+    const why = stderr ? ` (${stderr.split('\n').pop()})` : ''
+    options.onNotice?.(
+      `could not tell which catalogs this change moved${why} -- ` +
+        'the issues of a moved catalog are reported as new',
+    )
+    return moved
+  }
+
+  // `R<score> NUL <old> NUL <new> NUL`, per rename.
+  const proposed = new Map<string, string | null>()
+  const fields = output.split('\0')
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const move = catalogMove(fields[i + 1] ?? '', fields[i + 2] ?? '')
+    if (!move) continue
+    // Every file of a legacy table has to go to the same place, or the table
+    // was split rather than moved.
+    const known = proposed.get(move.from)
+    proposed.set(move.from, known === undefined || known === move.to ? move.to : null)
+  }
+
+  const destinations = new Map<string, number>()
+  for (const to of proposed.values()) {
+    if (to !== null) destinations.set(to, (destinations.get(to) ?? 0) + 1)
+  }
+  for (const [from, to] of proposed) {
+    if (to === null || destinations.get(to) !== 1) continue
+    if (!before.has(from) || after.has(from) || before.has(to) || !after.has(to)) continue
+    moved.set(from, to)
+  }
+  return moved
+}
+
+/**
+ * The catalog a renamed file belongs to, before and after. A legacy file is
+ * part of a table whose path is synthetic -- the directory above its `.lproj`
+ * -- so moving the file moves the table. Null `to` for a legacy file that also
+ * changed language: that is not the same table somewhere else.
+ */
+function catalogMove(from: string, to: string): { from: string; to: string | null } | undefined {
+  if (from.endsWith('.xcstrings')) return to.endsWith('.xcstrings') ? { from, to } : undefined
+  const old = legacyFileInfo(from)
+  const now = legacyFileInfo(to)
+  if (!old || !now) return undefined
+  return {
+    from: posix.join(old.baseDir, `${old.table}.strings`),
+    to: old.language === now.language ? posix.join(now.baseDir, `${now.table}.strings`) : null,
+  }
+}
+
+/**
+ * Say which catalogs a sparse checkout leaves unchecked. Scoping a monorepo
+ * that way is reasonable, but "every catalog in the repository" is the promise,
+ * so narrowing it must not happen silently.
+ */
+function noticeSparseCheckout(
+  excluded: Set<string>,
+  config: ResolvedConfig,
+  onNotice: LintOptions['onNotice'],
+): void {
+  const matches = createPathMatcher(config)
+  const catalogs = [...excluded].filter((path) => isCatalogPath(path) && matches(path)).sort()
+  if (catalogs.length === 0) return
+  const shown = catalogs.slice(0, 5).join(', ')
+  const more = catalogs.length > 5 ? `, and ${catalogs.length - 5} more` : ''
+  onNotice?.(
+    `sparse checkout: ${catalogs.length} catalog file(s) outside the checkout are not checked ` +
+      `(${shown}${more}). Use the "paths" option to scope the check explicitly.`,
+  )
+}
+
+/**
  * Load the base revision, if there is one to load.
  *
  * In ratchet mode a missing base is fatal: without it there is nothing to
  * ratchet against and passing everything would be a lie. In full mode it is
  * only a notice -- the check still works, it just cannot say which problems are
- * new, so a local run or a `schedule` event degrades instead of failing.
+ * new, so a local run or a `schedule` event degrades instead of failing. A base
+ * with a file that cannot be read is the same: in full mode it costs the split,
+ * never the run.
  */
 function resolveBaseline(
   options: LintOptions,
   config: ResolvedConfig,
   mode: Mode,
+  sparse: Set<string> | undefined,
 ): Baseline | undefined {
-  if (!options.baseRef) {
+  const base = options.base ?? (options.baseRef ? { branch: options.baseRef } : undefined)
+  if (!base?.branch && !base?.commit) {
     if (mode === 'ratchet') {
       throw new BaseRefError(
-        'Ratchet mode needs a base branch to compare against, and none was supplied.\n\n' +
-          'Run this on `pull_request`, or use the default `mode: full`.',
+        'Ratchet mode needs a base to compare against, and this run has none.\n\n' +
+          'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.',
       )
     }
     return undefined
@@ -136,18 +319,48 @@ function resolveBaseline(
 
   const { revision, problem } = resolveBaseRevision({
     cwd: options.cwd,
-    baseRef: options.baseRef,
+    base,
     allowFetch: options.allowFetch ?? false,
-    ...(options.onNotice ? { onNotice: options.onNotice } : {}),
+    onNotice: options.onNotice,
+    onWarning: options.onWarning ?? options.onNotice,
   })
 
-  if (!revision) {
-    if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${problem}`)
-    options.onNotice?.(`${problem} -- reporting every issue without marking which are new`)
+  const unavailable = (why: string | undefined): undefined => {
+    if (mode === 'ratchet') throw new BaseRefError(`Ratchet mode ${why}`)
+    options.onNotice?.(`${why} -- reporting every issue without marking which are new`)
     return undefined
   }
 
-  return { label: revision, scan: scan(gitRevisionFiles(revision, options.cwd), config) }
+  if (!revision) return unavailable(problem)
+
+  const files = gitRevisionFiles(revision, options.cwd, {
+    allowFetch: options.allowFetch ?? false,
+    onNotice: options.onNotice,
+    // The base is held to what the working tree could have, or everything
+    // outside a sparse checkout reads as fixed by this change.
+    exclude: sparse ? (path) => sparse.has(path) : undefined,
+  })
+  let scanned: ReturnType<typeof scan>
+  try {
+    scanned = scan(files, config)
+  } catch (error) {
+    // The revision resolved but its files could not even be listed.
+    if (error instanceof BaseRefError) return unavailable(error.message)
+    throw error
+  }
+
+  // Full mode blocks on every issue whatever the base says, so a broken file
+  // there must not stop the run: that exited 2 on the very pull request that
+  // repaired it, and again on the push that merged it. The whole split goes,
+  // not just that file's, or everything in it would be labelled new.
+  if (mode === 'full' && scanned.errors.length > 0) {
+    const which = scanned.errors.map((error) => `${error.file} (${error.message})`).join('; ')
+    return unavailable(
+      `could not read ${scanned.errors.length} catalog file(s) at ${revision}, the base this ` +
+        `change is compared against: ${which}`,
+    )
+  }
+  return { label: revision, scan: scanned }
 }
 
 export interface BuildReportOptions {

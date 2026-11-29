@@ -69,9 +69,46 @@ const stateClassSchema = z.enum(['missing', 'empty', 'new', 'needsReview', 'stal
 
 const nonEmptyString = z.string().min(1, 'must not be empty')
 
+/**
+ * A glob relative to the repository root.
+ *
+ * Config is read from the branch under test, so a glob that climbs out of the
+ * checkout would let a pull request point the check at catalogs elsewhere on
+ * the runner and print their keys in its own comment. An absolute glob was no
+ * better: it matched, then every read missed, and the run reported a green
+ * "fully translated" for files it never opened. Neither has a legitimate use --
+ * the action always runs from the repository root.
+ *
+ * This is the readable first line of defence. Brace expansion can still spell
+ * `..` without the segment, so the working tree listing checks every path it
+ * resolves as well.
+ */
+const repoGlob = nonEmptyString.superRefine((pattern, context) => {
+  const glob = pattern.startsWith('!') ? pattern.slice(1) : pattern
+  if (/^(?:[\\/]|[A-Za-z]:[\\/])/.test(glob)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'must be relative to the repository root, not an absolute path',
+    })
+  } else if (glob.split(/[\\/]/).includes('..')) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'must stay inside the repository; ".." is not allowed',
+    })
+  }
+})
+
 const fileSchema = z
   .object({
-    paths: z.array(nonEmptyString).min(1, 'must list at least one glob').optional(),
+    paths: z
+      .array(repoGlob)
+      .min(1, 'must list at least one glob')
+      // Negated entries only take files away; with nothing else listed, the
+      // check would match nothing at all.
+      .refine((paths) => paths.length === 0 || paths.some((pattern) => !pattern.startsWith('!')), {
+        message: 'must list at least one glob that is not negated with "!"',
+      })
+      .optional(),
     sourceLanguage: nonEmptyString.optional(),
     required: z.array(nonEmptyString).optional(),
     failOn: z.array(stateClassSchema).optional(),
@@ -80,7 +117,14 @@ const fileSchema = z
       .object({
         keys: z.array(z.string()).optional(),
         patterns: z.array(nonEmptyString).optional(),
-        files: z.array(nonEmptyString).optional(),
+        files: z
+          .array(
+            // A negated ignore would un-ignore everything it does not name.
+            repoGlob.refine((pattern) => !pattern.startsWith('!'), {
+              message: 'cannot be negated with "!"; list only what to skip',
+            }),
+          )
+          .optional(),
       })
       .strict()
       .optional(),
@@ -280,17 +324,103 @@ export function createIgnoreMatchers(config: ResolvedConfig): IgnoreMatchers {
     config.ignoreKeyPatterns.length > 0
       ? picomatch(config.ignoreKeyPatterns, { dot: true })
       : undefined
-  const fileMatcher =
-    config.ignoreFiles.length > 0 ? picomatch(config.ignoreFiles, { dot: true }) : undefined
+  const fileMatcher = matchesOrUnder(config.ignoreFiles.map(normalizeGlob))
 
   return {
     ignoresKey: (key) => exactKeys.has(key) || (keyMatcher?.(key) ?? false),
-    ignoresFile: (path) => fileMatcher?.(path) ?? false,
+    ignoresFile: (path) => fileMatcher(stripDotSlash(path)),
+  }
+}
+
+/**
+ * The directories every walk of the working tree skips outright. Exported so
+ * the walk can prune them without also pruning the user's own `ignore.files`,
+ * which have to stay visible to the shared path filter (see `createPathFilter`).
+ */
+export const ALWAYS_IGNORED: readonly string[] = ALWAYS_IGNORED_FILES
+
+/**
+ * `./App/**` and `App/**` name the same files, and so do `Tests/` and `Tests`.
+ * Paths come back from git and from the file system with neither the prefix
+ * nor the slash, so a pattern that keeps them silently matches nothing.
+ */
+function normalizeGlob(pattern: string): string {
+  let glob = pattern
+  while (glob.startsWith('./')) glob = glob.slice(2)
+  while (glob.length > 1 && glob.endsWith('/')) glob = glob.slice(0, -1)
+  return glob
+}
+
+function stripDotSlash(path: string): string {
+  let clean = path
+  while (clean.startsWith('./')) clean = clean.slice(2)
+  return clean
+}
+
+/** The `paths` globs, split into what they include and what a `!` entry takes out. */
+export function pathGlobs(config: ResolvedConfig): { include: string[]; exclude: string[] } {
+  const include: string[] = []
+  const exclude: string[] = []
+  for (const pattern of config.paths) {
+    if (pattern.startsWith('!')) exclude.push(normalizeGlob(pattern.slice(1)))
+    else include.push(normalizeGlob(pattern))
+  }
+  return { include, exclude }
+}
+
+/**
+ * A matcher that also matches everything beneath a matching directory.
+ *
+ * An ignore such as `Tests`, or `Fixtures` at any depth, names a directory,
+ * and a directory walk -- fast-glob's, or git's own for .gitignore -- skips
+ * everything under it. picomatch only ever tests the whole path, so on its own
+ * it let those files straight back in on the base side, which lists files
+ * through git rather than by walking directories.
+ */
+function matchesOrUnder(patterns: string[]): (path: string) => boolean {
+  if (patterns.length === 0) return () => false
+  const matches = picomatch(patterns, { dot: true })
+  return (path) => {
+    if (matches(path)) return true
+    for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1)) {
+      if (matches(path.slice(0, slash))) return true
+    }
+    return false
+  }
+}
+
+export interface PathFilter {
+  /** Matched by one of the `paths` globs. */
+  includes: (path: string) => boolean
+  /** Taken out again: by a `!` entry in `paths`, by `ignore.files`, or as vendored. */
+  excludes: (path: string) => boolean
+}
+
+/**
+ * Which files are in scope, as one predicate for every revision.
+ *
+ * The working tree and the base branch list their files in different ways -- a
+ * directory walk and `git ls-tree` -- so neither listing may decide anything.
+ * Both go through this and nothing else, which is what makes the two sides see
+ * the same files. When they did not, a directory the user ignored came back on
+ * the base side only: its broken fixtures failed every pull request, and its
+ * languages became targets for every other catalog in the repository.
+ *
+ * Negated `paths` entries are kept apart from the rest on purpose. picomatch
+ * ORs a list, so a negated entry handed over with the others matches every
+ * file it does not name -- the whole repository, more or less.
+ */
+export function createPathFilter(config: ResolvedConfig): PathFilter {
+  const { include, exclude } = pathGlobs(config)
+  const included = include.length > 0 ? picomatch(include, { dot: true }) : () => false
+  const excluded = matchesOrUnder([...exclude, ...config.ignoreFiles.map(normalizeGlob)])
+  return {
+    includes: (path) => included(stripDotSlash(path)),
+    excludes: (path) => excluded(stripDotSlash(path)),
   }
 }
 
 export function createPathMatcher(config: ResolvedConfig): (path: string) => boolean {
-  const include = picomatch(config.paths, { dot: true })
-  const { ignoresFile } = createIgnoreMatchers(config)
-  return (path) => include(path) && !ignoresFile(path)
+  const { includes, excludes } = createPathFilter(config)
+  return (path) => includes(path) && !excludes(path)
 }

@@ -170,6 +170,8 @@ describe('invalid configuration', () => {
 
   it('rejects an empty paths list', () => {
     expect(message('paths: []')).toContain('must list at least one glob')
+    // Once: an empty list is not also "only negated globs".
+    expect(message('paths: []')).not.toContain('negated')
   })
 
   it('reports a YAML syntax error with a line, once', () => {
@@ -225,5 +227,76 @@ ignore:
   it('matches file globs', () => {
     expect(ignoresFile('App/Tests/Localizable.xcstrings')).toBe(true)
     expect(ignoresFile('App/Sources/Localizable.xcstrings')).toBe(false)
+  })
+})
+
+describe('path selection', () => {
+  const matcher = (yaml: string) => createPathMatcher(parseConfig(yaml))
+
+  it('treats an ignored directory name as everything under it, like .gitignore', () => {
+    // fast-glob prunes these directories while walking the working tree; the
+    // base branch is listed by git, so the matcher has to do the same itself.
+    const matches = matcher('ignore:\n  files: [Tests, "**/Fixtures", UITests/]')
+    expect(matches('Tests/Fixtures/Broken.xcstrings')).toBe(false)
+    expect(matches('AppTests/Fixtures/Broken.xcstrings')).toBe(false)
+    expect(matches('UITests/Pseudo.xcstrings')).toBe(false)
+    // A bare name only matches at the root, and only a whole segment.
+    expect(matches('App/Tests/Inner.xcstrings')).toBe(true)
+    expect(matches('UITestsSupport/Other.xcstrings')).toBe(true)
+    expect(matches('App/Localizable.xcstrings')).toBe(true)
+
+    const anywhere = matcher('ignore:\n  files: ["**/Tests"]')
+    expect(anywhere('App/Tests/Inner.xcstrings')).toBe(false)
+    expect(anywhere('Tests/Inner.xcstrings')).toBe(false)
+  })
+
+  it('agrees with the analyzer about which files are ignored', () => {
+    const { ignoresFile } = createIgnoreMatchers(parseConfig('ignore:\n  files: [Tests]'))
+    expect(ignoresFile('Tests/Fixtures/Broken.xcstrings')).toBe(true)
+    expect(ignoresFile('App/Localizable.xcstrings')).toBe(false)
+  })
+
+  it('applies a negated paths entry as an exclusion, not as a match for everything else', () => {
+    const matches = matcher('paths: ["**/*.xcstrings", "!**/Tests/**"]')
+    expect(matches('App/Localizable.xcstrings')).toBe(true)
+    expect(matches('Tests/Fixtures/Broken.xcstrings')).toBe(false)
+    expect(matches('App/Tests/Inner.xcstrings')).toBe(false)
+    expect(matches('Sources/App.swift')).toBe(false)
+    expect(matches('README.md')).toBe(false)
+  })
+
+  it('ignores a leading "./" on a glob', () => {
+    expect(matcher('paths: ["./App/**/*.xcstrings"]')('App/Localizable.xcstrings')).toBe(true)
+    expect(matcher('ignore:\n  files: ["./App/Tests/**"]')('App/Tests/T.xcstrings')).toBe(false)
+  })
+
+  it('rejects a paths list that only takes files away', () => {
+    expect(() => parseConfig('paths: ["!**/Tests/**"]')).toThrowError(
+      /paths: must list at least one glob that is not negated/,
+    )
+  })
+
+  it('rejects globs that leave the repository', () => {
+    const cases: Array<[string, RegExp]> = [
+      ['paths: ["../victim/**/*.strings"]', /paths\.0: must stay inside the repository/],
+      ['paths: ["App/../../victim/*.strings"]', /paths\.0: must stay inside the repository/],
+      ['paths: ["**/*.xcstrings", "!../x/**"]', /paths\.1: must stay inside the repository/],
+      ['paths: ["/home/runner/work/app/**/*.xcstrings"]', /paths\.0: must be relative to the repository root/],
+      ['paths: ["C:\\\\work\\\\**\\\\*.xcstrings"]', /paths\.0: must be relative to the repository root/],
+      ['ignore:\n  files: ["../**"]', /ignore\.files\.0: must stay inside the repository/],
+      ['ignore:\n  files: ["/tmp/**"]', /ignore\.files\.0: must be relative/],
+    ]
+    for (const [yaml, expected] of cases) {
+      expect(() => parseConfig(yaml), yaml).toThrowError(ConfigError)
+      expect(() => parseConfig(yaml), yaml).toThrowError(expected)
+    }
+    // A name that merely contains two dots is fine.
+    expect(parseConfig('paths: ["App/v1..2/*.xcstrings"]').paths).toEqual(['App/v1..2/*.xcstrings'])
+  })
+
+  it('rejects a negated ignore, which would un-ignore everything else', () => {
+    expect(() => parseConfig('ignore:\n  files: ["!App/**"]')).toThrowError(
+      /ignore\.files\.0: cannot be negated/,
+    )
   })
 })

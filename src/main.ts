@@ -22,16 +22,17 @@ async function runAction(): Promise<void> {
     configExplicit: inputs.configExplicit,
     mode: inputs.mode,
     threshold: inputs.threshold,
-    baseRef: detectBaseRef({
+    base: detectBaseRef({
       pullRequestBase: github.context.payload.pull_request?.base?.ref,
+      pullRequestBaseSha: github.context.payload.pull_request?.base?.sha,
       environment: process.env.GITHUB_BASE_REF,
-      pushBefore:
-        typeof github.context.payload.before === 'string'
-          ? github.context.payload.before
-          : undefined,
+      mergeGroupBase: github.context.payload.merge_group?.base_ref,
+      mergeGroupBaseSha: github.context.payload.merge_group?.base_sha,
+      pushBefore: github.context.payload.before,
     }),
     allowFetch: true,
     onNotice: (message) => core.info(message),
+    onWarning: (message) => core.warning(message),
   })
 
   if (result.parseErrors.length > 0) {
