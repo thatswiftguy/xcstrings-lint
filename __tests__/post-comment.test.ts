@@ -288,7 +288,9 @@ describe('one sticky comment per instance', () => {
   })
 
   it('ends with one comment when two runs both found none and both created one', async () => {
-    const run = onePr({ listDelayMs: 50 })
+    // Neither run's listing is answered until both have asked, so both find
+    // none and both create one, however the two happen to be scheduled.
+    const run = onePr({ holdListings: 2 })
     await Promise.all([run(stamped('first', APP), APP), run(stamped('second', APP), APP)])
     expect(api!.calls.filter((call) => call === CREATE)).toHaveLength(2)
     expect(api!.comments).toHaveLength(1)
