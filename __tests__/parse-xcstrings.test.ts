@@ -417,6 +417,50 @@ describe('shapes xcstringstool refuses to compile', () => {
       ['missing', 'de', 'error', undefined],
     ])
   })
+
+  it('reads a null localization as no translation, the way xcstringstool compiles it', () => {
+    // `xcrun xcstringstool compile` exits 0 on `"de": null`, and the de.lproj
+    // table it writes leaves the key out. This used to be an unreadable
+    // catalog: exit 2, and every other issue in the file went unreported.
+    const parsed = parseXcstrings(
+      'App/L.xcstrings',
+      JSON.stringify({
+        sourceLanguage: 'en',
+        strings: {
+          items: { localizations: { en: unit('Items'), de: null } },
+          bye: { localizations: { en: unit('Bye'), de: unit('Tschüss') } },
+        },
+      }),
+    )
+    expect(Object.keys(parsed.entries[0]!.localizations)).toEqual(['en'])
+    expect(parsed.languages).toEqual(['de', 'en'])
+    const { issues } = analyze([parsed], parseConfig(''))
+    expect(issues.map((i) => [i.class, i.key, i.language, i.severity])).toEqual([
+      ['missing', 'items', 'de', 'error'],
+    ])
+    // A language that is null in every entry is not one this catalog has:
+    // xcstringstool writes no de.lproj table for it at all. It is still
+    // checked when another catalog has it or `required` names it.
+    expect(catalog({ en: unit('Items'), de: null }).languages).toEqual(['en'])
+    expect(issuesOf({ en: unit('Items'), de: null }, 'required: [de]')).toEqual([
+      ['missing', 'de', 'error', undefined],
+    ])
+    // Only at the language level. Anything else there is still refused --
+    // "Expected dictionary for key 'de' inside ... 'localizations'" -- and so
+    // is a null one level down: "Missing required value for key 'one' inside
+    // ... 'de' -> 'variations' -> 'plural'", and likewise for a substitution.
+    for (const de of [3, false, [], 'Artikel']) {
+      expect(() => catalog({ en: unit('Items'), de })).toThrow(
+        /localizations\.de must be a JSON object/,
+      )
+    }
+    expect(() => catalog({ en, de: plural({ one: null, other: unit('%lld x') }) })).toThrow(
+      /localizations\.de\.variations\.plural\.one must be a JSON object, found null/,
+    )
+    expect(() => catalog({ en: { ...unit('%#@n@'), substitutions: { n: null } } })).toThrow(
+      /localizations\.en\.substitutions\.n must be a JSON object, found null/,
+    )
+  })
 })
 
 describe('names declared twice', () => {
