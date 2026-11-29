@@ -116,6 +116,32 @@ jobs:
           test "$PASSED" != "true" \
             || { echo "::error::a scan that matched no files set passed=true"; exit 1; }
 
+      # The outcome above is "failure" for exit 1 and exit 2 alike, and 2 is
+      # the promise: "could not run", which a workflow can tell apart from
+      # missing translations. Only the bundle run directly shows the code.
+      # Inputs reach it as the runner passes them, as INPUT_<NAME>.
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+
+      - name: Assert it exits 2
+        env:
+          INPUT_CONFIG: .github/self-check/nothing.yml
+          INPUT_COMMENT: 'false'
+          INPUT_ANNOTATIONS: 'false'
+        run: |
+          # Only the code is wanted: the step above already wrote the summary
+          # and the outputs, and its log carries the same error annotation.
+          set +e
+          env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT node dist/index.js > run.log 2>&1
+          code=$?
+          set -e
+          if [ "$code" -ne 2 ]; then
+            cat run.log
+            echo "::error::a scan that matched no files exited $code, not 2"
+            exit 1
+          fi
+
   ratchet-separates-new-from-pre-existing:
     name: ratchet reports the backlog without blocking on it
     if: github.event_name == 'pull_request'
