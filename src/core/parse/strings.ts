@@ -415,12 +415,28 @@ function parsePlist(
     return { name, selfClosing, closing, offset }
   }
 
+  // Character data up to `</name>`. A CDATA section is copied verbatim -- no
+  // entity decoding, and a `</string>` inside it does not end the value --
+  // because that is how CF reads it: `<![CDATA[]]>` is "", not the markup.
   const readTextUntilClose = (name: string, offset: number): string => {
-    const close = text.indexOf(`</${name}`, i)
-    if (close === -1) fail(offset, `unterminated <${name}>`)
-    const raw = text.slice(i, close)
-    i = (text.indexOf('>', close) === -1 ? text.length : text.indexOf('>', close)) + 1
-    return decodeXmlEntities(raw)
+    let out = ''
+    for (;;) {
+      const close = text.indexOf(`</${name}`, i)
+      if (close === -1) return fail(offset, `unterminated <${name}>`)
+      // Only up to the close tag, so each value is scanned once.
+      const cdata = text.slice(i, close).indexOf('<![CDATA[')
+      if (cdata === -1) {
+        out += decodeXmlEntities(text.slice(i, close))
+        const end = text.indexOf('>', close)
+        i = end === -1 ? text.length : end + 1
+        return out
+      }
+      const start = i + cdata
+      const end = text.indexOf(']]>', start)
+      if (end === -1) return fail(start, 'unterminated CDATA section')
+      out += decodeXmlEntities(text.slice(i, start)) + text.slice(start + '<![CDATA['.length, end)
+      i = end + ']]>'.length
+    }
   }
 
   const parseValue = (tag: Tag): PlistValue => {

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
-import { defaultConfig } from '../src/core/config.js'
+import { defaultConfig, parseConfig } from '../src/core/config.js'
 import {
   assembleLegacyCatalogs,
   decodeTextFile,
@@ -307,14 +307,14 @@ const otherForm = (text: string) =>
   stringsdict(text)[0]!.localization.substitutions!.n!.variations![0]!.branches.other?.unit?.value
 
 /** en and de stringsdict tables for one key, through the analyzer. */
-const analyzeStringsdict = (de: string) => {
+const analyzeStringsdict = (de: string, config = '') => {
   const en = pluralWith('<string>%d files</string>').replace('eine Datei', '%d file')
   return analyze(
     assembleLegacyCatalogs([
       { path: 'App/en.lproj/L.stringsdict', buffer: Buffer.from(en) },
       { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(de) },
     ]),
-    defaultConfig(),
+    parseConfig(config),
   )
 }
 
@@ -357,6 +357,47 @@ describe('self-closing plist tags', () => {
 
   it('still rejects a plist with no root dictionary', () => {
     expect(() => stringsdict('<plist version="1.0"/>')).toThrow(CatalogParseError)
+  })
+})
+
+describe('CDATA sections', () => {
+  // Every expectation here is what `plutil -convert json` reads.
+
+  it('reads an empty CDATA section as the empty string', () => {
+    expect(otherForm(pluralWith('<string><![CDATA[]]></string>'))).toBe('')
+  })
+
+  it('reports an empty CDATA translation as empty, whatever the specifier check says', () => {
+    // Even with specifier mismatches only a warning, the empty plural form
+    // must still block, exactly as `<string></string>` does.
+    const result = analyzeStringsdict(
+      pluralWith('<string><![CDATA[]]></string>'),
+      'formatSpecifiers: warn',
+    )
+    expect(result.issues.map((i) => [i.class, i.severity, i.detail])).toContainEqual([
+      'empty',
+      'error',
+      'plural.other',
+    ])
+    expect(result.coverage.de).toMatchObject({ translated: 0 })
+  })
+
+  it('copies CDATA verbatim and decodes entities only outside it', () => {
+    expect(otherForm(pluralWith('<string><![CDATA[a &amp; b]]></string>'))).toBe('a &amp; b')
+    expect(otherForm(pluralWith('<string>x &amp; <![CDATA[<b>&amp;</string>]]> y</string>'))).toBe(
+      'x & <b>&amp;</string> y',
+    )
+  })
+
+  it('reads a CDATA key', () => {
+    const entries = stringsdict(plist('<dict><key><![CDATA[files]]></key><dict></dict></dict>'))
+    expect(entries.map((e) => e.key)).toEqual(['files'])
+  })
+
+  it('rejects an unterminated section with a line', () => {
+    expect(() => stringsdict(pluralWith('<string><![CDATA[abc</string>'))).toThrow(
+      /unterminated CDATA section at line \d+/,
+    )
   })
 })
 
