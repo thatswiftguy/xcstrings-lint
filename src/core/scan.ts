@@ -110,7 +110,8 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
     sourceLanguage: config.sourceLanguage,
     onError: (error) => errors.push(error),
   })
-  catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, config))
+  const keptLegacy = matched.filter((path) => !path.endsWith('.xcstrings'))
+  catalogs.push(...withIgnoredLanguages(tables, ignoredLegacy, keptLegacy, config))
 
   return {
     catalogs: catalogs.sort((a, b) => a.path.localeCompare(b.path)),
@@ -129,38 +130,63 @@ export function scan(source: RevisionFiles, config: ResolvedConfig): ScanResult 
  * was reported as having no translation -- more noise than before the ignore.
  *
  * The language goes on the catalog as `excludedLanguages`, for the analyzer
- * to skip. A table whose source language's file is ignored is dropped
+ * to skip. A table whose source language has no file left is dropped
  * altogether: there is nothing to compare it against, and keeping it would
  * promote another language to source and report the real one as missing.
+ *
+ * What counts is whether a language's files were cut the way the source's
+ * were. Ignoring `**\/Localizable.strings` takes the `.strings` half out of
+ * every language alike, and what is left -- the `.stringsdict` plurals -- is
+ * still a whole table to check. Excluding each language for it dropped the
+ * table and every empty plural in it. A language cut differently, say only
+ * German's `.strings`, is excluded whole, or each flat key would read as
+ * missing in German.
  *
  * The ignored files are never read, so ignoring a broken one still works.
  */
 function withIgnoredLanguages(
   tables: Catalog[],
   ignored: string[],
+  kept: string[],
   config: ResolvedConfig,
 ): Catalog[] {
-  const ignoredByTable = new Map<string, Set<LanguageCode>>()
-  for (const path of ignored) {
+  /** table path -> language -> which kinds of file were ignored, and which kept. */
+  const byTable = new Map<string, Map<LanguageCode, { ignored: Set<string>; kept: Set<string> }>>()
+  const note = (path: string, which: 'ignored' | 'kept'): void => {
     const info = legacyFileInfo(path)
-    if (!info) continue
+    if (!info) return
     // The same synthetic path assembleLegacyCatalogs gives the table.
     const table = posix.join(info.baseDir, `${info.table}.strings`)
-    const languages = ignoredByTable.get(table) ?? new Set<LanguageCode>()
-    languages.add(info.language)
-    ignoredByTable.set(table, languages)
+    const languages = byTable.get(table) ?? new Map()
+    const files = languages.get(info.language) ?? { ignored: new Set(), kept: new Set() }
+    files[which].add(info.extension)
+    languages.set(info.language, files)
+    byTable.set(table, languages)
   }
+  for (const path of ignored) note(path, 'ignored')
+  for (const path of kept) note(path, 'kept')
 
   const result: Catalog[] = []
   for (const table of tables) {
-    const excluded = ignoredByTable.get(table.path)
-    if (!excluded) {
+    const files = byTable.get(table.path)
+    if (![...(files?.values() ?? [])].some((language) => language.ignored.size > 0)) {
       result.push(table)
       continue
     }
-    const every = [...new Set([...table.languages, ...excluded])].sort()
-    if (excluded.has(config.sourceLanguage ?? legacySourceLanguage(every))) continue
-    result.push({ ...table, excludedLanguages: [...excluded].sort() })
+    const every = [...new Set([...table.languages, ...(files?.keys() ?? [])])].sort()
+    const source = files?.get(config.sourceLanguage ?? legacySourceLanguage(every))
+    // Every file of the source ignored: nothing left to compare against. A
+    // source with no file in the table at all had nothing of it cut.
+    if (source && source.kept.size === 0) continue
+    const sourceCut = source?.ignored ?? new Set<string>()
+
+    const cutLikeTheSource = (cut: Set<string>): boolean =>
+      cut.size === sourceCut.size && [...cut].every((kind) => sourceCut.has(kind))
+    const excluded = [...(files?.entries() ?? [])]
+      .filter(([, language]) => !cutLikeTheSource(language.ignored))
+      .map(([language]) => language)
+      .sort()
+    result.push(excluded.length > 0 ? { ...table, excludedLanguages: excluded } : table)
   }
   return result
 }

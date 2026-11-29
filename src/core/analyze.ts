@@ -41,7 +41,14 @@ export function analyze(
   options: AnalyzeOptions = {},
 ): AnalysisResult {
   const { ignoresKey, ignoresFile } = createIgnoreMatchers(config)
-  const inScope = catalogs.filter((catalog) => !ignoresFile(catalog.path))
+  // Only a String Catalog's path is a file. A legacy table's is made up --
+  // `<dir>/<table>.strings`, even for a table of .stringsdict files alone --
+  // and scan() has already applied ignore.files to its real files. Matching
+  // the made-up path again dropped every plural table whose name a `.strings`
+  // glob happened to fit, with nothing said.
+  const inScope = catalogs.filter(
+    (catalog) => catalog.format !== 'xcstrings' || !ignoresFile(catalog.path),
+  )
 
   // Default is every language found anywhere, not per-catalog: a module that is
   // simply absent from one locale is exactly the gap worth surfacing.

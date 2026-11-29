@@ -351,6 +351,70 @@ describe('ignoring one language of a legacy table', () => {
   it.todo('passes, with de coverage counting only InfoPlist, once analyze() skips excludedLanguages')
 })
 
+describe('ignore.files and the made-up path of a legacy table', () => {
+  const plural = (one: string, other: string) =>
+    '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n' +
+    '<key>%d files</key><dict>\n' +
+    '<key>NSStringLocalizedFormatKey</key><string>%#@n@</string>\n' +
+    '<key>n</key><dict>\n' +
+    '<key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>\n' +
+    '<key>NSStringFormatValueTypeKey</key><string>d</string>\n' +
+    `<key>one</key><string>${one}</string>\n` +
+    `<key>other</key><string>${other}</string>\n` +
+    '</dict></dict>\n</dict></plist>\n'
+  const emptyGerman = (table: string): Files => ({
+    [`App/en.lproj/${table}.stringsdict`]: plural('%d file', '%d files'),
+    [`App/de.lproj/${table}.stringsdict`]: plural('', ''),
+  })
+  const strings: Files = {
+    'App/en.lproj/Localizable.strings': '"hello" = "Hello";\n',
+    'App/de.lproj/Localizable.strings': '"hello" = "Hallo";\n',
+  }
+  const problems = (result: ReturnType<typeof run>) =>
+    result.report.issues.map((i) => `${i.class} ${i.key} ${i.language ?? ''}`)
+
+  it('keeps the .stringsdict half of a table whose .strings files are ignored', () => {
+    // Regression: the table's path is `App/Localizable.strings` whatever its
+    // files are, so ignoring the .strings files dropped the plurals too.
+    withTempDir((dir) => {
+      writeFiles(dir, { ...strings, ...emptyGerman('Localizable') })
+      const result = run(dir, parseConfig('ignore: { files: ["**/Localizable.strings"] }'))
+      expect(result.report.result.catalogs.map((c) => c.path)).toEqual(['App/Localizable.strings'])
+      expect(problems(result)).toEqual(['empty %d files de'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('keeps a table of .stringsdict files alone that a .strings glob names', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, emptyGerman('Plurals'))
+      const result = run(dir, parseConfig('ignore: { files: ["**/*.strings"] }'))
+      expect(problems(result)).toEqual(['empty %d files de'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('keeps a root-level table that no real file of which is ignored', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, {
+        'en.lproj/Localizable.strings': '"hello" = "Hello";\n"bye" = "Bye";\n',
+        'de.lproj/Localizable.strings': '"hello" = "Hallo";\n',
+      })
+      const result = run(dir, parseConfig('ignore: { files: ["*.strings"] }'))
+      expect(problems(result)).toEqual(['missing bye de'])
+    })
+  })
+
+  it('still drops a table every file of which is ignored', () => {
+    withTempDir((dir) => {
+      writeFiles(dir, { ...strings, ...emptyGerman('Localizable'), 'App/Other.xcstrings': app })
+      const result = run(dir, parseConfig('ignore: { files: ["**/*.lproj/**"] }'))
+      expect(result.report.result.catalogs.map((c) => c.path)).toEqual(['App/Other.xcstrings'])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+})
+
 describe('a "./" in front of a glob', () => {
   const gap = catalog({
     Hello: translated('en', 'de'),
