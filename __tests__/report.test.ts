@@ -943,6 +943,27 @@ describe('sticky comment', () => {
       expect(report.blocking.map((i) => i.language)).toEqual(['en'])
       expect(renderComment(report)).toContain('**1 issue** — 1 key in the source language.')
     })
+
+    it('treats a source branch that disagrees with the extracted key the same way', () => {
+      // English reads an Int64 as %@ in plural.other; de and fr are correct.
+      const report = reportFor({
+        'App/Localizable.xcstrings': rawCatalog({
+          '%lld messages': {
+            localizations: {
+              en: plural({ one: '%lld message', other: '%@ messages' }),
+              de: plural({ one: '%lld Nachricht', other: '%lld Nachrichten' }),
+              fr: plural({ one: '%lld message', many: '%lld messages', other: '%lld messages' }),
+            },
+          },
+        }),
+      })
+      expect(report.blocking.map((i) => [i.class, i.language])).toEqual([['formatSpecifier', 'en']])
+      for (const surface of [renderComment(report), renderSummary(report)]) {
+        expect(surface).toContain('| `en` (source) | 1 | **1** |')
+        expect(surface).toContain('- `%lld messages` — en \\[plural.other\\]: expected %lld')
+      }
+      expect(renderComment(report)).toContain('**1 issue** — 1 key in the source language.')
+    })
   })
 
   it('never lets catalog text render as live Markdown', () => {
