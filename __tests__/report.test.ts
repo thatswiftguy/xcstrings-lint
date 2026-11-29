@@ -1349,19 +1349,79 @@ describe('job summary', () => {
       expectWellFormed(summary)
     })
 
+    /** The rows each list shows, from the note; undefined when nothing is cut. */
+    const rowsShown = (summary: string): number | undefined => {
+      const match = /_Each list shows at most (\d+) rows, to stay under GitHub's 1 MiB limit/.exec(
+        summary,
+      )
+      return match ? Number(match[1]) : undefined
+    }
+
     it('lists as many rows as fit, not a fixed thousand', () => {
       // Regression: past 1 MiB every list fell straight to 1000 rows. This
       // one is a little over the limit in full, and at 1000 rows filled about
-      // a quarter of it while 3000 more keys were named nowhere.
+      // a quarter of it while 3000 more keys were named nowhere. A ladder of
+      // round numbers then stopped at 3000, still a quarter short.
       const strings: Record<string, Record<string, Cell>> = { anchor: { en: 'A', fr: 'B' } }
       for (let i = 0; i < 4000; i++) {
         strings[`key_${String(i).padStart(4, '0')}_${'x'.repeat(250)}`] = { en: `E${i}`, fr: null }
       }
       const summary = renderSummary(reportFor({ 'App/Localizable.xcstrings': catalog(strings) }))
+      const bytes = Buffer.byteLength(summary, 'utf8')
+      expect(bytes).toBeLessThanOrEqual(GITHUB_LIMIT)
+      // A round count, within a hundred rows of filling the limit.
+      const rows = rowsShown(summary)!
+      expect(rows % 100).toBe(0)
+      expect(rows).toBeGreaterThan(3500)
+      expect(bytes).toBeGreaterThan(1_000_000 - 100 * 300)
+      expect(summary).toContain(`| \`key_${String(rows - 1).padStart(4, '0')}_${'x'.repeat(250)}\` | \`fr\` |`)
+      expect(summary).not.toContain(`| \`key_${String(rows).padStart(4, '0')}_`)
+      expect(summary).toContain(`_+ ${4000 - rows} more keys._`)
+      expectWellFormed(summary)
+    })
+
+    it('names every key that fits, past any fixed rung', () => {
+      // A language added to 25,000 keys: about 50 bytes a row, so nearly
+      // 20,000 fit. A ladder topping out at 8000 rows named 8000 and left
+      // 17,000 out, with the summary under half full.
+      const strings: Record<string, Record<string, Cell>> = { anchor: { en: 'A', de: 'A', fr: 'B' } }
+      for (let i = 0; i < 25_000; i++) {
+        strings[`settings.section${String(i).padStart(5, '0')}.label_title_text`] = {
+          en: `Source ${i}`,
+          de: `Quelle ${i}`,
+          fr: null,
+        }
+      }
+      const summary = renderSummary(reportFor({ 'App/Localizable.xcstrings': catalog(strings) }))
       expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
-      expect(summary).toContain("_Each list shows at most 3000 rows, to stay under GitHub's 1 MiB limit")
-      expect(summary).toContain(`| \`key_2999_${'x'.repeat(250)}\` | \`fr\` |`)
-      expect(summary).toContain('_+ 1000 more keys._')
+      expect(rowsShown(summary)).toBeGreaterThan(15_000)
+      expectWellFormed(summary)
+    })
+
+    it('names every key of a short list beside a long one', () => {
+      // Two lists share one row count: 3500 missing keys with long names, and
+      // 12,000 warnings. At 5000 rows each this is over the limit, and a
+      // ladder of round numbers fell to 3000, leaving 500 missing keys
+      // unnamed though all of them fit beside fewer warnings.
+      const strings: Record<string, unknown> = { anchor: { localizations: { en: unit('A'), fr: unit('B') } } }
+      const missing = (i: number) => `key_${String(i).padStart(4, '0')}_${'x'.repeat(200)}`
+      for (let i = 0; i < 3500; i++) {
+        strings[missing(i)] = { extractionState: 'manual', localizations: { en: unit(`E${i}`) } }
+      }
+      for (let i = 0; i < 12_000; i++) {
+        strings[`review_${String(i).padStart(5, '0')}_${'y'.repeat(20)}`] = {
+          extractionState: 'manual',
+          localizations: { en: unit(`R${i}`), fr: unit(`F${i}`, 'needs_review') },
+        }
+      }
+      const summary = renderSummary(reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }))
+      expect(Buffer.byteLength(summary, 'utf8')).toBeLessThanOrEqual(GITHUB_LIMIT)
+      expect(rowsShown(summary)).toBeGreaterThanOrEqual(3500)
+      for (const i of [0, 1234, 2999, 3000, 3499]) {
+        expect(summary).toContain(`| \`${missing(i)}\` | \`fr\` |`)
+      }
+      // Only the warnings are cut.
+      expect(summary.match(/_\+ \d+ more keys\._/g)).toHaveLength(1)
       expectWellFormed(summary)
     })
 

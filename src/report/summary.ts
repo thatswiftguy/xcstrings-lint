@@ -40,38 +40,58 @@ import {
 export const MAX_SUMMARY_BYTES = 1_000_000
 
 /**
- * Rows per list, tried in order until the summary fits: everything first, since
- * nowhere else names the keys the comment and the annotations leave out. Fewer
- * rows keeps every section and the coverage table; cutting the body would lose
- * whatever came last. The steps above 1000 are there because the list is
- * often only a little over the limit: falling straight to 1000 left three
- * quarters of the summary empty while thousands of keys went unnamed. Round
- * numbers, so the note can say how many rows each list shows.
+ * Rows per list once a summary is over the limit: as many as fit, so that
+ * every key the 1 MiB can hold is named -- nowhere else names the keys the
+ * comment and the annotations leave out. Fewer rows keeps every section and
+ * the coverage table; cutting the body would lose whatever came last.
+ *
+ * At 1000 rows or more, the count is searched for and rounded down to a
+ * multiple of `ROW_STEP`, so the note can say how many rows each list shows.
+ * Fixed rungs once even 1000 do not fit: those summaries are mostly a few
+ * huge keys, and a round 50 says more than a searched 37.
  */
-const ROW_BUDGETS: readonly number[] = [
-  Number.POSITIVE_INFINITY,
-  8000,
-  5000,
-  3000,
-  2000,
-  1000,
-  200,
-  50,
-  10,
-  0,
-]
+const MIN_SEARCHED_ROWS = 1000
+const ROW_STEP = 100
+const SMALL_ROW_BUDGETS: readonly number[] = [200, 50, 10, 0]
 
 function fitsSummary(text: string): boolean {
   return Buffer.byteLength(text, 'utf8') <= MAX_SUMMARY_BYTES
 }
 
 export function renderSummary(input: ReportInput): string {
-  let body = ''
-  for (const [step, maxRows] of ROW_BUDGETS.entries()) {
-    body = renderWithin(input, maxRows, step > 0)
+  const full = renderWithin(input, Number.POSITIVE_INFINITY, false)
+  if (fitsSummary(full)) return full
+
+  const at = (rows: number): string => renderWithin(input, rows, true)
+  let body = at(MIN_SEARCHED_ROWS)
+  if (fitsSummary(body)) {
+    // No list has more rows than there are issues, so that many does not
+    // fit either: it renders what `full` did, plus the note.
+    let fits = MIN_SEARCHED_ROWS
+    let fails = Math.max(rowCeiling(input), fits + 1)
+    while (fails - fits > 1) {
+      const mid = Math.floor((fits + fails) / 2)
+      if (fitsSummary(at(mid))) fits = mid
+      else fails = mid
+    }
+    const round = at(fits - (fits % ROW_STEP))
+    return fitsSummary(round) ? round : at(fits)
+  }
+  for (const maxRows of SMALL_ROW_BUDGETS) {
+    body = at(maxRows)
     if (fitsSummary(body)) return body
   }
   return cutToFit(body, "_Summary truncated to fit GitHub's 1 MiB limit._", fitsSummary)
+}
+
+/** At least as many rows as the longest list has. */
+function rowCeiling(input: ReportInput): number {
+  return (
+    input.blocking.length +
+    carriedIssues(input).length +
+    warningIssues(input).length +
+    input.fixed.length
+  )
 }
 
 function renderWithin(input: ReportInput, maxRows: number, shortened: boolean): string {
