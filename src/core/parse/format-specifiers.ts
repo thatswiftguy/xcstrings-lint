@@ -549,8 +549,9 @@ export function compareFormatSpecifiers(
   const scanOptions = { literalPercents: !formatted }
   const sourceScan = scanFormatSpecifiers(source, scanOptions)
   const targetScan = scanFormatSpecifiers(target, scanOptions)
-  const sourceMap = byPosition(sourceScan.specifiers, options.sourceSubstitutions, options.sourceArgument)
-  const targetMap = byPosition(targetScan.specifiers, options.targetSubstitutions, options.targetArgument)
+  const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options
+  const sourceMap = byPosition(sourceScan.specifiers, sourceSubstitutions, sourceArgument)
+  const targetMap = byPosition(targetScan.specifiers, targetSubstitutions, targetArgument)
 
   // Reported first because it explains the shifted positions that follow.
   const mismatches: FormatMismatch[] = formatted ? malformedIn(sourceScan, targetScan) : []

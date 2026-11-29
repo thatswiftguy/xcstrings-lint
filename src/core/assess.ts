@@ -7,6 +7,7 @@ import {
   type CatalogEntry,
   type LanguageCode,
   type Leaf,
+  type Localization,
   type SourceLocation,
   type StateIssueClass,
   type Substitution,
@@ -166,9 +167,22 @@ function assessPair(
   // The branches it does have are still read: with `missing` switched off,
   // one of them marked new is what there is to report.
   const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
-  const absent = absentBranches(sourceRoot, direct, localization, language)
-  if (absent.length > 0) {
-    candidates.push({ class: 'missing', loc: localization.loc, detail: `missing ${absent.join(', ')}` })
+  const absent = [
+    ...absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language),
+    ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+  ]
+  // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
+  // forms and nothing to put them in: Foundation throws when it is looked up.
+  const noFormat = direct.length === 0 && sourceRoot.length > 0
+  const gaps = [
+    ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
+    ...(noFormat ? ['no format string for its substitutions'] : []),
+    ...undefinedSubstitutions(direct, localization.substitutions).map(
+      (name) => `%#@${name}@ names no substitution`,
+    ),
+  ]
+  if (gaps.length > 0) {
+    candidates.push({ class: 'missing', loc: localization.loc, detail: gaps.join('; ') })
   }
 
   for (const leaf of all) {
@@ -289,8 +303,8 @@ function referencedPositions(leaves: Leaf[]): Map<string, number> {
  */
 function absentBranches(
   sourceLeaves: Leaf[],
-  targetLeaves: Leaf[],
-  target: ValueNode,
+  targetPaths: VariationStep[][],
+  target: ValueNode | undefined,
   language: LanguageCode,
 ): string[] {
   const { categories, known } = requiredPluralCategories(language)
@@ -298,7 +312,7 @@ function absentBranches(
     category === 'other' || !known || (categories as readonly string[]).includes(category)
   const onlyOther = known && categories.length === 1
 
-  const present = new Set(targetLeaves.map((leaf) => shapeLabel(leaf.path)))
+  const present = new Set(targetPaths.map(shapeLabel))
   const has = (path: VariationStep[]): boolean =>
     present.has(shapeLabel(path)) ||
     (onlyOther &&
@@ -315,6 +329,95 @@ function absentBranches(
     absent.add(shapeLabel([...found.path, { kind: 'plural', branch: 'other' }]))
   }
   return [...absent]
+}
+
+/**
+ * The branches a translation's substitutions lack, by label.
+ *
+ * The same rule as for the localization's own branches, for each substitution
+ * the source's format string uses, against the one translating it. Branch for
+ * branch, a German `files` with `one` alone shows "(null)" for 5 files just as
+ * a plural on the localization would, and it was only a plural-coverage
+ * warning -- with no warning at all in a language we have no plural data for.
+ *
+ * A translation whose format string does not use the substitution at all said
+ * it another way; that is a plain string, as far as this goes.
+ */
+function absentSubstitutionBranches(
+  source: SourceReference,
+  localization: Localization,
+  direct: Leaf[],
+  substitutionSources: ReadonlyMap<string, string>,
+  language: LanguageCode,
+): string[] {
+  const translating = new Map<string, string>()
+  for (const [target, from] of substitutionSources) translating.set(from, target)
+  const referenced = new Set(
+    referencedSubstitutions(direct, localization.substitutions).map(({ name }) => name),
+  )
+
+  const absent: string[] = []
+  const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined)
+  for (const { name: from } of referencedSubstitutions(sourceRoot, source.substitutions)) {
+    const name = translating.get(from)
+    // Referenced but not defined: reported as such, not branch by branch.
+    if (name === undefined && referenced.has(from)) continue
+    const node = name === undefined ? undefined : localization.substitutions?.[name]
+    const paths = node ? collectLeaves(node).map((leaf) => leaf.path) : [[]]
+    const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from)
+    for (const label of absentBranches(sourceLeaves, paths, node, language)) {
+      absent.push(`${name ?? from} / ${label}`)
+    }
+  }
+  return absent
+}
+
+/**
+ * Every substitution these strings reference, as the name it is filed under:
+ * a stringsdict device branch files its plurals as `name (device.iphone)`.
+ * A reference in a string whose own node varies by plural is to that plural
+ * -- a stringsdict device branch with one plural reads as exactly that.
+ */
+function referencedSubstitutions(
+  leaves: Leaf[],
+  substitutions: Record<string, Substitution> | undefined,
+): Array<{ name: string; defined: boolean }> {
+  const seen = new Map<string, boolean>()
+  for (const leaf of leaves) {
+    const depth = leaf.path.length
+    const label = leafPathLabel(leaf.path)
+    const variesByPlural = leaves.some(
+      (other) =>
+        other.path.length > depth &&
+        other.path[depth]?.kind === 'plural' &&
+        leafPathLabel(other.path.slice(0, depth)) === label,
+    )
+    for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+      const name = specifier.substitutionName
+      if (specifier.kind !== 'substitution' || name === undefined) continue
+      const table = substitutions ?? {}
+      const scoped = `${name} (${label})`
+      const filed = depth > 0 && Object.hasOwn(table, scoped) ? scoped : name
+      const node = Object.hasOwn(table, filed) ? table[filed] : undefined
+      const defined = variesByPlural || (node !== undefined && collectLeaves(node).length > 0)
+      seen.set(filed, (seen.get(filed) ?? false) || defined)
+    }
+  }
+  return [...seen].map(([name, defined]) => ({ name, defined }))
+}
+
+/**
+ * `%#@name@` references with nothing behind them. Foundation shows the token
+ * as typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
+ * stringsdict variable whose branches it cannot read is the same.
+ */
+function undefinedSubstitutions(
+  direct: Leaf[],
+  substitutions: Record<string, Substitution> | undefined,
+): string[] {
+  return referencedSubstitutions(direct, substitutions)
+    .filter(({ defined }) => !defined)
+    .map(({ name }) => name)
 }
 
 /** A leaf's label with its width steps left out, which every language sets for itself. */
@@ -397,7 +500,8 @@ export function specifierReferenceFor(
   target: Leaf,
   sourceSubstitution?: string,
 ): Leaf | undefined {
-  const name = target.substitution === undefined ? undefined : (sourceSubstitution ?? target.substitution)
+  const name =
+    target.substitution === undefined ? undefined : (sourceSubstitution ?? target.substitution)
   const structure = (path: VariationStep[]): string =>
     leafPathLabel(path.filter((step) => step.kind !== 'plural' && step.kind !== 'width'))
   const wanted = structure(target.path)

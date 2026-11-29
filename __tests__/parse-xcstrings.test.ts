@@ -352,8 +352,13 @@ describe('shapes xcstringstool refuses to compile', () => {
     const withSub = (n: unknown) => ({ ...unit('%#@n@'), substitutions: { n } })
     const forms = plural({ one: unit('%arg item'), other: unit('%arg items') })
     const source = withSub({ formatSpecifier: 'lld', ...forms })
-    // Each named after the substitution it is in.
+    // Each named after the substitution it is in. An empty substitution has
+    // none of the plural forms the source's has, which is what is reported
+    // first; it still blocks, and still counts as untranslated.
     expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld' }) })).toEqual([
+      ['missing', 'de', 'error', 'missing n / plural.one, n / plural.other'],
+    ])
+    expect(issuesOf({ en: source, de: withSub({ formatSpecifier: 'lld' }) }, 'failOn: [empty]')).toEqual([
       ['empty', 'de', 'error', 'n'],
     ])
     const emptyBranch = { formatSpecifier: 'lld', ...plural({ one: {}, other: unit('%arg') }) }

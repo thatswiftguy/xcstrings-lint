@@ -112,6 +112,28 @@ export const formatSpecifierRule: Rule = {
           }
         }
 
+        // xcstringstool compiles `%arg` to `%<argNum>$...`, so a substitution
+        // that names another argument than the source's reads the wrong one:
+        // "Anna hat -50681411 Fotos hochgeladen". Nothing in the strings
+        // themselves shows it.
+        for (const [name, from] of pair.substitutionSources) {
+          const translation = substitutions?.[name]
+          const expected = source.substitutions?.[from]?.argNum
+          if (translation?.argNum === undefined || expected === undefined) continue
+          if (translation.argNum === expected) continue
+          report({
+            class: 'formatSpecifier',
+            key: entry.key,
+            language: pair.language,
+            loc: translation.loc,
+            message:
+              `${pair.language} [${name}]: the substitution reads argument ` +
+              `${translation.argNum}, but the source's reads argument ${expected}`,
+            detail: `argNum ${translation.argNum}; source argNum ${expected}`,
+            fingerprint: JSON.stringify([name, expected, 'argNum']),
+          })
+        }
+
         for (const leaf of pair.leaves) {
           if (leaf.unit.value === '') continue
           const comparison = compare(leaf)
@@ -119,7 +141,8 @@ export const formatSpecifierRule: Rule = {
 
           const label = leafLabel(leaf)
           const where = label === '' ? '' : ` [${label}]`
-          for (const mismatch of withoutWordedCounts(comparison, leaf, pair.leaves, pair.language)) {
+          const mismatches = withoutWordedCounts(comparison, leaf, pair.leaves, pair.language)
+          for (const mismatch of mismatches) {
             report({
               class: 'formatSpecifier',
               key: entry.key,
@@ -185,7 +208,8 @@ function withoutWordedCounts(
     if (shown === undefined) return [{ ...mismatch, severity: 'warn' }]
     if (shown.length <= 1) return []
     const numbers = `${shown.slice(0, 3).join(', ')}${shown.length > 3 ? ', …' : ''}`
-    return [{ ...mismatch, message: `${mismatch.message} (${language} uses ${category} for ${numbers})` }]
+    const message = `${mismatch.message} (${language} uses ${category} for ${numbers})`
+    return [{ ...mismatch, message }]
   })
 }
 

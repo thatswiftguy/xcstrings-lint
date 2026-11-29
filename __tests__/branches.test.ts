@@ -830,3 +830,179 @@ describe('the count in a plural branch', () => {
     ])
   })
 })
+
+describe('a substitution that is not all there', () => {
+  type Forms = Record<string, string>
+  const withFiles = (root: string | undefined, files?: { argNum?: number; forms: Forms }) => ({
+    ...(root === undefined ? {} : unit(root)),
+    ...(files === undefined
+      ? {}
+      : {
+          substitutions: {
+            files: { argNum: files.argNum ?? 1, formatSpecifier: 'lld', ...plural(files.forms) },
+          },
+        }),
+  })
+  const en = withFiles('%#@files@', { forms: { one: '%arg file', other: '%arg files' } })
+  const check = (localizations: Record<string, unknown>, key = '%lld files') => {
+    const result = analyzeStrings({ [key]: { localizations: { en, ...localizations } } })
+    return { issues: described(result.issues), coverage: result.coverage }
+  }
+
+  it('blocks a format string whose substitution was dropped', () => {
+    // Foundation shows "%#@files@" as typed.
+    const { issues, coverage } = check({ de: withFiles('%#@files@') })
+    expect(issues).toEqual(['error missing %lld files de %#@files@ names no substitution'])
+    expect(coverage.de).toMatchObject({ translated: 0 })
+  })
+
+  it('blocks a reference to a substitution under another name', () => {
+    const { issues } = check({
+      de: withFiles('%#@dateien@', { forms: { one: '%arg Datei', other: '%arg Dateien' } }),
+    })
+    expect(issues).toEqual(['error missing %lld files de %#@dateien@ names no substitution'])
+  })
+
+  it('blocks a substitution without other, in every language', () => {
+    // German users see "(null)" for 5 files. It was a plural-coverage
+    // warning, and nothing at all in a language with no plural data.
+    for (const language of ['de', 'xx']) {
+      const { issues, coverage } = check({
+        [language]: withFiles('%#@files@', { forms: { one: '%arg Datei' } }),
+      })
+      expect(issues).toEqual([`error missing %lld files ${language} missing files / plural.other`])
+      expect(coverage[language]).toMatchObject({ translated: 0 })
+    }
+  })
+
+  it('blocks a German substitution without the one form the source has', () => {
+    const { issues } = check({ de: withFiles('%#@files@', { forms: { other: '%arg Dateien' } }) })
+    expect(issues).toEqual(['error missing %lld files de missing files / plural.one'])
+  })
+
+  it('accepts a Japanese substitution with only other, and Polish one and other', () => {
+    const result = analyzeStrings({
+      '%lld files': {
+        localizations: {
+          en,
+          ja: withFiles('%#@files@', { forms: { other: '%arg個のファイル' } }),
+          pl: withFiles('%#@files@', { forms: { one: '%arg plik', other: '%arg pliku' } }),
+        },
+      },
+    })
+    expect(described(result.issues)).toEqual([])
+    expect(result.issues.map((i) => `${i.class} ${i.language}`)).toEqual(['pluralCoverage pl'])
+  })
+
+  it('blocks substitutions with no format string to use them', () => {
+    // xcstringstool refuses this, and the parser reads it as no string at
+    // all; the stringsdict form is below.
+    const de = withFiles(undefined, { forms: { one: '%arg Datei', other: '%arg Dateien' } })
+    expect(check({ de }).issues).toEqual(['error missing %lld files de'])
+  })
+
+  it('wants the plural forms of a translation that dropped the substitution, unless it needs only other', () => {
+    const photos = (root: string, one: string, other: string) => ({
+      ...unit(root),
+      substitutions: { photos: { argNum: 2, formatSpecifier: 'lld', ...plural({ one, other }) } },
+    })
+    const result = analyzeStrings({
+      '%@ uploaded %lld photos': {
+        localizations: {
+          en: photos('%1$@ uploaded %2$#@photos@', '%arg photo', '%arg photos'),
+          de: unit('%1$@ hat %2$lld Fotos hochgeladen'),
+          ja: unit('%1$@が%2$lld枚の写真をアップロードしました'),
+        },
+      },
+    })
+    expect(described(result.issues)).toEqual([
+      'error missing %@ uploaded %lld photos de missing photos / plural.one, photos / plural.other',
+    ])
+  })
+
+  it('blocks a substitution that reads another argument than the source’s', () => {
+    const photos = (root: string, argNum: number, one: string, other: string) => ({
+      ...unit(root),
+      substitutions: { photos: { argNum, formatSpecifier: 'lld', ...plural({ one, other }) } },
+    })
+    const { issues } = analyzeStrings({
+      '%@ uploaded %lld photos': {
+        localizations: {
+          en: photos('%1$@ uploaded %2$#@photos@', 2, '%arg photo', '%arg photos'),
+          de: photos('%1$@ hat %2$#@photos@ hochgeladen', 1, '%arg Foto', '%arg Fotos'),
+        },
+      },
+    })
+    expect(issues.map((i) => [i.severity, i.class, i.message, i.fingerprint])).toEqual([
+      [
+        'error',
+        'formatSpecifier',
+        "de [photos]: the substitution reads argument 1, but the source's reads argument 2",
+        JSON.stringify(['photos', 2, 'argNum']),
+      ],
+    ])
+  })
+
+  const stringsdict = (body: string) =>
+    `<?xml version="1.0"?><plist version="1.0"><dict><key>file_count</key><dict>${body}</dict></dict></plist>`
+  const files = (branches: string, spec = '<key>NSStringFormatValueTypeKey</key><string>d</string>') =>
+    `<key>files</key><dict><key>NSStringFormatSpecTypeKey</key><string>NSStringPluralRuleType</string>${spec}${branches}</dict>`
+  const format = '<key>NSStringLocalizedFormatKey</key><string>%#@files@</string>'
+  const forms = (one: string, other: string) =>
+    `<key>one</key><string>${one}</string><key>other</key><string>${other}</string>`
+  const legacy = (de: string) =>
+    described(
+      analyze(
+        assembleLegacyCatalogs([
+          {
+            path: 'App/en.lproj/L.stringsdict',
+            buffer: Buffer.from(stringsdict(format + files(forms('%d file', '%d files')))),
+          },
+          { path: 'App/de.lproj/L.stringsdict', buffer: Buffer.from(stringsdict(de)) },
+        ]),
+        defaultConfig(),
+      ).issues,
+    )
+
+  it('blocks the same gaps in a stringsdict', () => {
+    // Each passed, at 100%, while Foundation showed "%#@files@", "(null)",
+    // or threw for the missing format key.
+    expect(legacy(format + files(forms('%d Datei', '%d Dateien')))).toEqual([])
+    expect(legacy(files(forms('%d Datei', '%d Dateien')))).toEqual([
+      'error missing file_count de no format string for its substitutions',
+    ])
+    expect(legacy(format)).toEqual(['error missing file_count de %#@files@ names no substitution'])
+    expect(legacy(format + files(''))).toEqual([
+      'error missing file_count de %#@files@ names no substitution',
+    ])
+    expect(legacy(format + files('<key>One</key><string>%d Datei</string><key>Other</key><string>%d Dateien</string>'))).toEqual([
+      'error missing file_count de %#@files@ names no substitution',
+    ])
+    expect(legacy(format + files('<key>one</key><string>%d Datei</string>'))).toEqual([
+      'error missing file_count de missing files / plural.other',
+    ])
+    expect(legacy(format + files('<key>one</key><string/><key>other</key><string/>'))).toEqual([
+      'error empty file_count de files / plural.one',
+    ])
+  })
+
+  it('blocks a dropped substitution that a change makes, in ratchet mode', () => {
+    withTempDir((dir) => {
+      const strings = (de: unknown) => json({ '%lld files': { localizations: { en, de } } })
+      branchRepo(
+        dir,
+        { 'App/L.xcstrings': strings(withFiles('%#@files@', { forms: { one: '%arg Datei', other: '%arg Dateien' } })) },
+        { 'App/L.xcstrings': strings(withFiles('%#@files@')) },
+      )
+      const result = lint({
+        cwd: dir,
+        configPath: '.xcstrings-lint.yml',
+        config: defaultConfig(),
+        baseRef: 'main',
+        mode: 'ratchet',
+      })
+      expect(result.report.newIssues.map((i) => `${i.class} ${i.language}`)).toEqual(['missing de'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+})
