@@ -269,6 +269,12 @@ export interface Issue {
   message: string
   /** Optional extra context for the summary; never shown in an annotation. */
   detail?: string
+  /**
+   * Stable sub-identity within (catalog, key, language, class), used by the
+   * ratchet comparison to tell two issues of the same class apart. Never
+   * contains line numbers, so moving an entry does not change it.
+   */
+  fingerprint?: string
 }
 
 export interface LanguageCoverage {

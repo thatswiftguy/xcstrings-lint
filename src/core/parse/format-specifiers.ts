@@ -10,6 +10,7 @@
  *
  *     %[argnum$][flags][width][.precision][length]conversion
  *     %%                  literal percent
+ *     %<anything else>    printed as text, reads no argument (malformed)
  *     %[argnum$]#@name@   String Catalog substitution reference
  *     %arg                the substituted argument, inside a substitution branch
  *
@@ -17,6 +18,12 @@
  * and `@` a valid conversion, so `%1$#@files@` would otherwise scan as "object
  * at position 1" when it actually stands in for whatever `formatSpecifier` the
  * substitution declares -- usually `lld`.
+ *
+ * Foundation is looser than C99 about the middle part: it takes flags, width,
+ * precision and length in any order. It is also stricter about the end: a
+ * conversion it does not know is printed as text without reading an argument,
+ * which shifts every sequential specifier after it. The tokeniser follows the
+ * runtime, not the standard, because the runtime is what crashes.
  */
 
 export type TypeClass =
@@ -29,7 +36,12 @@ export type TypeClass =
   | 'count'
   | 'unknown'
 
-/** Argument width implied by the length modifier. Only meaningful for integers. */
+/**
+ * Argument width implied by the length modifier. It matters for integers
+ * (`%lld` vs `%d`), for wide strings and characters (`%ls` vs `%s`), and for
+ * `L` on a floating conversion (long double). `l` on a floating conversion is
+ * a no-op in C, so `%lf` is `default` -- the same double as `%f`.
+ */
 export type WidthClass = 'default' | 'char' | 'short' | 'long' | 'longlong' | 'size' | 'intmax'
 
 export type SpecifierKind = 'conversion' | 'substitution' | 'argument'
@@ -43,6 +55,8 @@ export interface FormatSpecifier {
   explicitPosition: boolean
   offset: number
   conversion?: string
+  /** The flag characters as written, e.g. `-0`. Unset when there are none. */
+  flags?: string
   length?: string
   typeClass?: TypeClass
   width?: WidthClass
@@ -50,11 +64,26 @@ export interface FormatSpecifier {
   substitutionName?: string
   /** True when width or precision is `*`, which consumes an extra argument. */
   consumesExtraArgs?: boolean
+  /**
+   * The `int` arguments a `*` width or precision reads, in the order they are
+   * read: width, then precision, then the value at `position`. So `%*d|%@`
+   * reads three arguments, and `%1$*2$d` reads its width from argument 2.
+   */
+  stars?: FormatStar[]
+}
+
+export interface FormatStar {
+  role: 'width' | 'precision'
+  position: number
 }
 
 const FLAGS = "-+ #0'"
 const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't', 'Z'] as const
 
+/**
+ * Every conversion Foundation reads an argument for. Any other character after
+ * a `%` is printed as text and reads nothing -- see `MalformedSpecifier`.
+ */
 const TYPE_CLASSES: Record<string, TypeClass> = {
   '@': 'object',
   s: 'string',
@@ -79,6 +108,8 @@ const TYPE_CLASSES: Record<string, TypeClass> = {
   c: 'char',
   C: 'char',
   p: 'pointer',
+  // Pascal string: rare, but Foundation reads a pointer argument for it.
+  P: 'pointer',
   n: 'count',
 }
 
@@ -97,8 +128,62 @@ const WIDTHS: Record<string, WidthClass> = {
 
 const isDigit = (c: string | undefined): boolean => c !== undefined && c >= '0' && c <= '9'
 
-export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
-  const out: FormatSpecifier[] = []
+/**
+ * C makes `l` a no-op on a/e/f/g, and Swift extracts every interpolated Double
+ * as `%lf`, so a translator's `%.2f` would otherwise draw a width warning on
+ * every price in the app. `L` (long double) really is a different size and
+ * keeps its width.
+ */
+function widthOf(typeClass: TypeClass, length: string | undefined): WidthClass {
+  if (length === undefined) return 'default'
+  if (typeClass === 'float' && length === 'l') return 'default'
+  return WIDTHS[length] ?? 'default'
+}
+
+/**
+ * A `%` that does not start a format specifier, like the look-alike typo
+ * `%lI` (capital I for l). Foundation prints it as text and reads no argument
+ * for it, so it takes no position -- and every sequential specifier after it
+ * reads the argument meant for the one before.
+ */
+export interface MalformedSpecifier {
+  /** Exact source text, e.g. `%lI`. */
+  raw: string
+  offset: number
+  /**
+   * The argument it stands where: explicit from `n$`, otherwise the next
+   * sequential one. It names the slot the writer presumably meant; nothing is
+   * read from it.
+   */
+  position: number
+}
+
+export interface FormatScan {
+  /** Everything that reads an argument, in the order it appears. */
+  specifiers: FormatSpecifier[]
+  malformed: MalformedSpecifier[]
+}
+
+export interface ScanOptions {
+  /**
+   * Read a sequential conversion with the space flag as a literal `%` and
+   * the word after it -- `50% off` rather than `% o`. Right for a string
+   * that is never formatted; see `isFormatString`.
+   */
+  literalPercents?: boolean
+}
+
+/**
+ * Tokenise a string the way Foundation's formatter does.
+ *
+ * Between the `%` and the conversion, Foundation takes flags, width, precision
+ * and length in any order -- `%ll d` and `%ll-5d` both format an Int64 -- so
+ * this does too, rather than holding translations to C99's order and calling
+ * strings that work malformed.
+ */
+export function scanFormatSpecifiers(value: string, options: ScanOptions = {}): FormatScan {
+  const specifiers: FormatSpecifier[] = []
+  const malformed: MalformedSpecifier[] = []
   let implicit = 0
   let i = 0
 
@@ -121,7 +206,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
     // %arg -- String Catalog placeholder for the substituted argument itself.
     if (value.startsWith('arg', i) && !/[A-Za-z0-9]/.test(value[i + 3] ?? '')) {
       i += 3
-      out.push({
+      specifiers.push({
         kind: 'argument',
         raw: value.slice(start, i),
         position: ++implicit,
@@ -146,7 +231,7 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       if (close !== -1) {
         const name = value.slice(i + 2, close)
         i = close + 1
-        out.push({
+        specifiers.push({
           kind: 'substitution',
           raw: value.slice(start, i),
           position: position ?? ++implicit,
@@ -158,58 +243,130 @@ export function parseFormatSpecifiers(value: string): FormatSpecifier[] {
       }
     }
 
-    let consumesExtraArgs = false
-
-    while (i < value.length && FLAGS.includes(value[i] as string)) i++
-
-    if (value[i] === '*') {
-      consumesExtraArgs = true
+    // A `*` reads an int argument of its own, ahead of the value; `*n$` names
+    // which one. Positions are handed out once the conversion is known.
+    const stars: Array<{ role: FormatStar['role']; explicit: number | undefined }> = []
+    const readStar = (role: FormatStar['role']): void => {
       i++
-    } else {
-      while (isDigit(value[i])) i++
-    }
-
-    if (value[i] === '.') {
-      i++
-      if (value[i] === '*') {
-        consumesExtraArgs = true
-        i++
+      let end = i
+      while (isDigit(value[end])) end++
+      if (end > i && value[end] === '$') {
+        stars.push({ role, explicit: Number(value.slice(i, end)) })
+        i = end + 1
       } else {
-        while (isDigit(value[i])) i++
+        stars.push({ role, explicit: undefined })
       }
     }
 
+    let flags = ''
     let length: string | undefined
-    for (const modifier of LENGTH_MODIFIERS) {
-      if (value.startsWith(modifier, i)) {
-        length = modifier
+    let conversion: string | undefined
+    while (i < value.length) {
+      const c = value[i] as string
+      if (FLAGS.includes(c)) {
+        flags += c
+        i++
+      } else if (isDigit(c)) {
+        let end = i
+        while (isDigit(value[end])) end++
+        // Width or precision -- unless a `$` follows, which names the
+        // argument wherever it appears, as it does in Foundation.
+        if (value[end] === '$') {
+          position = Number(value.slice(i, end))
+          end++
+        }
+        i = end
+      } else if (c === '*') {
+        readStar('width')
+      } else if (c === '.') {
+        i++
+        if (value[i] === '*') readStar('precision')
+      } else {
+        const modifier = LENGTH_MODIFIERS.find((m) => value.startsWith(m, i))
+        if (modifier === undefined) {
+          conversion = c
+          i++
+          break
+        }
+        // Foundation adds up split modifiers: `%l l d` reads a long long.
+        length =
+          length === modifier && (modifier === 'l' || modifier === 'h')
+            ? modifier + modifier
+            : modifier
         i += modifier.length
-        break
       }
     }
-
-    const conversion = value[i]
     if (conversion === undefined) break
-    i++
 
-    out.push({
+    const typeClass = TYPE_CLASSES[conversion]
+    if (typeClass === undefined) {
+      // Printed as text, reading nothing -- not even for a `*` -- so the
+      // sequential count does not move.
+      malformed.push({
+        raw: value.slice(start, i),
+        offset: start,
+        position: position ?? implicit + 1,
+      })
+      continue
+    }
+
+    // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
+    // Neither Swift nor Xcode ever writes that flag, so in a string nothing
+    // formats it is prose: skip just the `%` and read on from there.
+    if (options.literalPercents && position === undefined && flags.includes(' ')) {
+      i = start + 1
+      continue
+    }
+
+    // C reads width, then precision, then the value -- so the stars take the
+    // implicit positions before the conversion does.
+    const resolvedStars = stars.map(({ role, explicit }) => ({
+      role,
+      position: explicit ?? ++implicit,
+    }))
+    specifiers.push({
       kind: 'conversion',
       raw: value.slice(start, i),
       position: position ?? ++implicit,
       explicitPosition: position !== undefined,
       offset: start,
       conversion,
+      ...(flags === '' ? {} : { flags }),
       ...(length === undefined ? {} : { length }),
-      typeClass: TYPE_CLASSES[conversion] ?? 'unknown',
-      width: length === undefined ? 'default' : (WIDTHS[length] ?? 'default'),
-      ...(consumesExtraArgs ? { consumesExtraArgs } : {}),
+      typeClass,
+      width: widthOf(typeClass, length),
+      ...(resolvedStars.length > 0 ? { consumesExtraArgs: true, stars: resolvedStars } : {}),
     })
   }
 
-  return out
+  return { specifiers, malformed }
 }
 
-export type MismatchKind = 'missing' | 'extra' | 'type' | 'width'
+/** Every specifier in `value` that reads an argument. */
+export function parseFormatSpecifiers(value: string, options: ScanOptions = {}): FormatSpecifier[] {
+  return scanFormatSpecifiers(value, options).specifiers
+}
+
+/**
+ * Whether `value` looks like a string that is formatted with arguments, as
+ * opposed to prose with a percent sign in it.
+ *
+ * Xcode only formats a string it extracted with an interpolation, and in one
+ * of those it writes every literal `%` as `%%` -- so `Up to 50% off` is
+ * shown exactly as typed and its `% o` reads nothing. A string with `%%` is
+ * written to be formatted, and so is one with any specifier other than a
+ * sequential one with the space flag. `%1$ d` is still a specifier: nobody
+ * types `1$` into prose.
+ *
+ * Known gap: with no space, `100%complete` and `50%off` still read as `%c`
+ * and `%o`, because `%d` with no space before the next word is a real
+ * specifier too.
+ */
+export function isFormatString(value: string): boolean {
+  return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0
+}
+
+export type MismatchKind = 'missing' | 'extra' | 'type' | 'width' | 'malformed'
 
 export interface FormatMismatch {
   kind: MismatchKind
@@ -219,6 +376,7 @@ export interface FormatMismatch {
    * real bug on 64-bit but usually prints garbage rather than trapping.
    */
   severity: 'error' | 'warn'
+  /** For `malformed`, the argument it stands where; it reads none. */
   position: number
   expected?: string
   found?: string
@@ -229,6 +387,13 @@ export interface FormatComparisonOptions {
   /** Substitution tables, used to resolve `%#@name@` down to a real conversion. */
   sourceSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
   targetSubstitutions?: Record<string, { formatSpecifier?: string }> | undefined
+  /**
+   * Whether the strings are formatted with arguments at runtime. Defaults to
+   * `isFormatString(source)`. Pass it when that depends on more than this one
+   * string: a plural branch that names no argument is still formatted with
+   * the entry's arguments.
+   */
+  formatted?: boolean
 }
 
 interface Resolved {
@@ -275,16 +440,86 @@ function resolve(
   }
 }
 
+/**
+ * Every occurrence of every position, in reading order. A repeated position is
+ * legal (`%1$@ ... %1$@`), and each occurrence reads the argument again -- so
+ * a wrong type on any one of them crashes, not just on the last.
+ */
 function byPosition(
   specifiers: FormatSpecifier[],
   substitutions: Record<string, { formatSpecifier?: string }> | undefined,
-): Map<number, Resolved> {
-  const map = new Map<number, Resolved>()
+): Map<number, Resolved[]> {
+  const map = new Map<number, Resolved[]>()
+  const add = (position: number, resolved: Resolved): void => {
+    const existing = map.get(position)
+    if (existing) existing.push(resolved)
+    else map.set(position, [resolved])
+  }
   for (const specifier of specifiers) {
-    // Last one wins; a repeated position is legal (`%1$@ ... %1$@`).
-    map.set(specifier.position, resolve(specifier, substitutions))
+    // A `*` is a C `int`, whatever the conversion it pads.
+    for (const star of specifier.stars ?? []) {
+      add(star.position, {
+        specifier,
+        typeClass: 'integer',
+        width: 'default',
+        display: `the * ${star.role} of ${specifier.raw}`,
+      })
+    }
+    add(specifier.position, resolve(specifier, substitutions))
   }
   return map
+}
+
+/**
+ * The one type the source reads at a position, or undefined when there is
+ * nothing to stand behind: every occurrence is unresolved, or the source
+ * itself uses two types there. The second is a bug in the source string, and
+ * this check runs once per language -- reporting it here would blame every
+ * translation for it.
+ */
+function expectationFor(
+  occurrences: Resolved[],
+): { reference: Resolved; widthKnown: boolean } | undefined {
+  const known = occurrences.filter((o) => o.typeClass !== 'unknown')
+  const [reference] = known
+  if (!reference) return undefined
+  if (known.some((o) => o.typeClass !== reference.typeClass)) return undefined
+  // Same type but two widths in the source: still check the type, but there
+  // is no single width to hold the translation to.
+  return { reference, widthKnown: known.every((o) => o.width === reference.width) }
+}
+
+/** One entry per distinct spelling, so `%1$@ ... %1$@` is one problem, not two. */
+function distinctByDisplay(occurrences: Resolved[]): Resolved[] {
+  const seen = new Set<string>()
+  return occurrences.filter((o) => {
+    if (seen.has(o.display)) return false
+    seen.add(o.display)
+    return true
+  })
+}
+
+/**
+ * A malformed `%` in a translation that gets formatted. In one that does not,
+ * the `%` shows as typed; and a slip the source makes too is the source's
+ * problem.
+ */
+function malformedIn(source: FormatScan, target: FormatScan): FormatMismatch[] {
+  const inSource = new Set(source.malformed.map((m) => m.raw))
+  const seen = new Set<string>()
+  const out: FormatMismatch[] = []
+  for (const token of target.malformed) {
+    if (inSource.has(token.raw) || seen.has(token.raw)) continue
+    seen.add(token.raw)
+    out.push({
+      kind: 'malformed',
+      severity: 'error',
+      position: token.position,
+      found: token.raw,
+      message: `found ${token.raw}, which is not a format specifier: it prints as text and reads no argument`,
+    })
+  }
+  return out
 }
 
 /**
@@ -298,15 +533,24 @@ export function compareFormatSpecifiers(
   target: string,
   options: FormatComparisonOptions = {},
 ): FormatMismatch[] {
-  const sourceMap = byPosition(parseFormatSpecifiers(source), options.sourceSubstitutions)
-  const targetMap = byPosition(parseFormatSpecifiers(target), options.targetSubstitutions)
+  // Whether a `%` is prose depends on whether anything formats the string,
+  // which the source decides: a translator's unescaped `% d` in a formatted
+  // string reads an argument that was never passed.
+  const formatted = options.formatted ?? isFormatString(source)
+  const scanOptions = { literalPercents: !formatted }
+  const sourceScan = scanFormatSpecifiers(source, scanOptions)
+  const targetScan = scanFormatSpecifiers(target, scanOptions)
+  const sourceMap = byPosition(sourceScan.specifiers, options.sourceSubstitutions)
+  const targetMap = byPosition(targetScan.specifiers, options.targetSubstitutions)
+
+  // Reported first because it explains the shifted positions that follow.
+  const mismatches: FormatMismatch[] = formatted ? malformedIn(sourceScan, targetScan) : []
 
   const positions = [...new Set([...sourceMap.keys(), ...targetMap.keys()])].sort((a, b) => a - b)
-  const mismatches: FormatMismatch[] = []
 
   for (const position of positions) {
-    const expected = sourceMap.get(position)
-    const found = targetMap.get(position)
+    const expected = sourceMap.get(position)?.[0]
+    const found = targetMap.get(position)?.[0]
 
     if (expected && !found) {
       mismatches.push({
@@ -330,32 +574,40 @@ export function compareFormatSpecifiers(
       continue
     }
 
-    if (!expected || !found) continue
+    const expectation = expectationFor(sourceMap.get(position) ?? [])
+    if (!expectation) continue
+    const { reference, widthKnown } = expectation
 
-    // An unknown type on either side means we could not resolve it; do not
-    // invent a mismatch we cannot stand behind.
-    const comparable = expected.typeClass !== 'unknown' && found.typeClass !== 'unknown'
+    // An unknown type in the translation is an unresolved substitution or
+    // `%arg`; do not invent a mismatch we cannot stand behind.
+    const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown')
 
-    if (comparable && expected.typeClass !== found.typeClass) {
+    const wrongType = distinctByDisplay(
+      comparable.filter((o) => o.typeClass !== reference.typeClass),
+    )
+    for (const occurrence of wrongType) {
       mismatches.push({
         kind: 'type',
         severity: 'error',
         position,
-        expected: expected.display,
-        found: found.display,
-        message: `expected ${expected.display} at position ${position}, found ${found.display}`,
+        expected: reference.display,
+        found: occurrence.display,
+        message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
       })
-      continue
     }
+    // A crash at this position outranks a width change at the same one.
+    if (wrongType.length > 0 || !widthKnown) continue
 
-    if (comparable && expected.width !== found.width) {
+    for (const occurrence of distinctByDisplay(
+      comparable.filter((o) => o.width !== reference.width),
+    )) {
       mismatches.push({
         kind: 'width',
         severity: 'warn',
         position,
-        expected: expected.display,
-        found: found.display,
-        message: `expected ${expected.display} at position ${position}, found ${found.display} (same type, different width)`,
+        expected: reference.display,
+        found: occurrence.display,
+        message: `expected ${reference.display} at position ${position}, found ${occurrence.display} (same type, different width)`,
       })
     }
   }
