@@ -658,6 +658,73 @@ describe('sticky comment', () => {
     expect(summary).toContain('No target languages to check.')
   })
 
+  describe('with required naming the languages that gate', () => {
+    // ja, which is not required, has half of its strings. Its gaps are
+    // warnings and it is held to no threshold, so the run passes on de alone
+    // -- complete, or but for one `new` string.
+    const gatedOnDe = (yaml: string, threshold: number, deGap = false): ReportInput => {
+      const strings: Record<string, unknown> = {}
+      for (let i = 0; i < 20; i++) {
+        strings[`k${i}`] = {
+          extractionState: 'manual',
+          localizations: {
+            en: unit(`K${i}`),
+            de: unit(`D${i}`, deGap && i === 0 ? 'new' : 'translated'),
+            ...(i % 2 === 0 ? { ja: unit(`J${i}`) } : {}),
+          },
+        }
+      }
+      const resolved = parseConfig(yaml)
+      // lint.ts passes the configured list through; see ReportInput.required.
+      return {
+        ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }, { config: resolved, threshold }),
+        required: resolved.required,
+      }
+    }
+
+    it('speaks about the required languages, not every language', () => {
+      // Regression: "Every language meets the 90% threshold — the lowest is
+      // `ja` at 50%", a sentence that contradicts itself.
+      const input = gatedOnDe('required: [de]\nfailOn: [missing, empty]\nwarnOn: [new]', 90, true)
+      expect(input.passed).toBe(true)
+      expect(input.result.coverage['ja']?.percent).toBe(50)
+      const expected = 'Every required language meets the 90% threshold — the lowest is `de` at 95%.'
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).not.toContain('Every language')
+        expect(surface).toContain(expected)
+      }
+    })
+
+    it('does not call every language fully translated when only the required ones are', () => {
+      // Regression: "Every language is fully translated" above ja's warnings.
+      const input = gatedOnDe('required: [de]', 100)
+      expect(input.passed).toBe(true)
+      expect(input.nonBlocking.some((issue) => issue.language === 'ja')).toBe(true)
+      expect(renderComment(input)).toContain('Every required language is fully translated across 1 file.')
+      expect(renderSummary(input)).toContain('Every required language is fully translated.')
+      for (const surface of [renderComment(input), renderSummary(input)]) {
+        expect(surface).not.toContain('Every language')
+      }
+    })
+
+    it('says so when no required language has anything to translate', () => {
+      // en is the source: nothing is held to the threshold at all.
+      const input = gatedOnDe('required: [en]', 100)
+      expect(input.passed).toBe(true)
+      expect(renderComment(input)).toContain('No required language to check across 1 file.')
+      expect(renderSummary(input)).toContain('No required language to check.')
+    })
+
+    it('words a pass the same way on both surfaces without required', () => {
+      const input = thresholdScenario(50)
+      expect(input.passed).toBe(true)
+      const sentence = 'Every language meets the 50% threshold — the lowest is `fr` at 50%.'
+      expect(renderComment(input)).toContain(sentence)
+      expect(renderSummary(input)).toContain(sentence)
+      expect(renderSummary(cleanScenario())).toContain('Every language is fully translated.')
+    })
+  })
+
   describe('when the run fails on issues and on the threshold', () => {
     // `Count %lld` crashes in de; fr has 2 of 4 strings. Unless missing blocks,
     // the listed issue is not why fr fails, and fixing it alone fails again.

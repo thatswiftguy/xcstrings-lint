@@ -6,6 +6,7 @@ import {
   cutToFit,
   escapeText,
   newWarningCount,
+  passingCoverage,
   pluralise,
   renderBaseCaveats,
   renderCoverageTable,
@@ -153,8 +154,9 @@ function describeRun(input: ReportInput): string[] {
     : ''
 
   // As in the comment: nothing new blocking is not nothing new, and the
-  // attribution line below would say so two lines later. And with only source
-  // languages there is no coverage to be at or above anything.
+  // attribution line below would say so two lines later. A full-mode pass is
+  // worded by the same function as the comment's, so the two agree on what
+  // was held to the threshold.
   const fresh = newWarningCount(input)
   const headline =
     input.blocking.length === 0 && input.shortfalls.length === 0
@@ -162,9 +164,7 @@ function describeRun(input: ReportInput): string[] {
         ? fresh > 0
           ? `No new blocking issues; ${pluralise(fresh, 'new warning')}.`
           : 'No new localization issues.'
-        : Object.keys(input.result.coverage).length === 0
-          ? 'No target languages to check.'
-          : `Every language is at or above ${input.threshold}% coverage.`
+        : passingCoverage(input)
       : [
           input.blocking.length > 0 ? pluralise(input.blocking.length, 'blocking issue') : '',
           input.shortfalls.length > 0

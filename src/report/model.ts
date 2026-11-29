@@ -37,6 +37,12 @@ export interface ReportInput {
   baseCaveats?: string[] | undefined
   shortfalls: ThresholdShortfall[]
   threshold: number
+  /**
+   * The languages held to the threshold, as configured. Undefined holds every
+   * target language to it. The rest are assessed and reported, never gated,
+   * so a pass says nothing about them.
+   */
+  required?: string[] | undefined
   /** How many files the globs matched. */
   filesScanned: number
   /** Annotations the per-level cap discarded. */
@@ -226,6 +232,45 @@ export function renderBaseCaveats(input: ReportInput): string[] {
   if (!input.comparedToBase) return []
   return (input.baseCaveats ?? []).map(
     (caveat) => `> ⚠️ **Approximate comparison:** ${escapeText(caveat)}`,
+  )
+}
+
+/** Whether `language` is held to the threshold: every target is, unless `required` names some. */
+export function isGated(input: ReportInput, language: string): boolean {
+  return input.required === undefined || input.required.includes(language)
+}
+
+/**
+ * What a passing run can say about coverage, worded once so the comment and
+ * the summary cannot disagree. `where` goes after a claim about every string,
+ * e.g. " across 2 files".
+ *
+ * A pass is not the same as complete. With a threshold under 100, or with
+ * `missing` moved to warnOn, a run passes with strings still untranslated, and
+ * "fully translated" would be a claim the coverage table -- and the Warnings
+ * section -- contradicts. And with `required`, only those languages were held
+ * to anything: a language outside it can sit at 50% on a passing run, so the
+ * claim is about the required languages, never every language.
+ */
+export function passingCoverage(input: ReportInput, where = ''): string {
+  const measured = Object.values(input.result.coverage)
+  // Only source languages: nothing was measured, so "every language is fully
+  // translated" would be true of nothing and read as a result.
+  if (measured.length === 0) return `No target languages to check${where}.`
+  const gated = measured.filter((coverage) => isGated(input, coverage.language))
+  // Every required language is a source language, which a pass implies once
+  // something was measured: a required language no catalog has falls short.
+  if (gated.length === 0) return `No required language to check${where}.`
+
+  const subject = input.required === undefined ? 'Every language' : 'Every required language'
+  // Counts, not the rounded percentage, for the same reason the gate uses them.
+  const lowest = gated
+    .filter((coverage) => coverage.translated < coverage.translatable)
+    .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
+  if (!lowest) return `${subject} is fully translated${where}.`
+  return (
+    `${subject} meets the ${input.threshold}% threshold — ` +
+    `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
   )
 }
 

@@ -6,6 +6,7 @@ import {
   code,
   cutToFit,
   newWarningCount,
+  passingCoverage,
   percent,
   pluralise,
   renderBaseCaveats,
@@ -150,7 +151,7 @@ function headline(input: ReportInput): string {
         ? `No new blocking issues vs ${base} — ${pluralise(fresh, 'new warning')}.`
         : `No new localization issues vs ${base}.`
     }
-    return passingCoverage(input)
+    return passingCoverage(input, ` across ${pluralise(input.filesScanned, 'file')}`)
   }
 
   const keys = new Set(input.blocking.map((issue) => JSON.stringify([issue.catalog, issue.key]))).size
@@ -228,30 +229,6 @@ function residualShortfalls(input: ReportInput): ThresholdShortfall[] {
     // gate would still leave the language below it.
     return !meetsThreshold(shortfall.translated + fixable, shortfall.translatable, shortfall.threshold)
   })
-}
-
-/**
- * A pass is not the same as complete. With a threshold under 100, or with
- * `missing` moved to warnOn, a run passes with strings still untranslated, and
- * "fully translated" would be a claim the job summary's coverage table -- and
- * the comment's own Warnings section -- contradicts.
- */
-function passingCoverage(input: ReportInput): string {
-  const measured = Object.values(input.result.coverage)
-  // Only source languages: nothing was measured, so "every language is fully
-  // translated" would be true of nothing and read as a result.
-  if (measured.length === 0) {
-    return `No target languages to check across ${pluralise(input.filesScanned, 'file')}.`
-  }
-  // Counts, not the rounded percentage, for the same reason the gate uses them.
-  const lowest = measured
-    .filter((coverage) => coverage.translated < coverage.translatable)
-    .sort((a, b) => a.percent - b.percent || a.language.localeCompare(b.language))[0]
-  if (!lowest) return `Every language is fully translated across ${pluralise(input.filesScanned, 'file')}.`
-  return (
-    `Every language meets the ${input.threshold}% threshold — ` +
-    `the lowest is ${code(lowest.language)} at ${percent(lowest.percent)}.`
-  )
 }
 
 function footer(input: ReportInput): string {
