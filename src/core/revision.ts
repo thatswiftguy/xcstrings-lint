@@ -259,6 +259,12 @@ interface RevisionFile {
   target?: string
 }
 
+/** A symlink at a revision: the repository that has its blob, and the blob. */
+interface Link {
+  dir: string
+  object: string
+}
+
 interface TreeEntry {
   mode: string
   /** `blob`, or `commit` for a submodule. */
@@ -285,7 +291,10 @@ function indexRevision(
   cwd: string,
   options: GitRevisionOptions,
 ): Map<string, RevisionFile> {
-  const files = new Map<string, RevisionFile>()
+  // A symlink holds its place in the listing as undefined until every file,
+  // a submodule's included, is known: it may lead into one.
+  const files = new Map<string, RevisionFile | undefined>()
+  const links = new Map<string, Link>()
 
   const visit = (dir: string, commit: string, prefix: string, depth: number): void => {
     let tree: Map<string, TreeEntry>
@@ -314,19 +323,29 @@ function indexRevision(
         continue
       }
       if (entry.type !== 'blob') continue
-      if (entry.mode !== SYMLINK_MODE) {
+      if (entry.mode === SYMLINK_MODE) {
+        links.set(listed, { dir, object: entry.object })
+        files.set(listed, undefined)
+      } else {
         files.set(listed, { dir, revision: commit, path })
-        continue
-      }
-      const target = followLink(path, tree, dir)
-      if (target !== undefined) {
-        files.set(listed, { dir, revision: commit, path: target, target: prefix + target })
       }
     }
   }
 
   visit(cwd, revision, '', 0)
-  return files
+
+  const listing = new Map<string, RevisionFile>()
+  for (const [listed, file] of files) {
+    if (file !== undefined) {
+      listing.set(listed, file)
+      continue
+    }
+    const target = followLink(listed, files, links)
+    const real = target === undefined ? undefined : files.get(target)
+    // Read from wherever it leads, which may be another repository.
+    if (target !== undefined && real !== undefined) listing.set(listed, { ...real, target })
+  }
+  return listing
 }
 
 /**
@@ -397,21 +416,36 @@ function listTree(revision: string, cwd: string): Map<string, TreeEntry> {
 }
 
 /**
- * Where a symlink in a tree leads, when that is a regular file in the same
- * tree. The base is never checked out, so its links are followed through the
- * tree itself, under the rule the working tree uses on disk: a link that
- * leaves the repository, dangles, or names a directory is not a catalog. Its
- * blob is the target, as text -- which `git show` used to hand to the parser.
+ * Where a symlink at a revision leads, when that is a regular file in the
+ * listing. The base is never checked out, so its links are followed through
+ * the listing itself, under the rule the working tree uses on disk: a link
+ * that leaves the repository, dangles, or names a directory is not a catalog.
+ * Its blob is the target, as text -- which `git show` used to hand to the
+ * parser.
+ *
+ * Every component of the path is checked, as Node's realpath checks it on
+ * disk: `ls-tree` lists a symlinked directory as one blob and nothing under
+ * it, so a target that ran through one -- `../Link/Strings/L.xcstrings` --
+ * was no entry at all, and the catalog went missing from the base alone.
+ * Like realpath, each target is joined to its link's directory as text, `..`
+ * included, and the walk starts again from the top.
  */
-function followLink(path: string, tree: Map<string, TreeEntry>, cwd: string): string | undefined {
+function followLink(
+  path: string,
+  files: Map<string, RevisionFile | undefined>,
+  links: Map<string, Link>,
+): string | undefined {
   let current = path
-  for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
-    const entry = tree.get(current)
-    if (entry?.type !== 'blob') return undefined
-    if (entry.mode !== SYMLINK_MODE) return current
-    const target = git(['cat-file', 'blob', entry.object], cwd)
+  for (let hop = 0; hop <= MAX_LINK_HOPS; hop++) {
+    const parts = current.split('/')
+    const at = parts.findIndex((_, i) => links.has(parts.slice(0, i + 1).join('/')))
+    // No link left on the way: a file, or nothing a catalog can be.
+    if (at === -1) return files.get(current) === undefined ? undefined : current
+    const prefix = parts.slice(0, at + 1).join('/')
+    const link = links.get(prefix)
+    const target = link && git(['cat-file', 'blob', link.object], link.dir)
     if (!target || posix.isAbsolute(target)) return undefined
-    current = posix.normalize(posix.join(posix.dirname(current), target))
+    current = posix.normalize(posix.join(posix.dirname(prefix), target, ...parts.slice(at + 1)))
     if (current === '..' || current.startsWith('../')) return undefined
   }
   return undefined
