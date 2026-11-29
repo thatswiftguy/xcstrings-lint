@@ -6,7 +6,13 @@ import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { buildReport, type Mode } from '../src/lint.js'
 import { DEFAULT_MAX_PER_LEVEL, planAnnotations } from '../src/report/annotations.js'
-import { COMMENT_MARKER, isOurComment, renderComment, truncate } from '../src/report/comment.js'
+import {
+  COMMENT_MARKER,
+  MAX_COMMENT_LENGTH,
+  isOurComment,
+  renderComment,
+  truncate,
+} from '../src/report/comment.js'
 import { renderParseErrors, renderSummary } from '../src/report/summary.js'
 import {
   code,
@@ -136,6 +142,19 @@ function thresholdScenario(threshold = 100): ReportInput {
 
 const ZWJ = String.fromCodePoint(0x200d)
 const LINE_SEPARATOR = String.fromCodePoint(0x2028)
+
+/**
+ * What a body cut down to size must still be: no half of a surrogate pair, every
+ * `<details>` closed, and no table row cut off before its last pipe.
+ */
+function expectWellFormed(body: string): void {
+  expect(Buffer.from(body, 'utf8').toString('utf8')).toBe(body)
+  const lines = body.split('\n')
+  expect(lines.filter((l) => l === '</details>')).toHaveLength(
+    lines.filter((l) => l.startsWith('<details>')).length,
+  )
+  for (const line of lines.filter((l) => l.startsWith('|'))) expect(line.endsWith('|')).toBe(true)
+}
 
 /** The body with every code span removed: what GitHub would render as live Markdown. */
 function outsideCode(body: string): string {
@@ -842,6 +861,70 @@ describe('sticky comment', () => {
     expect(cut).toContain(COMMENT_MARKER)
     expect(cut).toContain('_Report truncated._')
     expect(isOurComment(cut)).toBe(true)
+    expectWellFormed(cut)
+  })
+
+  it('shows fewer rows rather than cutting off the sections at the end', () => {
+    // Regression: a body over the limit was sliced at a fixed offset, mid row
+    // and inside an open <details>, so the Warnings, the footer and the notice
+    // that anything was cut all vanished into the collapsed block.
+    const legal = (i: number) => `${'By continuing you accept the terms. '.repeat(17)}${i}`
+    const strings: Record<string, unknown> = {}
+    const states = ['missing', 'empty', 'new', 'needs_review'] as const
+    for (const [s, state] of states.entries()) {
+      for (let i = 0; i < 60; i++) {
+        const key = legal(s * 100 + i)
+        const fr =
+          state === 'missing' ? {} : { fr: unit(state === 'empty' ? '' : 'Texte', state === 'empty' ? 'translated' : state) }
+        strings[key] = { extractionState: 'manual', localizations: { en: unit(key), ...fr } }
+      }
+    }
+    const input = {
+      ...reportFor({ 'App/Localizable.xcstrings': rawCatalog(strings) }),
+      annotationsDropped: 170,
+    }
+    expect(input.blocking).toHaveLength(180)
+
+    const body = renderComment(input)
+    expect(body.length).toBeLessThanOrEqual(MAX_COMMENT_LENGTH)
+    expect(body).not.toContain('_Report truncated._')
+    expect(body).toContain('<b>Untranslated (new)</b> · 60</summary>')
+    expect(body).toContain('<b>Warnings</b> · 60 — not blocking</summary>')
+    expect(body).toContain('170 annotations not shown inline — see the job summary')
+    expect(body).toMatch(/_\+ \d+ more keys\._/)
+    expectWellFormed(body)
+  })
+
+  it('cuts on a line, closes what it cut into, and keeps the notice in view', () => {
+    const rows = Array.from({ length: 200 }, (_, i) => `| \`key_${i}\` | \`de\` |`)
+    const footer = `<sub>1 file checked · 300 annotations not shown inline — see the job summary · ${COMMENT_MARKER}</sub>`
+    const body = [
+      '### 🌍 xcstrings-lint — **failed**',
+      '',
+      '<details><summary><b>Missing translations</b> · 200</summary>',
+      '',
+      '| Key | Languages |',
+      '|---|---|',
+      ...rows,
+      '',
+      '</details>',
+      '',
+      footer,
+    ].join('\n')
+
+    const cut = truncate(body, 1000)
+    expect(cut.length).toBeLessThanOrEqual(1000)
+    expect(cut.endsWith(footer)).toBe(true)
+    expect(cut.indexOf('_Report truncated._')).toBeGreaterThan(cut.lastIndexOf('</details>'))
+    expectWellFormed(cut)
+  })
+
+  it('never splits an emoji when the cut falls inside one', () => {
+    const body = `head!\n${'😀'.repeat(300)}\n<sub>${COMMENT_MARKER}</sub>`
+    const cut = truncate(body, 300)
+    expect(cut.length).toBeLessThanOrEqual(300)
+    expect(isOurComment(cut)).toBe(true)
+    expectWellFormed(cut)
   })
 
   it('leaves a short body alone', () => {

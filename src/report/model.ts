@@ -124,6 +124,46 @@ export function pluralise(count: number, singular: string, plural = `${singular}
 }
 
 /**
+ * Cut Markdown this module rendered down to size, and keep it well formed.
+ *
+ * The last resort when re-rendering with fewer rows was not enough. A cut at an
+ * arbitrary offset lands mid table row, mid code span, or inside an open
+ * `<details>` -- which then swallows the notice saying anything was cut -- and
+ * can split an emoji in half. So the cut is on a line boundary (nothing we
+ * render spans lines: `code()` and `escapeText()` fold every line break), each
+ * `<details>` left open is closed after a blank line that ends any table, and
+ * `ending` -- the notice, and the comment's footer -- goes after all of it.
+ *
+ * `fits` measures in whatever unit the destination limits: characters for a
+ * comment, UTF-8 bytes for the job summary.
+ */
+export function cutToFit(body: string, ending: string, fits: (text: string) => boolean): string {
+  const lines = body.split('\n')
+  const assemble = (count: number): string => {
+    const kept = lines.slice(0, count)
+    // Only our own tags start a line; catalog text inside one is escaped.
+    let open = 0
+    for (const line of kept) {
+      if (line.startsWith('<details>')) open++
+      else if (line === '</details>') open = Math.max(0, open - 1)
+    }
+    const text = kept.join('\n').trimEnd()
+    return text === '' ? ending : `${text}${'\n\n</details>'.repeat(open)}\n\n${ending}`
+  }
+
+  // Most lines that fit. Closing tags make the length not quite monotonic in
+  // the line count, so this can stop a line short -- never a line over.
+  let low = 0
+  let high = lines.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (fits(assemble(mid))) low = mid
+    else high = mid - 1
+  }
+  return assemble(low)
+}
+
+/**
  * How the two partitions turn into the sections a reader sees.
  *
  * `blocking` and `preExisting` overlap freely -- an old problem still blocks in
@@ -510,11 +550,19 @@ function renderKeyTable(
     ...(showDetail ? [row.detail === '' ? '—' : escapeText(clip(row.detail))] : []),
   ])
 
-  const rendered = table(headers, body)
   const hidden = all.length - shown.length
-  return hidden > 0
-    ? `${rendered}\n\n_+ ${hidden} more ${showDetail ? 'rows' : 'keys'}._`
-    : rendered
+  const more = overflowLine(hidden, shown.length, showDetail ? 'row' : 'key')
+  if (shown.length === 0) return more
+  const rendered = table(headers, body)
+  return more ? `${rendered}\n\n${more}` : rendered
+}
+
+/** "+ 3 more keys", or, when a size budget left no room for any, "3 keys not listed". */
+function overflowLine(hidden: number, shown: number, noun: string): string {
+  if (hidden === 0) return ''
+  return shown === 0
+    ? `_${pluralise(hidden, noun)} not listed._`
+    : `_+ ${pluralise(hidden, `more ${noun}`)}._`
 }
 
 /** Structural issues carry a specific message, so they read better as a list. */
@@ -531,10 +579,9 @@ function renderMessageList(issues: Issue[], maxRows: number, options: RowOptions
   const lines = shown.map(
     (issue) => `- ${code(issue.key)}${where(issue)} — ${escapeText(issue.message)}${extra(issue)}`,
   )
-  if (issues.length > shown.length) {
-    lines.push('', `_+ ${issues.length - shown.length} more._`)
-  }
-  return lines.join('\n')
+  const more = overflowLine(issues.length - shown.length, shown.length, 'issue')
+  if (more) lines.push('', more)
+  return lines.join('\n').trimStart()
 }
 
 /** Longest detail worth quoting. Some quote a whole source string. */

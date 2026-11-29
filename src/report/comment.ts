@@ -4,6 +4,7 @@ import {
   blockingSplit,
   carriedIssues,
   code,
+  cutToFit,
   newWarningCount,
   percent,
   pluralise,
@@ -26,9 +27,26 @@ export const COMMENT_MARKER = '<!-- xcstrings-lint -->'
 /** GitHub rejects comment bodies over 65536 characters. Leave headroom. */
 export const MAX_COMMENT_LENGTH = 60000
 
-const MAX_DETAIL_ROWS = 40
-/** Context, not the finding -- show less of it. */
-const MAX_CONTEXT_ROWS = 20
+interface RowBudget {
+  /** Rows per section that blocks. */
+  detail: number
+  /** Context, not the finding -- show less of it. */
+  context: number
+}
+
+/**
+ * Rows per section, tried in order until the comment fits. Long keys -- SwiftUI
+ * makes a paragraph of legal text a key -- can push the full 40 past GitHub's
+ * limit. Fewer rows keeps every section, its count and the footer; cutting the
+ * body would lose whatever came last.
+ */
+const ROW_BUDGETS: readonly RowBudget[] = [
+  { detail: 40, context: 20 },
+  { detail: 20, context: 10 },
+  { detail: 10, context: 5 },
+  { detail: 3, context: 1 },
+  { detail: 0, context: 0 },
+]
 
 /**
  * Render the sticky comment.
@@ -39,6 +57,15 @@ const MAX_CONTEXT_ROWS = 20
  * detail matters, but not before they know whether it concerns them.
  */
 export function renderComment(input: ReportInput): string {
+  let body = ''
+  for (const rows of ROW_BUDGETS) {
+    body = renderWithin(input, rows)
+    if (body.length <= MAX_COMMENT_LENGTH) return body
+  }
+  return truncate(body)
+}
+
+function renderWithin(input: ReportInput, rows: RowBudget): string {
   const status = input.passed ? '**passed**' : '**failed**'
   const lines: string[] = [`### 🌍 xcstrings-lint — ${status}`, '', headline(input), '']
 
@@ -51,21 +78,21 @@ export function renderComment(input: ReportInput): string {
   const { introduced, carried } = blockingSplit(input)
   const note = carried.length > 0 ? 'new in this change' : undefined
   const showCatalog = showsCatalogs(input)
-  for (const section of renderKeySections(introduced, input.result.languages, MAX_DETAIL_ROWS, {
+  for (const section of renderKeySections(introduced, input.result.languages, rows.detail, {
     note,
     showCatalog,
   })) {
     lines.push(section, '')
   }
-  lines.push(...collapsedSection(input, carried, 'Already on the base branch', 'still blocking'))
+  lines.push(...collapsedSection(input, carried, 'Already on the base branch', 'still blocking', rows))
 
   // Everything that does not block gets a section of its own rather than a bare
   // count, and pre-existing problems are kept apart from warnings. A reviewer
   // who wants to know what else is off should not have to guess which of these
   // two very different things they are looking at.
   lines.push(
-    ...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change'),
-    ...collapsedSection(input, warningIssues(input), 'Warnings', warningsNote(input)),
+    ...collapsedSection(input, carriedIssues(input), 'Pre-existing issues', 'not introduced by this change', rows),
+    ...collapsedSection(input, warningIssues(input), 'Warnings', warningsNote(input), rows),
   )
 
   if (input.fixed.length > 0) {
@@ -73,7 +100,7 @@ export function renderComment(input: ReportInput): string {
   }
 
   lines.push(footer(input))
-  return truncate(lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd())
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()
 }
 
 function collapsedSection(
@@ -81,12 +108,13 @@ function collapsedSection(
   issues: ReportInput['issues'],
   label: string,
   note: string,
+  rows: RowBudget,
 ): string[] {
   if (issues.length === 0) return []
   return [
     `<details><summary><b>${label}</b> · ${issues.length} — ${note}</summary>`,
     '',
-    renderIssueBreakdown(issues, input.result.languages, MAX_CONTEXT_ROWS, {
+    renderIssueBreakdown(issues, input.result.languages, rows.context, {
       showCatalog: showsCatalogs(input),
     }),
     '',
@@ -201,14 +229,29 @@ function footer(input: ReportInput): string {
  * Trim an over-long body without losing the marker, which is what makes the
  * comment sticky -- a truncated body that dropped it would orphan the comment
  * and post a fresh one on every push.
+ *
+ * The footer is kept whole rather than rebuilt around the marker: it is the
+ * line that says how many annotations were dropped and where to find them,
+ * and a report big enough to be cut is exactly the one that needs it. The
+ * notice goes outside every `<details>`, or nobody would see it.
  */
 export function truncate(body: string, limit = MAX_COMMENT_LENGTH): string {
   if (body.length <= limit) return body
 
-  const notice = '\n\n_Report truncated._\n'
-  const marker = body.endsWith('</sub>') ? `\n<sub>${COMMENT_MARKER}</sub>` : `\n${COMMENT_MARKER}`
-  const room = limit - notice.length - marker.length
-  return `${body.slice(0, Math.max(0, room)).trimEnd()}${notice}${marker}`
+  const notice = '_Report truncated._ The full list is in the job summary.'
+  const bare = `<sub>${COMMENT_MARKER}</sub>`
+  const lastBreak = body.lastIndexOf('\n')
+  const lastLine = body.slice(lastBreak + 1)
+  const hasFooter = lastLine.startsWith('<sub>') && lastLine.includes(COMMENT_MARKER)
+  const head = hasFooter ? body.slice(0, Math.max(0, lastBreak)) : body
+  // A footer that would crowd out the report itself is not worth keeping.
+  const footer = hasFooter && lastLine.length <= limit / 4 ? lastLine : bare
+
+  const fits = (text: string) => text.length <= limit
+  const cut = cutToFit(head, `${notice}\n\n${footer}`, fits)
+  if (fits(cut)) return cut
+  // A limit too small for the notice: the marker is the one thing that must stay.
+  return fits(bare) ? bare : COMMENT_MARKER
 }
 
 export function isOurComment(body: string | undefined | null): boolean {
