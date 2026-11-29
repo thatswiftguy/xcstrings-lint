@@ -68787,11 +68787,16 @@ function resolve(config) {
  * such as `debug_menu/title` or "Yes/No" are common, so in a key pattern `*`
  * matches any run of characters, `/` included. Path mode let `debug_*` skip
  * `debug_flags` and keep reporting `debug_menu/title`.
+ *
+ * Line breaks included, too: a String Catalog key is often the English text
+ * itself, "Welcome!\nTap to start" among them. Bash mode compiles `*` to a
+ * `.`-based regex, and without the `s` flag `.` stops at a line terminator,
+ * so `Welcome*` left that key reported.
  */
 function createIgnoreMatchers(config) {
     const exactKeys = new Set(config.ignoreKeys);
     const keyMatcher = config.ignoreKeyPatterns.length > 0
-        ? picomatch_default()(config.ignoreKeyPatterns, { dot: true, bash: true })
+        ? picomatch_default()(config.ignoreKeyPatterns, { dot: true, bash: true, flags: 's' })
         : undefined;
     const fileMatcher = matchesOrUnder(config.ignoreFiles.map(normalizeGlob));
     return {
@@ -69193,15 +69198,70 @@ function detectBaseRef(source) {
         };
     }
     const before = commitId(source.pushBefore);
-    return before ? { commit: before } : undefined;
+    if (before)
+        return { commit: before };
+    // No base either way, but ratchet mode's error has to say why: told to run
+    // on `push`, a push that created its branch had nowhere to go.
+    return isZeroId(source.pushBefore) ? { createdByPush: true } : undefined;
 }
 function inputs_text(value) {
     return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
+/** The all-zeros id of a push that created its branch or tag. */
+function isZeroId(value) {
+    return /^0{4,64}$/.test(inputs_text(value) ?? '');
 }
 /** A commit id from the payload. All zeros means "none": a branch that did not exist before. */
 function commitId(value) {
     const id = inputs_text(value);
     return id && /^[0-9a-f]{4,64}$/i.test(id) && !/^0+$/.test(id) ? id : undefined;
+}
+
+;// CONCATENATED MODULE: ./src/action/log.ts
+/**
+ * Plain log lines the runner cannot mistake for workflow commands.
+ *
+ * `core.info` writes its message to stdout as it is, and the runner reads each
+ * line of a step's output -- split on CR and LF -- as a workflow command when
+ * it starts with `::` once leading whitespace is trimmed, or when it contains
+ * `##[` anywhere (the older syntax). Repository text reaches the log: a file
+ * path in a notice, a key in the job summary when there is no summary file to
+ * write. A file named `x\n::error::...` then posted a forged annotation, and
+ * `::stop-commands::` turned every real one after it into plain text.
+ * `core.warning`, `core.error` and `core.debug` escape CR and LF themselves and
+ * put the message after their own command, so only plain lines need this.
+ *
+ * The runner matches with .NET's culture-sensitive `StartsWith` and `IndexOf`,
+ * which skip characters that carry no weight -- a soft hyphen, a zero-width
+ * space -- so those count as nothing here as well. The fix is a visible
+ * backslash, which does carry weight: an escaped line still reads as what it
+ * says.
+ */
+/** What a culture-sensitive comparison may skip, plus whitespace the runner trims. */
+const WEIGHTLESS = String.raw `[\s\p{Cc}\p{Cf}\p{M}\p{Default_Ignorable_Code_Point}]`;
+/** A line whose first character that counts is a colon. Escaping on one colon errs safe. */
+const LEADING_COLON = new RegExp(String.raw `^${WEIGHTLESS}*:`, 'u');
+/** The `[` of every `##[`, however many weightless characters sit between. */
+const OLD_SYNTAX = new RegExp(String.raw `(?<=#${WEIGHTLESS}*#${WEIGHTLESS}*)\[`, 'gu');
+/**
+ * Everything the runner splits a line on, and the Unicode separators that
+ * would look like one to a reader. One notice is one line.
+ */
+const log_LINE_BREAKS = /\r\n|[\r\n\u0085\u2028\u2029]/g;
+/** `message` as one log line that cannot run as a workflow command. */
+function inertLine(message) {
+    return inert(message.replace(log_LINE_BREAKS, ' '));
+}
+/**
+ * Multi-line text, such as a job summary printed to the log instead, with every
+ * line made inert. The line breaks stay.
+ */
+function inertText(text) {
+    return text.split(/\r\n|\r|\n/).map(inert).join('\n');
+}
+function inert(line) {
+    const escaped = line.replace(OLD_SYNTAX, '\\[');
+    return LEADING_COLON.test(escaped) ? `\\${escaped}` : escaped;
 }
 
 ;// CONCATENATED MODULE: external "node:child_process"
@@ -69387,14 +69447,28 @@ function gitRevisionFiles(revision, cwd, options = {}) {
                 throw new CatalogParseError(path, `could not read this file at ${revision}: ${gitFailure(error)}`);
             }
             if (isLfsPointer(content)) {
-                options.onNotice?.(`${path} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
-                    'so there is nothing to compare it against: every issue in it is reported as new');
+                if (options.onLfsPointer)
+                    options.onLfsPointer(path);
+                else
+                    options.onNotice?.(lfsPointers([path], revision));
                 return undefined;
             }
             return content;
         },
         linkTarget: (path) => files().get(path)?.target,
     };
+}
+/** What to say about base files that are Git LFS pointers this clone cannot smudge. */
+function lfsPointers(paths, revision) {
+    if (paths.length === 1) {
+        return (`${paths[0]} is a Git LFS pointer at ${revision} and this clone cannot fetch its object, ` +
+            'so there is nothing to compare it against: every issue in it is reported as new');
+    }
+    const shown = paths.slice(0, 5).join(', ');
+    const more = paths.length > 5 ? `, and ${paths.length - 5} more` : '';
+    return (`${paths.length} catalog files are Git LFS pointers at ${revision} and this clone cannot ` +
+        `fetch their objects (${shown}${more}), so there is nothing to compare them against: every ` +
+        'issue in them is reported as new');
 }
 const SYMLINK_MODE = '120000';
 const MAX_LINK_HOPS = 8;
@@ -69410,7 +69484,10 @@ const MAX_SUBMODULE_DEPTH = 8;
  * listed at the commit the base records for it, recursively.
  */
 function indexRevision(revision, cwd, options) {
+    // A symlink holds its place in the listing as undefined until every file,
+    // a submodule's included, is known: it may lead into one.
     const files = new Map();
+    const links = new Map();
     const visit = (dir, commit, prefix, depth) => {
         let tree;
         try {
@@ -69418,12 +69495,12 @@ function indexRevision(revision, cwd, options) {
         }
         catch (error) {
             // Without a listing there is no base at all, which is the same as one
-            // that could not be resolved: a notice in full mode, fatal in ratchet.
+            // that could not be resolved: a warning in full mode, fatal in ratchet.
             // Inside a submodule, it is only that submodule that has no base.
             if (prefix === '') {
                 throw new BaseRefError(`could not list the files at ${revision}: ${gitFailure(error)}`);
             }
-            options.onNotice?.(`submodule ${prefix.slice(0, -1)}: could not list its files at ${abbreviate(commit)} ` +
+            warnAbout(options)(`submodule ${prefix.slice(0, -1)}: could not list its files at ${abbreviate(commit)} ` +
                 `(${gitFailure(error)}), so its catalogs are compared as if they were new`);
             return;
         }
@@ -69441,18 +69518,29 @@ function indexRevision(revision, cwd, options) {
             }
             if (entry.type !== 'blob')
                 continue;
-            if (entry.mode !== SYMLINK_MODE) {
-                files.set(listed, { dir, revision: commit, path });
-                continue;
+            if (entry.mode === SYMLINK_MODE) {
+                links.set(listed, { dir, object: entry.object });
+                files.set(listed, undefined);
             }
-            const target = followLink(path, tree, dir);
-            if (target !== undefined) {
-                files.set(listed, { dir, revision: commit, path: target, target: prefix + target });
+            else {
+                files.set(listed, { dir, revision: commit, path });
             }
         }
     };
     visit(cwd, revision, '', 0);
-    return files;
+    const listing = new Map();
+    for (const [listed, file] of files) {
+        if (file !== undefined) {
+            listing.set(listed, file);
+            continue;
+        }
+        const target = followLink(listed, files, links);
+        const real = target === undefined ? undefined : files.get(target);
+        // Read from wherever it leads, which may be another repository.
+        if (target !== undefined && real !== undefined)
+            listing.set(listed, { ...real, target });
+    }
+    return listing;
 }
 /**
  * The checkout of a submodule, when it can be read at the commit the base
@@ -69474,10 +69562,14 @@ function submoduleAt(dir, path, commit, listed, options) {
         fetchCommit(checkout, commit);
     if (hasCommit(checkout, commit))
         return checkout;
-    options.onNotice?.(`submodule ${listed}: commit ${abbreviate(commit)}, which the base records for it, is not in this ` +
+    warnAbout(options)(`submodule ${listed}: commit ${abbreviate(commit)}, which the base records for it, is not in this ` +
         'clone, so its catalogs are compared as if they were new. Fetch the submodule with its history ' +
         '(fetch-depth: 0) for an exact comparison.');
     return undefined;
+}
+/** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
+function warnAbout(options) {
+    return (message) => (options.onWarning ?? options.onNotice)?.(message);
 }
 function hasCommit(cwd, commit) {
     return git(['cat-file', '-e', `${commit}^{commit}`], cwd) !== undefined;
@@ -69514,24 +69606,34 @@ function listTree(revision, cwd) {
     return tree;
 }
 /**
- * Where a symlink in a tree leads, when that is a regular file in the same
- * tree. The base is never checked out, so its links are followed through the
- * tree itself, under the rule the working tree uses on disk: a link that
- * leaves the repository, dangles, or names a directory is not a catalog. Its
- * blob is the target, as text -- which `git show` used to hand to the parser.
+ * Where a symlink at a revision leads, when that is a regular file in the
+ * listing. The base is never checked out, so its links are followed through
+ * the listing itself, under the rule the working tree uses on disk: a link
+ * that leaves the repository, dangles, or names a directory is not a catalog.
+ * Its blob is the target, as text -- which `git show` used to hand to the
+ * parser.
+ *
+ * Every component of the path is checked, as Node's realpath checks it on
+ * disk: `ls-tree` lists a symlinked directory as one blob and nothing under
+ * it, so a target that ran through one -- `../Link/Strings/L.xcstrings` --
+ * was no entry at all, and the catalog went missing from the base alone.
+ * Like realpath, each target is joined to its link's directory as text, `..`
+ * included, and the walk starts again from the top.
  */
-function followLink(path, tree, cwd) {
+function followLink(path, files, links) {
     let current = path;
-    for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
-        const entry = tree.get(current);
-        if (entry?.type !== 'blob')
-            return undefined;
-        if (entry.mode !== SYMLINK_MODE)
-            return current;
-        const target = git(['cat-file', 'blob', entry.object], cwd);
+    for (let hop = 0; hop <= MAX_LINK_HOPS; hop++) {
+        const parts = current.split('/');
+        const at = parts.findIndex((_, i) => links.has(parts.slice(0, i + 1).join('/')));
+        // No link left on the way: a file, or nothing a catalog can be.
+        if (at === -1)
+            return files.get(current) === undefined ? undefined : current;
+        const prefix = parts.slice(0, at + 1).join('/');
+        const link = links.get(prefix);
+        const target = link && git(['cat-file', 'blob', link.object], link.dir);
         if (!target || external_node_path_namespaceObject.posix.isAbsolute(target))
             return undefined;
-        current = external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(external_node_path_namespaceObject.posix.dirname(current), target));
+        current = external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(external_node_path_namespaceObject.posix.dirname(prefix), target, ...parts.slice(at + 1)));
         if (current === '..' || current.startsWith('../'))
             return undefined;
     }
@@ -69681,7 +69783,7 @@ function resolveBranch(cwd, branch, allowFetch, onNotice, onWarning) {
     }
     let mergeBase = git(['merge-base', resolved, 'HEAD'], cwd);
     if (!mergeBase && shallow && allowFetch)
-        mergeBase = deepenToMergeBase(cwd, resolved, refspec);
+        mergeBase = deepenToMergeBase(cwd, resolved);
     if (mergeBase)
         return { revision: mergeBase };
     // Comparing against the tip is still far better than nothing, but it is not
@@ -69697,14 +69799,25 @@ function isShallow(cwd) {
 /**
  * Deepen a shallow clone a bounded step at a time until HEAD and the base
  * branch meet. Both sides: the merge base is as far back as the older fork.
+ *
+ * Each side is asked for by commit id, in a fetch of its own. A refspec for
+ * the base ref is no use: the ref is already up to date, so git leaves it out
+ * of the request and deepens only HEAD -- a base branch that had moved more
+ * than the first slice since the fork never reached it, and the run compared
+ * against its tip. Separate fetches, because one naming both commits was
+ * seen (git 2.54) to deepen the second by a single commit.
  */
-function deepenToMergeBase(cwd, base, refspec) {
+function deepenToMergeBase(cwd, base) {
     const head = git(['rev-parse', 'HEAD'], cwd);
-    if (!head)
+    const tip = git(['rev-parse', `${base}^{commit}`], cwd);
+    if (!head || !tip)
         return undefined;
     for (const step of DEEPEN_STEPS) {
-        const fetched = git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', head, refspec], cwd);
-        if (fetched === undefined)
+        const deepen = (commit) => git(['fetch', '--no-tags', '--quiet', `--deepen=${step}`, 'origin', commit], cwd) !== undefined;
+        // Both, even when the first fails: HEAD may be a commit only this clone
+        // has, and the base alone can still reach the fork.
+        const deepened = [deepen(head), deepen(tip)];
+        if (!deepened.includes(true))
             return undefined;
         const mergeBase = git(['merge-base', base, 'HEAD'], cwd);
         if (mergeBase)
@@ -69898,7 +70011,7 @@ function pluralRules(locale) {
  *
  *     %[argnum$][flags][width][.precision][length]conversion
  *     %%                  literal percent
- *     %<anything else>    printed as text, reads no argument (malformed)
+ *     %<anything else>    the % is dropped, reads no argument (malformed)
  *     %[argnum$]#@name@   String Catalog substitution reference
  *     %arg                the substituted argument, inside a substitution branch
  *
@@ -69913,8 +70026,11 @@ function pluralRules(locale) {
  * which shifts every sequential specifier after it. The tokeniser follows the
  * runtime, not the standard, because the runtime is what crashes.
  */
-const FLAGS = "-+ #0'";
-const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't', 'Z'];
+// Not glibc's `'` grouping flag or `Z` length: Foundation knows neither, and
+// prints `%'d` as `'d` and `%Zd` as `Zd`, reading no argument. Turkish writes
+// `%50'lik` in prose, which is that same `%'`.
+const FLAGS = '-+ #0';
+const LENGTH_MODIFIERS = ['hh', 'll', 'h', 'l', 'L', 'q', 'j', 'z', 't'];
 /**
  * Every conversion Foundation reads an argument for. Any other character after
  * a `%` is printed as text and reads nothing -- see `MalformedSpecifier`.
@@ -69957,7 +70073,6 @@ const WIDTHS = {
     z: 'size',
     t: 'size',
     j: 'intmax',
-    Z: 'size',
 };
 const isDigit = (c) => c !== undefined && c >= '0' && c <= '9';
 /**
@@ -69993,8 +70108,12 @@ function scanFormatSpecifiers(value, options = {}) {
         }
         const start = i;
         i++;
-        if (i >= value.length)
+        // A `%` the string ends in is dropped, as a `%)` would print `)`:
+        // "Akku bei %lld%" shows "Akku bei 42".
+        if (i >= value.length) {
+            malformed.push({ raw: '%', offset: start, position: implicit + 1 });
             break;
+        }
         // %% -- a literal percent, not an argument.
         if (value[i] === '%') {
             i++;
@@ -70027,11 +70146,13 @@ function scanFormatSpecifiers(value, options = {}) {
             if (close !== -1) {
                 const name = value.slice(i + 2, close);
                 i = close + 1;
+                // A position written out wins: xcstringstool keeps `%1$#@photos@`.
+                const at = position ?? declaredArgument(options.substitutions, name);
                 specifiers.push({
                     kind: 'substitution',
                     raw: value.slice(start, i),
-                    position: position ?? ++implicit,
-                    explicitPosition: position !== undefined,
+                    position: at ?? ++implicit,
+                    explicitPosition: at !== undefined,
                     offset: start,
                     substitutionName: name,
                 });
@@ -70098,12 +70219,16 @@ function scanFormatSpecifiers(value, options = {}) {
                 i += modifier.length;
             }
         }
-        if (conversion === undefined)
+        // The string ran out before a conversion -- `%lld%.`, `50 % ` -- and
+        // Foundation shows none of it.
+        if (conversion === undefined) {
+            malformed.push({ raw: value.slice(start), offset: start, position: position ?? implicit + 1 });
             break;
+        }
         const typeClass = TYPE_CLASSES[conversion];
         if (typeClass === undefined) {
-            // Printed as text, reading nothing -- not even for a `*` -- so the
-            // sequential count does not move.
+            // The `%` is dropped and the rest printed as text, reading nothing --
+            // not even for a `*` -- so the sequential count does not move.
             malformed.push({
                 raw: value.slice(start, i),
                 offset: start,
@@ -70114,7 +70239,18 @@ function scanFormatSpecifiers(value, options = {}) {
         // `Up to 50% off` scans as `% o`, an octal integer with the space flag.
         // Neither Swift nor Xcode ever writes that flag, so in a string nothing
         // formats it is prose: skip just the `%` and read on from there.
-        if (options.literalPercents && position === undefined && flags.includes(' ')) {
+        // `50%ige` scans as `%i` with a word after it, and the hyphenated
+        // `50%-ige` as `%-i`. A placeholder someone means has a length (`%lld`),
+        // a position, or no letter straight after. Only a Latin letter counts:
+        // Chinese, Japanese, Korean and Russian run a real placeholder straight
+        // into the next word (`%d个文件`, `%dшт.`), and their prose never needs
+        // this -- `%オ` is no conversion at all.
+        const raw = value.slice(start, i);
+        const suffix = options.wordSuffixes === true &&
+            (raw === `%${conversion}` || raw === `%-${conversion}`) &&
+            /[A-Za-z]/.test(conversion) &&
+            /\p{Script=Latin}/u.test(value[i] ?? '');
+        if (options.literalPercents && position === undefined && (flags.includes(' ') || suffix)) {
             i = start + 1;
             continue;
         }
@@ -70126,7 +70262,7 @@ function scanFormatSpecifiers(value, options = {}) {
         }));
         specifiers.push({
             kind: 'conversion',
-            raw: value.slice(start, i),
+            raw,
             position: position ?? ++implicit,
             explicitPosition: position !== undefined,
             offset: start,
@@ -70139,6 +70275,13 @@ function scanFormatSpecifiers(value, options = {}) {
         });
     }
     return { specifiers, malformed };
+}
+/** The argument a substitution's argNum names, when it names a usable one. */
+function declaredArgument(substitutions, name) {
+    if (!substitutions || !Object.hasOwn(substitutions, name))
+        return undefined;
+    const argNum = substitutions[name]?.argNum;
+    return argNum !== undefined && Number.isInteger(argNum) && argNum >= 1 ? argNum : undefined;
 }
 /** Every specifier in `value` that reads an argument. */
 function parseFormatSpecifiers(value, options = {}) {
@@ -70157,10 +70300,27 @@ function parseFormatSpecifiers(value, options = {}) {
  *
  * Known gap: with no space, `100%complete` and `50%off` still read as `%c`
  * and `%o`, because `%d` with no space before the next word is a real
- * specifier too.
+ * specifier too -- `%dh %dm`. A translation of a string this says is not
+ * formatted is read more leniently; see `ScanOptions.wordSuffixes`.
  */
 function isFormatString(value) {
     return value.includes('%%') || parseFormatSpecifiers(value, { literalPercents: true }).length > 0;
+}
+/**
+ * How to name the two sides of a type or width mismatch. When both are
+ * substitution or `%arg` references, their tokens say nothing about the
+ * types that differ: a retyped `%#@photos@` reads the same on both sides,
+ * and `%1$#@folders@` against a retyped `%#@folders@` (or a renamed
+ * `%#@ordner@`) points only at a difference that is legal. So each is named
+ * with its declared type -- "expected %#@photos@ (%lld) ..., found
+ * %#@photos@ (%@)". A plain conversion on either side already names a type.
+ */
+function spellings(reference, occurrence) {
+    if (reference.declared === undefined || occurrence.declared === undefined) {
+        return [reference.display, occurrence.display];
+    }
+    const typed = ({ display, declared }) => `${display} (%${declared})`;
+    return [typed(reference), typed(occurrence)];
 }
 /**
  * Resolve a substitution reference to the conversion it actually stands for, so
@@ -70179,6 +70339,7 @@ function format_specifiers_resolve(specifier, substitutions, argument) {
                     typeClass: parsed.typeClass ?? 'unknown',
                     width: parsed.width ?? 'default',
                     display: specifier.raw,
+                    declared,
                 };
             }
         }
@@ -70266,7 +70427,7 @@ function malformedIn(source, target) {
             severity: 'error',
             position: token.position,
             found: token.raw,
-            message: `found ${token.raw}, which is not a format specifier: it prints as text and reads no argument`,
+            message: `found ${token.raw}, which is not a format specifier: Foundation drops the % and reads no argument`,
         });
     }
     return out;
@@ -70282,12 +70443,46 @@ function compareFormatSpecifiers(source, target, options = {}) {
     // which the source decides: a translator's unescaped `% d` in a formatted
     // string reads an argument that was never passed.
     const formatted = options.formatted ?? isFormatString(source);
-    const scanOptions = { literalPercents: !formatted };
-    const sourceScan = scanFormatSpecifiers(source, scanOptions);
-    const targetScan = scanFormatSpecifiers(target, scanOptions);
     const { sourceSubstitutions, targetSubstitutions, sourceArgument, targetArgument } = options;
+    const prose = !formatted;
+    const sourceScan = scanFormatSpecifiers(source, {
+        literalPercents: prose,
+        wordSuffixes: prose,
+        substitutions: sourceSubstitutions,
+    });
+    const targetScan = scanFormatSpecifiers(target, {
+        literalPercents: prose,
+        wordSuffixes: prose,
+        substitutions: targetSubstitutions,
+    });
     const sourceMap = byPosition(sourceScan.specifiers, sourceSubstitutions, sourceArgument);
     const targetMap = byPosition(targetScan.specifiers, targetSubstitutions, targetArgument);
+    // The arguments each source substitution reads, by name.
+    const sourceReads = new Map();
+    for (const { kind, substitutionName: name, position } of sourceScan.specifiers) {
+        if (kind !== 'substitution' || name === undefined)
+            continue;
+        sourceReads.set(name, [...(sourceReads.get(name) ?? []), position]);
+    }
+    /**
+     * Whether a translation's `%#@name@` stands at an argument the source
+     * substitution it translates does not read. Two variables of one type
+     * swapped without positions pass the type check, and each shows the
+     * other's count -- "In 1 Ordner: 5 Dateien" for 1 file in 5 folders.
+     */
+    const readsAnother = (occurrence, position) => {
+        const name = occurrence.specifier.substitutionName;
+        if (occurrence.specifier.kind !== 'substitution' || name === undefined)
+            return false;
+        const from = options.substitutionSources?.get(name) ?? name;
+        const reads = sourceReads.get(from);
+        if (reads === undefined || reads.includes(position))
+            return false;
+        // Two argNums that differ are the rule's argNum check to report.
+        const argNum = targetSubstitutions?.[name]?.argNum;
+        const sourceArgNum = sourceSubstitutions?.[from]?.argNum;
+        return argNum === undefined || sourceArgNum === undefined || argNum === sourceArgNum;
+    };
     // Reported first because it explains the shifted positions that follow.
     const mismatches = formatted ? malformedIn(sourceScan, targetScan) : [];
     const positions = [...new Set([...sourceMap.keys(), ...targetMap.keys()])].sort((a, b) => a - b);
@@ -70314,35 +70509,55 @@ function compareFormatSpecifiers(source, target, options = {}) {
             });
             continue;
         }
-        const expectation = expectationFor(sourceMap.get(position) ?? []);
-        if (!expectation)
+        if (!expected || !found)
             continue;
-        const { reference, widthKnown } = expectation;
+        const expectation = expectationFor(sourceMap.get(position) ?? []);
+        const occurrences = targetMap.get(position) ?? [];
         // An unknown type in the translation is an unresolved substitution or
         // `%arg`; do not invent a mismatch we cannot stand behind.
-        const comparable = (targetMap.get(position) ?? []).filter((o) => o.typeClass !== 'unknown');
-        const wrongType = distinctByDisplay(comparable.filter((o) => o.typeClass !== reference.typeClass));
-        for (const occurrence of wrongType) {
+        const comparable = occurrences.filter((o) => o.typeClass !== 'unknown');
+        if (expectation) {
+            const { reference } = expectation;
+            const wrongType = distinctByDisplay(comparable.filter((o) => o.typeClass !== reference.typeClass));
+            for (const occurrence of wrongType) {
+                const [want, got] = spellings(reference, occurrence);
+                mismatches.push({
+                    kind: 'type',
+                    severity: 'error',
+                    position,
+                    expected: want,
+                    found: got,
+                    message: `expected ${want} at position ${position}, found ${got}`,
+                });
+            }
+            // A crash at this position outranks anything else at the same one.
+            if (wrongType.length > 0)
+                continue;
+        }
+        const swapped = distinctByDisplay(occurrences.filter((o) => readsAnother(o, position)));
+        for (const occurrence of swapped) {
             mismatches.push({
-                kind: 'type',
+                kind: 'substitution',
                 severity: 'error',
                 position,
-                expected: reference.display,
+                expected: expected.display,
                 found: occurrence.display,
-                message: `expected ${reference.display} at position ${position}, found ${occurrence.display}`,
+                message: `expected ${expected.display} at position ${position}, found ${occurrence.display}`,
             });
         }
-        // A crash at this position outranks a width change at the same one.
-        if (wrongType.length > 0 || !widthKnown)
+        // A count shown in the wrong place outranks a width change.
+        if (swapped.length > 0 || !expectation?.widthKnown)
             continue;
+        const { reference } = expectation;
         for (const occurrence of distinctByDisplay(comparable.filter((o) => o.width !== reference.width))) {
+            const [want, got] = spellings(reference, occurrence);
             mismatches.push({
                 kind: 'width',
                 severity: 'warn',
                 position,
-                expected: reference.display,
-                found: occurrence.display,
-                message: `expected ${reference.display} at position ${position}, found ${occurrence.display} (same type, different width)`,
+                expected: want,
+                found: got,
+                message: `expected ${want} at position ${position}, found ${got} (same type, different width)`,
             });
         }
     }
@@ -70442,7 +70657,7 @@ function assessCatalog(catalog, options) {
         entries.push({
             entry,
             source,
-            pairs: targets.map((language) => assessPair(entry, language, source)),
+            pairs: targets.map((language) => assessPair(entry, language, source, catalog.format)),
             ...(sourceEmpty ? { sourceEmpty } : {}),
         });
     }
@@ -70461,7 +70676,7 @@ function localizationLeaves(entry, language) {
 function substitutionLeaves(substitutions) {
     return Object.entries(substitutions ?? {}).flatMap(([substitution, node]) => collectLeaves(node).map((leaf) => ({ ...leaf, substitution })));
 }
-function assessPair(entry, language, source) {
+function assessPair(entry, language, source, format) {
     const localization = entry.localizations[language];
     if (!localization)
         return missingPair(language, entry.loc);
@@ -70474,16 +70689,34 @@ function assessPair(entry, language, source) {
     // The branches it does have are still read: with `missing` switched off,
     // one of them marked new is what there is to report.
     const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined);
-    const absent = [
-        ...absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language),
-        ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
-    ];
+    const counted = pluralThroughSubstitution(sourceRoot, localization, direct, substitutionSources);
+    const rootAbsent = counted
+        ? absentBranches(sourceRoot, counted.paths, counted.node, language).map((label) => `${counted.name} / ${label}`)
+        : absentBranches(sourceRoot, direct.map((leaf) => leaf.path), localization, language, localization.flatFallback === true);
     // A stringsdict entry with no NSStringLocalizedFormatKey has its plural
     // forms and nothing to put them in: Foundation throws when it is looked up.
-    const noFormat = direct.length === 0 && sourceRoot.length > 0;
+    // That is so whatever the source says, and in a table with no source file
+    // too, where an identifier key has no source string to compare with. With
+    // no leaves at all the pair is already missing, so an empty `direct` here
+    // means substitutions and nothing else.
+    const noFormat = direct.length === 0;
+    // The same one level down: a device or width branch with no format string
+    // of its own throws on that device. Its branches are then no more missing
+    // than the branch itself.
+    const hollow = noFormat || format === 'xcstrings' ? [] : hollowBranches(localization);
+    const inHollow = (label) => hollow.some((branch) => label === branch || label.startsWith(`${branch} / `));
+    // One set: a plural short of `other` is short of it whichever way it is read.
+    const absent = [
+        ...new Set([
+            ...rootAbsent,
+            ...absentSubstitutionBranches(source, localization, direct, substitutionSources, language),
+        ]),
+    ].filter((label) => !inHollow(label));
     const gaps = [
         ...(absent.length > 0 ? [`missing ${absent.join(', ')}`] : []),
         ...(noFormat ? ['no format string for its substitutions'] : []),
+        ...hollow.map((branch) => `${branch} has no format string`),
+        ...(format === 'xcstrings' ? variedFallbacks(localization) : []).map((branch) => `${branch} cannot vary further (xcstringstool refuses the catalog)`),
         ...undefinedSubstitutions(direct, localization.substitutions).map(({ name }) => `%#@${name}@ names no substitution`),
     ];
     if (gaps.length > 0) {
@@ -70523,12 +70756,53 @@ function assessPair(entry, language, source) {
     };
 }
 /**
+ * The `device.other` branches that vary further: by plural, or through a
+ * substitution. xcstringstool refuses the catalog ("Fallback value cannot be
+ * further varied"), whether or not the source varies by device; the plain
+ * string it takes there is what every unlisted device shows.
+ */
+function variedFallbacks(node) {
+    const varied = [];
+    for (const { path, group } of findVariationGroups(node, 'device')) {
+        const fallback = Object.hasOwn(group.branches, 'other') ? group.branches.other : undefined;
+        if (!fallback)
+            continue;
+        const substituted = fallback.unit !== undefined &&
+            parseFormatSpecifiers(fallback.unit.value).some((s) => s.kind === 'substitution');
+        if ((fallback.variations?.length ?? 0) > 0 || substituted) {
+            varied.push(leafPathLabel([...path, { kind: 'device', branch: 'other' }]));
+        }
+    }
+    return varied;
+}
+/**
+ * The device and width branches of a stringsdict entry with nothing in them,
+ * by label: one with no NSStringLocalizedFormatKey, whose plural forms the
+ * reader files apart because nothing shows them.
+ */
+function hollowBranches(node) {
+    const hollow = [];
+    for (const kind of ['device', 'width']) {
+        for (const { path, group } of findVariationGroups(node, kind)) {
+            for (const [branch, child] of Object.entries(group.branches)) {
+                if (child.unit || child.set || (child.variations?.length ?? 0) > 0)
+                    continue;
+                hollow.push(leafPathLabel([...path, { kind, branch }]));
+            }
+        }
+    }
+    return hollow;
+}
+/**
  * Pair each of a translation's substitutions with the source substitution it
  * translates.
  *
  * By name, which is what Xcode writes in every language. A stringsdict
  * variable is the translator's to name, though, and one renamed is still the
- * same argument: matched by where the two format strings reference them.
+ * same argument: matched by the argument each format string reads it at. In
+ * a catalog that is its argNum, not where it is written: xcstringstool
+ * compiles German `%#@fotos@ von %@` with argNum 2 to `%2$#@fotos@ von %@`,
+ * which translates an English `%@ has %#@photos@`.
  */
 function matchSubstitutions(source, targetRoot, substitutions) {
     const sources = source.substitutions ?? {};
@@ -70544,8 +70818,8 @@ function matchSubstitutions(source, targetRoot, substitutions) {
         return matched;
     const taken = new Set(matched.values());
     const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined);
-    const sourcePositions = [...referencedPositions(sourceRoot)].filter(([name]) => Object.hasOwn(sources, name) && !taken.has(name));
-    const targetPositions = referencedPositions(targetRoot);
+    const sourcePositions = [...referencedPositions(sourceRoot, source.substitutions)].filter(([name]) => Object.hasOwn(sources, name) && !taken.has(name));
+    const targetPositions = referencedPositions(targetRoot, substitutions);
     for (const name of renamed) {
         const position = targetPositions.get(name);
         const counterparts = sourcePositions.filter(([, at]) => at === position);
@@ -70557,11 +70831,15 @@ function matchSubstitutions(source, targetRoot, substitutions) {
     }
     return matched;
 }
-/** The argument each `%#@name@` in these strings stands at, by name; the first wins. */
-function referencedPositions(leaves) {
+/**
+ * The argument each `%#@name@` in these strings reads, by name; the first
+ * wins. Read as the format check reads them, so the two agree on which
+ * substitution translates which.
+ */
+function referencedPositions(leaves, substitutions) {
     const positions = new Map();
     for (const leaf of leaves) {
-        for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+        for (const specifier of parseFormatSpecifiers(leaf.unit.value, { substitutions })) {
             const name = specifier.substitutionName;
             if (specifier.kind === 'substitution' && name !== undefined && !positions.has(name)) {
                 positions.set(name, specifier.position);
@@ -70590,27 +70868,81 @@ function referencedPositions(leaves) {
  * complete. Width steps are left out of the comparison; every leaf under them
  * is still checked for its state and its specifiers.
  *
+ * A translation may also vary by device where the source does not: the
+ * runtime picks its device branch, then the plural form in it. A source
+ * branch with no device step is then wanted under each of the translation's
+ * device branches. Comparing whole paths made a complete German
+ * `device.iphone / plural.one` "missing plural.one". Such a group still
+ * needs `other`, which every device it does not list shows, unless it lists
+ * them all. Device branches the source does have are still matched exactly.
+ *
  * Two things hold whatever the language. A plural group needs `other`, which
  * Foundation falls back to and shows "(null)" without. And a language whose
  * only category is `other` may not vary by plural at all: its plain string
  * is its `other` form.
+ *
+ * `fallback`: a legacy table's `.strings` file has the key too, which is what
+ * a device the stringsdict's device rule does not list shows -- a plain
+ * `device.other`, and no plural.
  */
-function absentBranches(sourceLeaves, targetPaths, target, language) {
+function absentBranches(sourceLeaves, targetPaths, target, language, fallback = false) {
     const { categories, known } = requiredPluralCategories(language);
     const uses = (category) => category === 'other' || !known || categories.includes(category);
     const onlyOther = known && categories.length === 1;
-    const present = new Set(targetPaths.map(shapeLabel));
-    const has = (path) => present.has(shapeLabel(path)) ||
+    const has = (present, path) => present.has(shapeLabel(path)) ||
         (onlyOther &&
             present.has(shapeLabel(path.filter((s) => s.kind !== 'plural' || s.branch !== 'other'))));
+    const present = new Set(targetPaths.map(shapeLabel));
+    // The target's shapes under each of its device branches, by those branches'
+    // label; '' when it does not vary by device.
+    const byDevice = new Map();
+    for (const path of targetPaths) {
+        const device = leafPathLabel(path.filter((step) => step.kind === 'device'));
+        const shapes = byDevice.get(device) ?? new Set();
+        shapes.add(shapeLabel(path.filter((step) => step.kind !== 'device')));
+        byDevice.set(device, shapes);
+    }
+    if (byDevice.size === 0)
+        byDevice.set('', new Set());
+    const wanted = sourceLeaves
+        .map(({ path }) => path)
+        .filter((path) => shapeLabel(path) !== '')
+        .filter((path) => !path.some((step) => step.kind === 'plural' && !uses(step.branch)));
+    const onDevice = (path) => path.some((step) => step.kind === 'device');
     const absent = new Set();
-    for (const { path } of sourceLeaves) {
-        if (shapeLabel(path) === '')
+    for (const path of wanted) {
+        if (!onDevice(path) || has(present, path))
             continue;
-        if (path.some((step) => step.kind === 'plural' && !uses(step.branch)))
-            continue;
-        if (!has(path))
-            absent.add(shapeLabel(path));
+        const label = shapeLabel(path);
+        if (!(fallback && label === 'device.other'))
+            absent.add(label);
+    }
+    // A device group the translation adds to a source that has none: a device
+    // it does not list shows its `other` branch, and with none Foundation
+    // finds no string at all -- the app shows the key -- unless the group
+    // lists every device. With no source to go by, which devices the app runs
+    // on is anyone's guess, so a group without `other` is left alone.
+    const added = sourceLeaves.length > 0 && !sourceLeaves.some((leaf) => onDevice(leaf.path));
+    if (added) {
+        for (const group of target?.variations ?? []) {
+            if (group.kind !== 'device' || Object.hasOwn(group.branches, 'other'))
+                continue;
+            if (DEVICE_CLASSES.every((device) => Object.hasOwn(group.branches, device)))
+                continue;
+            const shapes = [...new Set(wanted.map(shapeLabel))];
+            if (shapes.length === 0 && !fallback)
+                absent.add('device.other');
+            for (const shape of shapes)
+                absent.add(`device.other / ${shape}`);
+        }
+    }
+    for (const [device, shapes] of byDevice) {
+        for (const path of wanted) {
+            if (onDevice(path) || has(shapes, path))
+                continue;
+            const label = shapeLabel(path);
+            absent.add(device === '' ? label : `${device} / ${label}`);
+        }
     }
     for (const found of findVariationGroups(target, 'plural')) {
         if ('other' in found.group.branches)
@@ -70619,6 +70951,8 @@ function absentBranches(sourceLeaves, targetPaths, target, language) {
     }
     return [...absent];
 }
+/** Every device class a String Catalog or stringsdict device rule can name. */
+const DEVICE_CLASSES = ['iphone', 'ipod', 'ipad', 'mac', 'appletv', 'applewatch', 'applevision'];
 /**
  * The branches a translation's substitutions lack, by label.
  *
@@ -70629,28 +70963,113 @@ function absentBranches(sourceLeaves, targetPaths, target, language) {
  * warning -- with no warning at all in a language we have no plural data for.
  *
  * A translation whose format string does not use the substitution at all said
- * it another way; that is a plain string, as far as this goes.
+ * it another way; that is a plain string, as far as this goes -- unless it
+ * varies by plural itself where the substitution is the only number the
+ * source reads. Then its own plural is the substitution's, and its own
+ * branches are held to the substitution's: German `variations.plural` for an
+ * English `%#@files@` compiles and prints "1 Datei" and "5 Dateien", and was
+ * "missing files / plural.one, files / plural.other".
+ *
+ * A substitution the translation uses and the source does not -- under a
+ * plain source string, or in a table with no source file -- has no source
+ * branches to be held to, but its plural still needs `other`, as one on the
+ * localization does.
  */
 function absentSubstitutionBranches(source, localization, direct, substitutionSources, language) {
     const translating = new Map();
     for (const [target, from] of substitutionSources)
         translating.set(from, target);
-    const referenced = new Set(referencedSubstitutions(direct, localization.substitutions).map(({ name }) => name));
+    const references = reachedSubstitutions(direct, localization.substitutions);
+    const referenced = new Set(references.map(({ name }) => name));
     const absent = [];
+    const checked = new Set();
     const sourceRoot = source.leaves.filter((leaf) => leaf.substitution === undefined);
-    for (const { name: from } of referencedSubstitutions(sourceRoot, source.substitutions)) {
+    const atRoot = new Set(referencedSubstitutions(sourceRoot, source.substitutions).map(({ name }) => name));
+    for (const { name: from } of reachedSubstitutions(sourceRoot, source.substitutions)) {
         const name = translating.get(from);
+        // One the source shows only inside another's branches is held to the
+        // translation's of the same name. A translation without one may say
+        // that count another way, which the format check reads; one that names
+        // it with nothing behind it is reported as that.
+        if (name === undefined && !atRoot.has(from))
+            continue;
         // Referenced but not defined: reported as such, not branch by branch.
         if (name === undefined && referenced.has(from))
             continue;
+        if (name !== undefined)
+            checked.add(name);
+        const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from);
+        if (name === undefined && soleCount(sourceRoot) === from && variesByPlural(direct)) {
+            const paths = direct.map((leaf) => leaf.path);
+            absent.push(...absentBranches(sourceLeaves, paths, localization, language));
+            continue;
+        }
         const node = name === undefined ? undefined : localization.substitutions?.[name];
         const paths = node ? collectLeaves(node).map((leaf) => leaf.path) : [[]];
-        const sourceLeaves = source.leaves.filter((leaf) => leaf.substitution === from);
         for (const label of absentBranches(sourceLeaves, paths, node, language)) {
             absent.push(`${name ?? from} / ${label}`);
         }
     }
+    // Only the ones a format string reaches: a substitution nothing references
+    // is never shown, so its forms cannot be missing from anything. One named
+    // only in another's branches is shown all the same, and without `other`
+    // "5 Dateien in (null)".
+    for (const { name, defined } of references) {
+        if (!defined || checked.has(name))
+            continue;
+        const node = localization.substitutions?.[name];
+        for (const label of absentBranches([], [], node, language))
+            absent.push(`${name} / ${label}`);
+    }
     return absent;
+}
+/**
+ * The substitution a translation says a source plural through: German
+ * `%#@files@` with `one` and `other` for an English `variations.plural`. It
+ * is held to the source's plural branches in place of its own format string,
+ * which was "missing plural.one, plural.other" -- though it compiles and
+ * prints "1 Datei" and "5 Dateien". The mirror image of the translation
+ * that varies by plural where the source uses a substitution.
+ */
+function pluralThroughSubstitution(sourceRoot, localization, direct, substitutionSources) {
+    if (!variesByPlural(sourceRoot))
+        return undefined;
+    const name = soleCount(direct);
+    // One the source has too is checked against the source's own.
+    if (name === undefined || substitutionSources.has(name))
+        return undefined;
+    const table = localization.substitutions ?? {};
+    const node = Object.hasOwn(table, name) ? table[name] : undefined;
+    const paths = collectLeaves(node).map((leaf) => leaf.path);
+    // With nothing in it, it names no substitution, and is reported as that.
+    return node && paths.length > 0 ? { name, node, paths } : undefined;
+}
+/**
+ * The substitution a string is a plural through, when it is the only number
+ * the string reads: `%#@files@`, `Found %#@files@` or
+ * `%1$@ uploaded %2$#@photos@`, never `%1$lld of %2$#@files@`. A plural on a
+ * localization varies by the one number its string reads -- xcstringstool
+ * infers it, and with two numbers refuses to guess -- so for these the
+ * substitution and a plural on the localization say the same thing.
+ */
+function soleCount(root) {
+    const [only, ...rest] = root;
+    if (!only || rest.length > 0 || only.path.length > 0)
+        return undefined;
+    let name;
+    for (const specifier of parseFormatSpecifiers(only.unit.value)) {
+        if (specifier.kind === 'substitution' && name === undefined) {
+            name = specifier.substitutionName;
+            continue;
+        }
+        const text = specifier.typeClass === 'object' || specifier.typeClass === 'string';
+        if (specifier.kind !== 'conversion' || !text || specifier.consumesExtraArgs)
+            return undefined;
+    }
+    return name;
+}
+function variesByPlural(leaves) {
+    return leaves.some((leaf) => leaf.path.some((step) => step.kind === 'plural'));
 }
 /**
  * Every substitution these strings reference, as the name it is filed under:
@@ -70687,12 +71106,40 @@ function referencedSubstitutions(leaves, substitutions) {
     return [...seen.values()];
 }
 /**
- * `%#@name@` references with nothing behind them. Foundation shows the token
- * as typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
+ * Every substitution these strings reach: each one they reference, and each
+ * one referenced in the branches of one reached -- `%arg files in
+ * %#@folders@` reaches `folders`. A reference in a branch is looked up where
+ * the substitution itself was: a stringsdict device branch files both of its
+ * plurals under its own label.
+ */
+function reachedSubstitutions(leaves, substitutions) {
+    const table = substitutions ?? {};
+    const reached = new Map();
+    const queue = referencedSubstitutions(leaves, substitutions);
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        if (reached.has(next.name))
+            continue;
+        reached.set(next.name, next);
+        const node = Object.hasOwn(table, next.name) ? table[next.name] : undefined;
+        // Under the device or width branch the substitution is in, named for it.
+        const at = next.leaf.path;
+        const branches = collectLeaves(node).map((leaf) => ({
+            ...leaf,
+            path: at,
+            substitution: next.reference,
+        }));
+        queue.push(...referencedSubstitutions(branches, substitutions));
+    }
+    return [...reached.values()];
+}
+/**
+ * `%#@name@` references with nothing behind them, in a format string or in
+ * the branches of a substitution it reaches. Foundation shows the token as
+ * typed -- `%#@files@` -- and xcstringstool refuses the catalog; a
  * stringsdict variable whose branches it cannot read is the same.
  */
 function undefinedSubstitutions(direct, substitutions) {
-    return referencedSubstitutions(direct, substitutions).filter(({ defined }) => !defined);
+    return reachedSubstitutions(direct, substitutions).filter(({ defined }) => !defined);
 }
 /** A leaf's label with its width steps left out, which every language sets for itself. */
 function shapeLabel(path) {
@@ -70947,9 +71394,10 @@ function decodeTextFile(buffer) {
  *
  * The grammar is CoreFoundation's old-style plist, because that is what loads
  * the table at runtime: both comment styles, single- or double-quoted strings,
- * bare words, the shorthand `"key";` form that means key-equals-value, and CF's
- * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`). Reading
- * any of them differently would lint a value the device never shows.
+ * bare words, the shorthand `"key";` form that means key-equals-value, CF's
+ * escapes (octal, `\U` with one to four hex digits, `\a\b\f\n\r\t\v`), and the
+ * whole table optionally wrapped in `{ ... }`. Reading any of them differently
+ * would lint a value the device never shows.
  *
  * @throws CatalogParseError, and nothing else, for a file it cannot read
  */
@@ -71036,10 +71484,29 @@ function readStringsTable(filePath, buffer) {
         return text.slice(start, i);
     };
     const readToken = () => (text[i] === '"' || text[i] === "'" ? readQuoted() : readBare());
+    // CF also loads the table written as an old-style dictionary, wrapped in
+    // `{ ... }` -- what NSDictionary's description and OpenStep tools write.
+    // The entries inside follow the same rules, the `;` after the last one
+    // included, and only comments may follow the `}`: CF rejects anything else.
+    skipTrivia();
+    /** Where the opening `{` is, when the table has one. */
+    let openBrace;
+    if (text[i] === '{')
+        openBrace = i++;
     for (;;) {
         skipTrivia();
-        if (i >= text.length)
+        if (openBrace !== undefined && text[i] === '}') {
+            i++;
+            skipTrivia();
+            if (i < text.length)
+                fail(i, 'unexpected text after the closing "}"');
             break;
+        }
+        if (i >= text.length) {
+            if (openBrace !== undefined)
+                fail(openBrace, 'the "{" that opens the table is never closed');
+            break;
+        }
         const keyOffset = i;
         const key = readToken();
         let valueEnd = i;
@@ -71301,12 +71768,26 @@ function readRuleDict(dict, loc, path, substitutions) {
         ]);
     }
     const [only] = plurals;
-    if (path.length > 0 && plurals.length === 1 && only) {
+    if (path.length > 0 && plurals.length === 1 && only && node.unit !== undefined) {
         // Inside a device or width branch, the one plural is how that branch
         // varies -- `device.iphone / plural.one`, exactly as a String Catalog
         // writes it -- so each device's forms are checked against the same
-        // device's source forms.
-        groups.push(...(only[1].variations ?? []));
+        // device's source forms. Not in a branch with no format string: its
+        // plural is shown nowhere, and folded in it made the branch look
+        // translated (Foundation throws looking the key up on that device).
+        // Filed apart, it leaves the branch empty, which is reported as such.
+        const [name, plural] = only;
+        groups.push(...(plural.variations ?? []));
+        // Its value type has nowhere to go on the branch, and Foundation shows
+        // "(null)" without one. So an untyped one keeps an entry, with the type
+        // and no branches, for the format check to find it by.
+        if (plural.formatSpecifier === undefined || plural.formatSpecifier.trim() === '') {
+            const { loc: at, formatSpecifier } = plural;
+            substitutions[`${name} (${leafPathLabel(path)})`] = {
+                loc: at,
+                ...(formatSpecifier === undefined ? {} : { formatSpecifier }),
+            };
+        }
     }
     else {
         for (const [name, substitution] of plurals) {
@@ -71322,13 +71803,16 @@ function readRuleDict(dict, loc, path, substitutions) {
 }
 function parsePlist(text, at, fail) {
     let i = 0;
-    // Once a search for `]` has come back empty, every later one would too.
-    // Remembering that keeps a file of many `<![` declarations linear instead of
-    // rescanning to the end of the file for each one.
-    let noCloseBracketFrom = Infinity;
+    // Set once `<plist>` is read: between its elements CF takes comments and
+    // processing instructions, but no declaration.
+    let inPlist = false;
+    // Only XML's four whitespace characters separate elements. CF rejects a
+    // no-break space (Option-Space), form feed, vertical tab or U+2028 there
+    // ("unexpected character ... while looking for open tag"), and the whole
+    // table then fails to load.
     const skipTrivia = () => {
         for (;;) {
-            while (i < text.length && /\s/.test(text[i]))
+            while (i < text.length && XML_SPACE.has(text[i]))
                 i++;
             if (text.startsWith('<!--', i)) {
                 const end = text.indexOf('-->', i + 4);
@@ -71341,40 +71825,32 @@ function parsePlist(text, at, fail) {
                 continue;
             }
             if (text.startsWith('<!', i)) {
-                // DOCTYPE, possibly with an internal subset in brackets. The `[` only
-                // counts inside this declaration, so look for it no further than its
-                // `>` -- an unbounded search runs to the end of the file every time.
+                // The one declaration CF takes is a `<!DOCTYPE ...>` before
+                // `<plist>`, and not one with an internal subset in brackets.
+                // `<![CDATA[`, `<!ELEMENT`, or any of them inside `<plist>`, makes
+                // it reject the file.
                 const close = text.indexOf('>', i);
-                const end = close === -1 ? text.length : close;
-                let bracket = -1;
-                for (let j = i + 2; j < end; j++) {
-                    if (text[j] === '[') {
-                        bracket = j;
-                        break;
-                    }
+                const declaration = text.slice(i, close === -1 ? text.length : close);
+                if (inPlist)
+                    fail(i, 'unexpected "<!" declaration inside <plist>');
+                if (!declaration.startsWith('<!DOCTYPE') || close === -1) {
+                    fail(i, 'unexpected "<!" declaration before <plist>');
                 }
-                if (bracket !== -1 && close !== -1) {
-                    let endSubset = -1;
-                    if (bracket < noCloseBracketFrom) {
-                        endSubset = text.indexOf(']', bracket);
-                        if (endSubset === -1)
-                            noCloseBracketFrom = bracket;
-                    }
-                    const after = text.indexOf('>', endSubset === -1 ? bracket : endSubset);
-                    i = after === -1 ? text.length : after + 1;
-                }
-                else {
-                    i = close === -1 ? text.length : close + 1;
-                }
+                if (declaration.includes('['))
+                    fail(i, 'a <!DOCTYPE> with an internal subset');
+                i = close + 1;
                 continue;
             }
             return;
         }
     };
-    const readTag = () => {
+    /** The next tag, or undefined at the end of the file. */
+    const readTag = (expected = 'a tag') => {
         skipTrivia();
-        if (i >= text.length || text[i] !== '<')
+        if (i >= text.length)
             return undefined;
+        if (text[i] !== '<')
+            fail(i, `unexpected ${describeCharacter(text, i)}, expected ${expected}`);
         const offset = i;
         const end = text.indexOf('>', i);
         if (end === -1)
@@ -71382,6 +71858,11 @@ function parsePlist(text, at, fail) {
         const inner = text.slice(i + 1, end).trim();
         i = end + 1;
         const closing = inner.startsWith('/');
+        // CF takes nothing in a close tag but the name and trailing whitespace:
+        // `</dict x>` and `</ dict>` make it reject the whole file.
+        if (closing && !CLOSE_TAG_BODY.test(text.slice(offset + 1, end))) {
+            fail(offset, `malformed close tag ${text.slice(offset, end + 1)}`);
+        }
         const selfClosing = inner.endsWith('/');
         const name = inner.replace(/^\//, '').replace(/\/$/, '').trim().split(/\s/)[0] ?? '';
         return { name, selfClosing, closing, offset };
@@ -71389,31 +71870,55 @@ function parsePlist(text, at, fail) {
     // Character data up to `</name>`. A CDATA section is copied verbatim -- no
     // entity decoding, and a `</string>` inside it does not end the value --
     // because that is how CF reads it: `<![CDATA[]]>` is "", not the markup.
+    //
+    // Any other `<` makes CF reject the whole file: a literal one, a comment,
+    // a processing instruction, a nested element, or a close tag that is not
+    // exactly this one (`</strings>`, `</string x>`). Keeping it as text read a
+    // table the app cannot load as fully translated.
     const readTextUntilClose = (name, offset) => {
         let out = '';
         for (;;) {
-            const close = text.indexOf(`</${name}`, i);
-            if (close === -1)
+            const lt = text.indexOf('<', i);
+            if (lt === -1)
                 return fail(offset, `unterminated <${name}>`);
-            // Only up to the close tag, so each value is scanned once.
-            const cdata = text.slice(i, close).indexOf('<![CDATA[');
-            if (cdata === -1) {
-                out += decodeXmlEntities(text.slice(i, close), i, fail);
-                const end = text.indexOf('>', close);
-                i = end === -1 ? text.length : end + 1;
-                return out;
+            out += decodeXmlEntities(text.slice(i, lt), i, fail);
+            if (text.startsWith('<![CDATA[', lt)) {
+                const end = text.indexOf(']]>', lt);
+                if (end === -1)
+                    return fail(lt, 'unterminated CDATA section');
+                out += text.slice(lt + '<![CDATA['.length, end);
+                i = end + ']]>'.length;
+                continue;
             }
-            const start = i + cdata;
-            const end = text.indexOf(']]>', start);
-            if (end === -1)
-                return fail(start, 'unterminated CDATA section');
-            out += decodeXmlEntities(text.slice(i, start), i, fail);
-            out += text.slice(start + '<![CDATA['.length, end);
-            i = end + ']]>'.length;
+            const close = closeTagAt(lt, name);
+            if (close === undefined) {
+                return fail(lt, `unexpected "<" inside <${name}> (write &lt; for a literal "<")`);
+            }
+            i = close;
+            return out;
         }
+    };
+    // Where `</name>` at `lt` ends, whitespace before the `>` allowed, or
+    // undefined if something else is there.
+    const closeTagAt = (lt, name) => {
+        const head = `</${name}`;
+        if (!text.startsWith(head, lt))
+            return undefined;
+        let j = lt + head.length;
+        while (j < text.length && XML_SPACE.has(text[j]))
+            j++;
+        return text[j] === '>' ? j + 1 : undefined;
     };
     const parseValue = (tag) => {
         const loc = at(tag.offset);
+        // Where a value belongs, a close tag means the value is missing:
+        // `<array></dict>` would otherwise read on as a dictionary.
+        if (tag.closing)
+            fail(tag.offset, `unexpected </${tag.name}> where a value belongs`);
+        // CF rejects the whole file at a tag it does not know ("unknown tag
+        // strng"), so a misspelled `<strng>` loses every string in the table.
+        if (!PLIST_TAGS.has(tag.name))
+            fail(tag.offset, `unknown tag <${tag.name}>`);
         if (tag.selfClosing) {
             // The empty value, not an unknown one: plutil and Xcode write an empty
             // dictionary as `<dict/>`, and CF reads `<string/>` as "". Anything else
@@ -71439,13 +71944,14 @@ function parsePlist(text, at, fail) {
                         fail(tag.offset, 'unterminated <dict>');
                     if (next.closing && next.name === 'dict')
                         break;
-                    if (next.name !== 'key')
-                        fail(next.offset, `expected <key>, found <${next.name}>`);
+                    if (next.closing || next.name !== 'key') {
+                        fail(next.offset, `expected <key>, found <${next.closing ? '/' : ''}${next.name}>`);
+                    }
                     // `<key/>` is the empty key. Reading on to the next `</key>` would
                     // swallow the entry after it.
                     const key = next.selfClosing ? '' : readTextUntilClose('key', next.offset);
                     const valueTag = readTag();
-                    if (!valueTag)
+                    if (!valueTag || valueTag.closing)
                         fail(next.offset, `<key>${key}</key> has no value`);
                     entries.push({ key, loc: at(next.offset), value: parseValue(valueTag) });
                 }
@@ -71470,16 +71976,64 @@ function parsePlist(text, at, fail) {
                 return { type: 'other', loc };
         }
     };
-    let tag = readTag();
-    while (tag && tag.name !== 'plist')
-        tag = readTag();
+    const tag = readTag('<plist>');
     if (!tag)
         return undefined;
+    // CF knows no element but a plist's own: `<foo/>` before `<plist>` is an
+    // "unknown tag".
+    if (tag.closing || tag.name !== 'plist') {
+        fail(tag.offset, `expected <plist>, found <${tag.closing ? '/' : ''}${tag.name}>`);
+    }
+    inPlist = true;
     const inner = readTag();
-    if (!inner)
+    if (!inner || (inner.closing && inner.name === 'plist'))
         return undefined;
-    return parseValue(inner);
+    const root = parseValue(inner);
+    // CF rejects the file unless the one value is followed by `</plist>`, with
+    // only comments and whitespace between: a missing close tag ("unexpected
+    // EOF"), stray text, or a second value ("plist can only include one
+    // object"). It stops reading at `</plist>`, so whatever follows is ignored.
+    const close = readTag('</plist>');
+    if (!close) {
+        fail(i, 'expected </plist> before the end of the file');
+    }
+    else if (!close.closing) {
+        fail(close.offset, `a <plist> holds one value, so expected </plist>, found a second <${close.name}>`);
+    }
+    else if (close.name !== 'plist') {
+        fail(close.offset, `expected </plist>, found </${close.name}>`);
+    }
+    return root;
 }
+/** Every element CF reads in a property list; it rejects a file with any other. */
+const PLIST_TAGS = new Set([
+    'plist',
+    'dict',
+    'key',
+    'array',
+    'string',
+    'integer',
+    'real',
+    'true',
+    'false',
+    'date',
+    'data',
+]);
+/** Whitespace as XML, and so CF, defines it. */
+const XML_SPACE = new Set([' ', '\t', '\r', '\n']);
+/**
+ * One character for a message. One that does not show, or shows as a plain
+ * space, is named by code point: a no-break space quoted would read `" "`.
+ */
+function describeCharacter(text, offset) {
+    const code = text.codePointAt(offset) ?? 0;
+    const char = String.fromCodePoint(code);
+    return /^[\p{L}\p{N}\p{P}\p{S}]$/u.test(char)
+        ? `"${char}"`
+        : `U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+/** What may follow `<` in a close tag: `/`, the name, then whitespace only. */
+const CLOSE_TAG_BODY = /^\/[^\s/>]+[ \t\r\n]*$/;
 const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 /**
  * Decode the entities in one run of character data, the way CoreFoundation
@@ -71633,9 +72187,14 @@ function assembleLegacyCatalogs(files, options = {}) {
                     // One this reader got nothing out of -- a rule type it does not know
                     // -- must not throw a working flat translation away, though.
                     const { unit, variations, substitutions } = entry.localization;
+                    const flat = table.keys.get(entry.key)?.get(info.language);
                     const empty = !unit && !variations && !substitutions;
-                    if (empty && table.keys.get(entry.key)?.has(info.language))
+                    if (empty && flat)
                         continue;
+                    // The flat string is still what a device its device rule does not
+                    // list shows.
+                    if (flat?.unit && flat.loc.file !== entry.loc.file)
+                        entry.localization.flatFallback = true;
                     record(entry.key, entry.localization, entry.loc);
                 }
             }
@@ -71869,7 +72428,67 @@ const formatSpecifierRule = {
     name: 'format-specifiers',
     classes: ['formatSpecifier'],
     run({ assessment, report }) {
+        const { format } = assessment.catalog;
         for (const { entry, source, pairs } of assessment.entries) {
+            // A substitution whose type the build never learns shows no number in
+            // the language that left it out, source or translation, and the
+            // comparison has no type to hold either side to. That is so of one
+            // language on its own, so it needs no source: a table with no source
+            // file, or a key only the translation has, shows "(null)" the same.
+            const untyped = (language, leaves, table) => {
+                const isSource = language === assessment.sourceLanguage;
+                for (const { name, substitution, blank } of untypedSubstitutions(format, leaves, table, isSource)) {
+                    report({
+                        class: 'formatSpecifier',
+                        key: entry.key,
+                        language,
+                        loc: substitution.loc,
+                        message: `${language} [${name}]: ${untypedMessage(format, blank)}`,
+                        fingerprint: JSON.stringify([name, 'valueType']),
+                    });
+                }
+            };
+            if (source.explicit)
+                untyped(assessment.sourceLanguage, source.leaves, source.substitutions);
+            for (const pair of pairs) {
+                untyped(pair.language, pair.leaves, entry.localizations[pair.language]?.substitutions);
+            }
+            // A position written out that the substitution's own argNum
+            // contradicts. Nothing compares it with the source when the source has
+            // no argNum, or where the source is wrong the same way, so it is read
+            // in each language on its own, the source and a table with no source
+            // included. One whose argNum or position is not the source's is
+            // reported as that, once.
+            if (format === 'xcstrings') {
+                const sourceReads = substitutionPositions(source.leaves.filter((leaf) => leaf.substitution === undefined), source.substitutions);
+                const contradicted = (language, leaves, table, translates = new Map()) => {
+                    for (const written of writtenAgainstArgNum(leaves, table)) {
+                        const { name, raw, position, argNum, substitution } = written;
+                        const from = translates.get(name) ?? name;
+                        if ((source.substitutions?.[from]?.argNum ?? argNum) !== argNum)
+                            continue;
+                        if (!(sourceReads.get(from)?.includes(position) ?? true))
+                            continue;
+                        report({
+                            class: 'formatSpecifier',
+                            key: entry.key,
+                            language,
+                            loc: substitution.loc,
+                            message: `${language} [${name}]: ${raw} picks its form from argument ${position}, ` +
+                                `but its branches show argument ${argNum}`,
+                            detail: `argNum ${argNum}`,
+                            fingerprint: JSON.stringify([name, position, 'writtenArgNum']),
+                        });
+                    }
+                };
+                if (source.explicit) {
+                    contradicted(assessment.sourceLanguage, source.leaves, source.substitutions);
+                }
+                for (const pair of pairs) {
+                    const table = entry.localizations[pair.language]?.substitutions;
+                    contradicted(pair.language, pair.leaves, table, pair.substitutionSources);
+                }
+            }
             // Without a source string there is nothing to compare against, and
             // guessing one invents a mismatch for every key that is an identifier
             // rather than a sentence.
@@ -71912,15 +72531,25 @@ const formatSpecifierRule = {
             // German copy of the English mistake passed.
             const broken = new Set();
             if (keyIsTheContract(assessment.catalog.format, entry, source.explicit)) {
+                const keySpecifiers = parseFormatSpecifiers(entry.key);
                 for (const leaf of references) {
                     if (leaf.substitution !== undefined)
                         continue;
                     // A plural branch may say the count in words, and an unused last
-                    // argument reads nothing wrong; everything else is a break.
+                    // argument reads nothing wrong; everything else is a break. So is an
+                    // argument left unread because another is read twice.
                     const mismatches = compareFormatSpecifiers(entry.key, leaf.unit.value, {
                         targetSubstitutions: source.substitutions,
                         formatted: true,
-                    }).filter((mismatch) => mismatch.kind !== 'missing');
+                    }).flatMap((mismatch) => {
+                        if (mismatch.kind !== 'missing')
+                            return [mismatch];
+                        const expected = keySpecifiers.find((specifier) => specifier.position === mismatch.position);
+                        const reread = rereadIn(leaf.unit.value, source.substitutions, expected?.typeClass);
+                        if (reread === undefined)
+                            return [];
+                        return [{ ...mismatch, message: `${mismatch.message}; ${reread}` }];
+                    });
                     if (mismatches.some((mismatch) => mismatch.kind !== 'width'))
                         broken.add(leaf);
                     const label = leafLabel(leaf);
@@ -71958,9 +72587,11 @@ const formatSpecifierRule = {
                             sourceSubstitutions: source.substitutions,
                             targetSubstitutions: substitutions,
                             formatted,
+                            substitutionSources: pair.substitutionSources,
                         });
                         return {
                             reference: reference.unit.value,
+                            substitutions: source.substitutions,
                             mismatches,
                             detail: `source: ${reference.unit.value}`,
                         };
@@ -71990,22 +72621,33 @@ const formatSpecifierRule = {
                             detail: `source: ${reference.unit.value}`,
                         };
                     }
-                    // No source branches to go by -- the key is the source string --
-                    // but the substitution says what its argument is, and the format
-                    // string is held to the source through it. A branch may leave the
-                    // argument out, but must not read it as something else.
-                    if (declared === undefined)
+                    // No source branches to go by -- the key is the source string, or
+                    // only the translation has this substitution -- but the
+                    // substitution says what its argument is, and the format string is
+                    // held to the source through it. A branch may leave the argument
+                    // out, but must not read it as something else.
+                    //
+                    // One declared with no formatSpecifier is typed by xcstringstool
+                    // from the key's argument it reads, whatever the source language
+                    // says, and its branches kept as written: `%@ Dateien` under the
+                    // key `%lld files` crashed with nothing to compare it with.
+                    const keyType = declared === undefined && format === 'xcstrings'
+                        ? keyArgument(entry.key, leaf.substitution, pair.leaves, substitutions)
+                        : undefined;
+                    const argument = declared ?? keyType;
+                    if (argument === undefined)
                         return undefined;
                     const mismatches = compareFormatSpecifiers('%arg', leaf.unit.value, {
                         formatted: true,
-                        sourceArgument: declared,
+                        sourceArgument: argument,
                         targetArgument: declared,
                     }).filter((m) => m.kind !== 'missing' && m.kind !== 'extra');
+                    const from = keyType === undefined ? '' : ', as the key does';
                     return {
                         reference: '%arg',
-                        argument: declared,
+                        argument,
                         mismatches,
-                        detail: `${leaf.substitution} reads %${declared}`,
+                        detail: `${leaf.substitution} reads %${argument}${from}`,
                     };
                 };
                 // xcstringstool compiles `%arg` to `%<argNum>$...`, so a substitution
@@ -72109,11 +72751,190 @@ function withoutWordedCounts(comparison, leaf, leaves, language) {
 }
 /** Whether the reference reads a whole number at that position: the count. */
 function readsTheCount(comparison, position) {
-    return parseFormatSpecifiers(comparison.reference).some((specifier) => specifier.position === position &&
+    const { substitutions } = comparison;
+    return parseFormatSpecifiers(comparison.reference, { substitutions }).some((specifier) => specifier.position === position &&
         (specifier.kind === 'argument'
             ? comparison.argument === undefined ||
                 parseFormatSpecifiers(`%${comparison.argument}`)[0]?.typeClass === 'integer'
             : specifier.typeClass === 'integer'));
+}
+/**
+ * Why an untyped substitution shows no number. A legacy table's
+ * substitutions are its stringsdict variables. A type written as "" (or
+ * spaces) is the same as none to Foundation: xcstringstool copies a catalog's
+ * blank formatSpecifier into NSStringFormatValueTypeKey as it is.
+ */
+const untypedMessage = (format, blank) => format === 'xcstrings'
+    ? blank
+        ? "the substitution's formatSpecifier is empty, so Foundation shows (null)"
+        : 'the substitution has no formatSpecifier, so xcstringstool leaves %arg as typed ' +
+            'and it shows as a hex number'
+    : blank
+        ? "the variable's NSStringFormatValueTypeKey is empty, so Foundation shows (null)"
+        : 'the variable has no NSStringFormatValueTypeKey, so Foundation shows (null)';
+/**
+ * The substitutions these strings show whose type the build never learns, by
+ * the name each is filed under. `blank` when the type is written but empty.
+ *
+ * A stringsdict variable with no NSStringFormatValueTypeKey, or an empty one,
+ * shows "(null)" for every count, whatever its branches say; so does a
+ * catalog substitution whose formatSpecifier is "". One with no
+ * formatSpecifier at all is given the source's type, but xcstringstool leaves
+ * its `%arg` as typed, which reads as `%a`: "0x1p-1074rg Datei". With the
+ * count written out as `%lld` it renders, so only `%arg` is reported there --
+ * and never in the source language, whose catalog xcstringstool refuses
+ * ("Plural variation requires referencing the number").
+ *
+ * Shown means reached from a format string: named there, or in the branches
+ * of a substitution that is -- `%1$d Dateien in %2$#@folders@` shows
+ * `folders`. One nothing reaches is never shown.
+ */
+function untypedSubstitutions(format, leaves, substitutions, isSource) {
+    const table = substitutions ?? {};
+    const found = [];
+    const reached = new Set();
+    // Each string to read, with the device or width branch it is under: a
+    // stringsdict device branch files its plurals under its own label, and a
+    // plural it folds into its own variations keeps only its type there.
+    const queue = leaves
+        .filter((leaf) => leaf.substitution === undefined)
+        .map((leaf) => ({ value: leaf.unit.value, scope: leafPathLabel(leaf.path) }));
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        const { value, scope } = next;
+        for (const { kind, substitutionName } of parseFormatSpecifiers(value)) {
+            if (kind !== 'substitution' || substitutionName === undefined)
+                continue;
+            const scoped = `${substitutionName} (${scope})`;
+            const name = scope !== '' && Object.hasOwn(table, scoped) ? scoped : substitutionName;
+            const substitution = Object.hasOwn(table, name) ? table[name] : undefined;
+            if (substitution === undefined || reached.has(name))
+                continue;
+            reached.add(name);
+            const branches = leaves.filter((leaf) => leaf.substitution === name);
+            queue.push(...branches.map((leaf) => ({ value: leaf.unit.value, scope })));
+            const declared = substitution.formatSpecifier;
+            if (declared !== undefined && declared.trim() !== '')
+                continue;
+            const blank = declared !== undefined;
+            if (format === 'xcstrings' && !blank) {
+                if (isSource)
+                    continue;
+                const readsArg = branches.some((branch) => parseFormatSpecifiers(branch.unit.value).some((s) => s.kind === 'argument'));
+                if (!readsArg)
+                    continue;
+            }
+            found.push({ name, substitution, blank });
+        }
+    }
+    return found;
+}
+/** The arguments each `%#@name@` in these strings reads, as the format check reads them. */
+function substitutionPositions(leaves, substitutions) {
+    const reads = new Map();
+    for (const leaf of leaves) {
+        for (const specifier of parseFormatSpecifiers(leaf.unit.value, { substitutions })) {
+            const { kind, substitutionName: name, position } = specifier;
+            if (kind !== 'substitution' || name === undefined)
+                continue;
+            reads.set(name, [...(reads.get(name) ?? []), position]);
+        }
+    }
+    return reads;
+}
+/**
+ * Each `%n$#@name@` in these format strings whose substitution's argNum names
+ * another argument than n, where a branch shows it. xcstringstool keeps the
+ * written `%1$#@files@`, so argument 1 picks the plural form, and compiles
+ * the branches' `%arg` to the argument argNum names: with argNum 2, "5 Datei
+ * in 5 Ordnern" for 1 file in 5 folders. Branches that say the count in
+ * words show no argument, so argNum changes nothing there. One per
+ * substitution and position, however many device branches write it.
+ */
+function writtenAgainstArgNum(leaves, substitutions) {
+    const table = substitutions ?? {};
+    const found = new Map();
+    for (const leaf of leaves) {
+        if (leaf.substitution !== undefined)
+            continue;
+        // Without the table, a position is explicit only where it is written.
+        for (const specifier of parseFormatSpecifiers(leaf.unit.value)) {
+            const { kind, substitutionName: name, position, explicitPosition, raw } = specifier;
+            if (kind !== 'substitution' || name === undefined || !explicitPosition)
+                continue;
+            const substitution = Object.hasOwn(table, name) ? table[name] : undefined;
+            const argNum = substitution?.argNum;
+            if (substitution === undefined || argNum === undefined || argNum === position)
+                continue;
+            if (!Number.isInteger(argNum) || argNum < 1)
+                continue;
+            const shows = leaves.some((branch) => branch.substitution === name &&
+                parseFormatSpecifiers(branch.unit.value).some((other) => other.kind === 'argument'));
+            const id = `${name}\u0000${position}`;
+            if (shows && !found.has(id))
+                found.set(id, { name, raw, position, argNum, substitution });
+        }
+    }
+    return [...found.values()];
+}
+/**
+ * The type xcstringstool gives a catalog substitution declared without one:
+ * the key's conversion at the argument the substitution reads -- `lld` for
+ * the key `%lld files`, even under an English `%d files`. With no number
+ * there it refuses the catalog ("Plural variation requires referencing the
+ * number"), so there is nothing to hold the branches to.
+ */
+function keyArgument(key, name, leaves, substitutions) {
+    if (!isFormatString(key))
+        return undefined;
+    const reference = leaves
+        .filter((leaf) => leaf.substitution === undefined)
+        .flatMap((leaf) => parseFormatSpecifiers(leaf.unit.value, { substitutions }))
+        .find((specifier) => specifier.kind === 'substitution' && specifier.substitutionName === name);
+    if (reference === undefined)
+        return undefined;
+    const read = parseFormatSpecifiers(key).find((specifier) => specifier.kind === 'conversion' && specifier.position === reference.position);
+    return read?.conversion === undefined ? undefined : `${read.length ?? ''}${read.conversion}`;
+}
+/**
+ * What a source string reads twice, when that is why it leaves out an argument
+ * of the key: xcstringstool writes an unpositioned `%#@photos@` with argNum 1
+ * as `%1$#@photos@` and does not renumber the `%lld` after it, so `%#@photos@
+ * and %lld videos` shows "5 photos and 5 videos" for (5, 3), and never reads
+ * the 3. Only a re-read of the left-out argument's type counts: `%1$@ invited
+ * some people. Thanks, %1$@!` repeats a name on purpose and leaves out the
+ * count, which a source may do.
+ */
+function rereadIn(value, substitutions, expected) {
+    if (expected === undefined || expected === 'unknown')
+        return undefined;
+    const specifiers = parseFormatSpecifiers(value, { substitutions });
+    const read = new Set();
+    for (const specifier of specifiers) {
+        const { position } = specifier;
+        if (!read.has(position)) {
+            read.add(position);
+            continue;
+        }
+        const colliding = specifiers.filter((other) => other.position === position);
+        if (!colliding.some((other) => typeOf(other, substitutions) === expected))
+            continue;
+        const placed = colliding.find((other) => other.kind === 'substitution' && !/^%\d+\$/.test(other.raw));
+        const why = placed === undefined
+            ? ''
+            : `, as xcstringstool writes ${placed.raw} as %${position}$${placed.raw.slice(1)}`;
+        return `${specifier.raw} reads argument ${position} again${why}`;
+    }
+    return undefined;
+}
+/** The type a specifier reads; a substitution's is its formatSpecifier's. */
+function typeOf(specifier, substitutions) {
+    if (specifier.kind !== 'substitution')
+        return specifier.typeClass;
+    const name = specifier.substitutionName;
+    const written = name === undefined ? undefined : substitutions?.[name]?.formatSpecifier;
+    if (written === undefined)
+        return undefined;
+    return parseFormatSpecifiers(`%${written}`)[0]?.typeClass;
 }
 /**
  * Whether the key is the list of arguments the code passes: a format string
@@ -72177,6 +72998,9 @@ const identicalToSourceRule = {
                         loc: leaf.loc,
                         message: `${pair.language}${where} is identical to the ${assessment.sourceLanguage} source string`,
                         detail: `both say ${JSON.stringify(leaf.unit.value)}`,
+                        // The branch, so the ratchet tells two copies on one pair apart
+                        // and knows which went with a branch the change removed.
+                        fingerprint: JSON.stringify([label]),
                     });
                 }
             }
@@ -72374,9 +73198,14 @@ const stateRule = {
                 });
             }
             for (const pair of pairs) {
-                // Still one issue per pair, but the most important class the config
-                // has switched on: with `empty` off, a {new, ""} string is `new`.
-                const shown = pair.stateCandidates.find((candidate) => config.severity[candidate.class] !== 'off');
+                // Still one issue per pair, but the most severe class the config has
+                // switched on, and the most important of those: with `empty` off, a
+                // {new, ""} string is `new`. Severity before precedence, because with
+                // `empty` only a warning that same string is still the `new` the user
+                // fails on -- taking the first class switched on let it pass where
+                // {new, "x"} failed.
+                const shown = pair.stateCandidates.find((candidate) => config.severity[candidate.class] === 'error') ??
+                    pair.stateCandidates.find((candidate) => config.severity[candidate.class] === 'warn');
                 if (!shown)
                     continue;
                 report({
@@ -72564,6 +73393,9 @@ function sortIssues(issues) {
 }
 
 ;// CONCATENATED MODULE: ./src/core/compare.ts
+
+
+
 /**
  * Telling a developer which problems are theirs.
  *
@@ -72664,13 +73496,218 @@ function compareIssues(head, base, options) {
         pool.splice(index, 1);
         matched.add(issue);
     }
-    const leftOver = new Set([...unmatched.values()].flat());
+    const newIssues = head.issues.filter((issue) => !matched.has(issue));
+    const leftOver = [...unmatched.values()].flat();
+    const worse = madeWorse(newIssues, leftOver, head, options.renames);
+    const fixed = new Set(leftOver.filter((issue) => !worse.has(issue)));
     return {
         baseLabel: options.baseLabel,
-        newIssues: head.issues.filter((issue) => !matched.has(issue)),
+        newIssues,
         preExisting: head.issues.filter((issue) => matched.has(issue)),
-        fixed: base.issues.filter((issue) => leftOver.has(issue)),
+        fixed: base.issues.filter((issue) => fixed.has(issue)),
     };
+}
+/**
+ * The base issues this change made worse rather than fixed.
+ *
+ * A problem made worse often has another identity than it had: a width
+ * warning that becomes a crash has another fingerprint, and a needs_review
+ * translation emptied or removed leaves the flagged group for the
+ * untranslated one. Its base issue was then left over and credited as fixed
+ * beside the new issue that replaced it -- "2 new issues ... 2 issues fixed
+ * by this change", with nothing fixed. And where the identity is the same,
+ * a warning cannot vouch for an error, so the warning was left over too.
+ *
+ * So each new issue accounts for one left-over base issue on the same pair,
+ * of the same kind and no more severe than itself. One that was more severe
+ * is still credited: a crash that becomes a width warning was fixed, and the
+ * warning is new.
+ *
+ * A translation emptied or removed takes every problem inside it along, and
+ * fixes none of them: a width warning, a plural short of a category, a copy
+ * of the source. So a new untranslated issue on a pair accounts for every
+ * left-over structural issue there no more severe than itself -- all of
+ * them, since they all went at once. A crash whose translation is removed is
+ * not credited either; nothing was repaired. A translation that is now
+ * needs_review or stale is still there, and what was fixed in it counts.
+ *
+ * A translation that was partly untranslated on the base keeps its
+ * untranslated issue, which is then not new. Its problems went with the text
+ * the change removed or emptied all the same: each of them is not credited
+ * where head has no text left for the pair, nor, for a format mismatch, in
+ * the branch it was in. A fix in a branch that keeps its text still counts.
+ */
+function madeWorse(newIssues, leftOver, head, renames) {
+    const pools = new Map();
+    for (const issue of leftOver) {
+        const site = issueSite(issue, renames?.get(issue.catalog));
+        const pool = pools.get(site);
+        if (pool)
+            pool.push(issue);
+        else
+            pools.set(site, [issue]);
+    }
+    const worse = new Set();
+    // Errors first, as in the matching: an error can account for a warning,
+    // a warning never for an error.
+    const bySeverity = [...newIssues].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+    for (const issue of bySeverity) {
+        const pool = pools.get(issueSite(issue));
+        if (!pool)
+            continue;
+        // The closest by fingerprint, so that of two width warnings, the one in
+        // the branch that now crashes is the one not credited.
+        let best = -1;
+        let closest = -1;
+        pool.forEach((candidate, index) => {
+            if (SEVERITY_RANK[candidate.severity] > SEVERITY_RANK[issue.severity])
+                return;
+            const shared = sharedParts(candidate.fingerprint, issue.fingerprint);
+            if (shared > closest)
+                [best, closest] = [index, shared];
+        });
+        const [base] = best === -1 ? [] : pool.splice(best, 1);
+        if (base)
+            worse.add(base);
+    }
+    const fresh = new Set(newIssues);
+    const untranslated = new Map();
+    const stillUntranslated = new Map();
+    for (const issue of head.issues) {
+        if (!INCOMPLETE_CLASSES.has(issue.class))
+            continue;
+        const pair = issuePair(issue);
+        const rank = SEVERITY_RANK[issue.severity];
+        if (fresh.has(issue)) {
+            untranslated.set(pair, Math.max(untranslated.get(pair) ?? 0, rank));
+        }
+        else if (rank > (stillUntranslated.get(pair)?.rank ?? 0)) {
+            stillUntranslated.set(pair, { rank, issue });
+        }
+    }
+    const texts = headTexts(head);
+    for (const issue of leftOver) {
+        if (!STRUCTURAL_CLASSES.has(issue.class))
+            continue;
+        const pair = issuePair(issue, renames?.get(issue.catalog));
+        const severity = SEVERITY_RANK[issue.severity];
+        const rank = untranslated.get(pair);
+        if (rank !== undefined && severity <= rank) {
+            worse.add(issue);
+            continue;
+        }
+        const kept = stillUntranslated.get(pair);
+        if (kept === undefined || severity > kept.rank)
+            continue;
+        const left = texts(kept.issue);
+        const branch = issueBranch(issue);
+        const emptied = branch !== undefined && !left.some((leaf) => leafLabel(leaf) === branch);
+        if (left.length === 0 || emptied)
+            worse.add(issue);
+    }
+    return worse;
+}
+/**
+ * The translated strings at head, for the pair an issue is on. An untranslated
+ * `new` placeholder is no text kept: a branch reset to one lost its problems
+ * with its translation.
+ */
+function headTexts(head) {
+    const entries = new Map();
+    for (const catalog of head.catalogs) {
+        const byKey = new Map();
+        for (const entry of catalog.entries)
+            if (!byKey.has(entry.key))
+                byKey.set(entry.key, entry);
+        entries.set(catalog.path, byKey);
+    }
+    return (issue) => {
+        const entry = entries.get(issue.catalog)?.get(issue.key);
+        if (entry === undefined || issue.language === undefined)
+            return [];
+        return localizationLeaves(entry, issue.language).filter((leaf) => leaf.unit.value !== '' && leaf.unit.state !== 'new');
+    };
+}
+/**
+ * The branch an issue is in, when its fingerprint says: a format mismatch's
+ * and a copy of the source's. Undefined for any other issue.
+ */
+function issueBranch(issue) {
+    if (issue.class !== 'identicalToSource')
+        return mismatchBranch(issue);
+    const [label] = parts(issue.fingerprint);
+    if (label === undefined)
+        return undefined;
+    try {
+        const parsed = JSON.parse(label);
+        return typeof parsed === 'string' ? parsed : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+const MISMATCH_KINDS = new Set(['missing', 'extra', 'type', 'width', 'malformed', 'substitution']);
+/**
+ * The branch a format mismatch is in, by the label its fingerprint starts
+ * with: `["plural.one", 1, "width"]` is in `plural.one`, and `["", 1,
+ * "type"]` in the string itself. Undefined for any other issue.
+ */
+function mismatchBranch(issue) {
+    if (issue.class !== 'formatSpecifier' || issue.fingerprint === undefined)
+        return undefined;
+    let parsed;
+    try {
+        parsed = JSON.parse(issue.fingerprint);
+    }
+    catch {
+        return undefined;
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 3)
+        return undefined;
+    const [label, position, kind] = parsed;
+    const mismatch = typeof position === 'number' && typeof kind === 'string' && MISMATCH_KINDS.has(kind);
+    return mismatch && typeof label === 'string' ? label : undefined;
+}
+const INCOMPLETE_CLASSES = new Set(['missing', 'empty', 'new']);
+const STRUCTURAL_CLASSES = new Set(STRUCTURAL_ISSUE_CLASSES);
+/** The (catalog, key, language) an issue is on. */
+function issuePair(issue, catalog = issue.catalog) {
+    return JSON.stringify([catalog, issue.key, issue.language ?? null]);
+}
+/**
+ * Where an issue is and what kind it is, for telling a problem made worse
+ * from a new one: its pair, and its class, with the state classes as one --
+ * they are all the same string, in better or worse shape.
+ */
+function issueSite(issue, catalog = issue.catalog) {
+    const kind = STATE_ISSUE_CLASSES.includes(issue.class)
+        ? 'state'
+        : issue.class;
+    return JSON.stringify([catalog, issue.key, issue.language ?? null, kind]);
+}
+/**
+ * How many leading parts two fingerprints share. Rules write them as JSON
+ * arrays, where they are, first: `["plural.one", 1, "width"]` and
+ * `["plural.one", 1, "type"]` share two.
+ */
+function sharedParts(a, b) {
+    const left = parts(a);
+    const right = parts(b);
+    let shared = 0;
+    while (shared < left.length && shared < right.length && left[shared] === right[shared])
+        shared++;
+    return shared;
+}
+function parts(fingerprint) {
+    if (fingerprint === undefined)
+        return [];
+    try {
+        const parsed = JSON.parse(fingerprint);
+        return Array.isArray(parsed) ? parsed.map((part) => JSON.stringify(part)) : [fingerprint];
+    }
+    catch {
+        return [fingerprint];
+    }
 }
 /**
  * The union of every language either side knows about: what head is assessed
@@ -72800,6 +73837,11 @@ function parseEntry(node, keyLoc, r) {
     const localizations = xcstrings_dictionary();
     for (const prop of uniqueProps(localizationsNode)) {
         if (prop.key === '')
+            continue;
+        // xcstringstool compiles `"de": null` as no German for this key -- the
+        // de.lproj table leaves it out -- so it is missing, not unreadable. This
+        // is the only place it accepts null; `objectAt` refuses it everywhere else.
+        if (prop.value?.type === 'null')
             continue;
         const language = canonicalLanguage(prop.key);
         // `pt_BR` and `pt-BR` in one entry are one language twice. The block
@@ -73265,7 +74307,7 @@ function lint(options) {
         // A file left out -- English.lproj behind en.lproj, say -- is one its
         // author thinks is checked, so it is a warning, not a line in the log.
         // The base's scan stays silent: this change did not put the file there.
-        onWarning: (message) => warnAbout(options)(message, 'scan'),
+        onWarning: (message) => lint_warnAbout(options)(message, 'scan'),
     });
     // Finding nothing is a configuration error, not a pass. A linter that reports
     // "every language is fully translated" because its globs match no files is
@@ -73298,7 +74340,7 @@ function lint(options) {
     // explicit 100 as well, which is every string. The default is nobody's
     // request, so it says nothing.
     if (mode === 'ratchet' && (options.thresholdExplicit ?? options.threshold !== undefined)) {
-        warnAbout(options)(`threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
+        lint_warnAbout(options)(`threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
             'issues. Use mode: full to gate on coverage.', 'threshold');
     }
     const baseline = resolveBaseline(options, config, mode, sparse);
@@ -73308,15 +74350,16 @@ function lint(options) {
     // change adds has no backlog to inherit. Assessing the base against it gave
     // every one of its gaps a base twin, so a pull request adding Italian to one
     // key passed ratchet with the rest filed as "not introduced by this change".
-    const comparison = baseline
+    const moves = baseline ? movedCatalogs(baseline, head.catalogs, options) : undefined;
+    const comparison = baseline && moves
         ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
             baseLabel: baseline.label,
-            renames: movedCatalogs(baseline, head.catalogs, options),
+            renames: moves.catalogs,
         })
         : undefined;
     return {
         config,
-        parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched)],
+        parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched, moves)],
         report: buildReport(result, {
             config,
             mode,
@@ -73327,7 +74370,7 @@ function lint(options) {
     };
 }
 /** `onWarning`, or `onNotice` for a caller that does not hear warnings apart. */
-function warnAbout(options) {
+function lint_warnAbout(options) {
     return (message, topic) => {
         if (options.onWarning)
             options.onWarning(message, topic);
@@ -73381,17 +74424,62 @@ class BaseCatalogParseError extends CatalogParseError {
  * copy here may parse fine -- so the message says so and carries no line.
  *
  * A file this change deleted is not one of them: nothing at head can look new
- * for want of it, and stopping would leave no way to merge the deletion.
+ * for want of it, and stopping would leave no way to merge the deletion. A
+ * file it moved is, when its table moved with it: the moved table is compared
+ * against the base's, where every key of the unreadable language reads as
+ * missing, so any gap at head in that language would pass as pre-existing.
+ * It is reported at the path head has.
  */
-function unreadableOnBase(baseline, headFiles) {
+function unreadableOnBase(baseline, headFiles, moves) {
     if (!baseline)
         return [];
     const atHead = new Set(headFiles);
-    return baseline.scan.errors
-        .filter((error) => atHead.has(error.file))
-        .map((error) => new BaseCatalogParseError(error.file, `unreadable at ${baseline.label}, the base this change is compared against: ` +
-        `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
-        'the change that repairs it with mode: full.'));
+    return baseline.scan.errors.flatMap((error) => {
+        const file = atHead.has(error.file) ? error.file : movedWithTable(error.file, atHead, moves);
+        if (file === undefined)
+            return [];
+        const was = file === error.file ? '' : ` as ${error.file}`;
+        return [
+            new BaseCatalogParseError(file, `unreadable at ${baseline.label}${was}, the base this change is compared against: ` +
+                `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
+                'the change that repairs it with mode: full.'),
+        ];
+    });
+}
+/**
+ * Where head has a base file this change moved with its table: the catalog
+ * it belongs to is one `movedCatalogs` followed. Undefined otherwise: a file
+ * moved out of its table is compared path by path, which errs towards
+ * calling an issue new, and a table that no longer has its language at head
+ * has nothing to mask.
+ *
+ * Git's pairing of the file first. But git pairs a file the change rewrote
+ * as a deletion and an addition, while the rest of its table still pairs as
+ * moved -- re-encoding a broken UTF-16 file as UTF-8 does it -- so the moved
+ * table's file for the same language and kind stands in for it.
+ */
+function movedWithTable(file, atHead, moves) {
+    if (!moves)
+        return undefined;
+    const to = moves.files.get(file);
+    if (to !== undefined && atHead.has(to)) {
+        const move = catalogMove(file, to);
+        if (move?.to && moves.catalogs.get(move.from) === move.to)
+            return to;
+    }
+    const old = legacyFileInfo(file);
+    if (!old)
+        return undefined;
+    const table = moves.catalogs.get(external_node_path_namespaceObject.posix.join(old.baseDir, `${old.table}.strings`));
+    if (table === undefined)
+        return undefined;
+    return [...atHead].find((path) => {
+        const now = legacyFileInfo(path);
+        return (now !== undefined &&
+            external_node_path_namespaceObject.posix.join(now.baseDir, `${now.table}.strings`) === table &&
+            now.language === old.language &&
+            now.extension === old.extension);
+    });
 }
 /**
  * Where each catalog this change moved is now: base path -> head path.
@@ -73412,9 +74500,10 @@ function movedCatalogs(baseline, headCatalogs, options) {
     const before = new Set(baseline.scan.catalogs.map((catalog) => catalog.path));
     const after = new Set(headCatalogs.map((catalog) => catalog.path));
     const moved = new Map();
+    const files = new Map();
     // Nothing left the base's paths, so nothing can have moved: skip the diff.
     if ([...before].every((path) => after.has(path)))
-        return moved;
+        return { catalogs: moved, files };
     let output;
     try {
         output = (0,external_node_child_process_namespaceObject.execFileSync)('git', [
@@ -73441,15 +74530,19 @@ function movedCatalogs(baseline, headCatalogs, options) {
     catch (error) {
         const stderr = String(error.stderr ?? '').trim();
         const why = stderr ? ` (${stderr.split('\n').pop()})` : '';
-        options.onNotice?.(`could not tell which catalogs this change moved${why} -- ` +
-            'the issues of a moved catalog are reported as new');
-        return moved;
+        // A moved catalog's backlog now reads as new, so the split is approximate.
+        lint_warnAbout(options)(`could not tell which catalogs this change moved${why} -- ` +
+            'the issues of a moved catalog are reported as new', 'comparison');
+        return { catalogs: moved, files };
     }
     // `R<score> NUL <old> NUL <new> NUL`, per rename.
     const proposed = new Map();
     const fields = output.split('\0');
     for (let i = 0; i + 2 < fields.length; i += 3) {
-        const move = catalogMove(fields[i + 1] ?? '', fields[i + 2] ?? '');
+        const from = fields[i + 1] ?? '';
+        const to = fields[i + 2] ?? '';
+        files.set(from, to);
+        const move = catalogMove(from, to);
         if (!move)
             continue;
         // Every file of a legacy table has to go to the same place, or the table
@@ -73469,7 +74562,7 @@ function movedCatalogs(baseline, headCatalogs, options) {
             continue;
         moved.set(from, to);
     }
-    return moved;
+    return { catalogs: moved, files };
 }
 /**
  * The catalog a renamed file belongs to, before and after. A legacy file is
@@ -73518,17 +74611,15 @@ function noticeSparseCheckout(excluded, config, onNotice) {
 function resolveBaseline(options, config, mode, sparse) {
     const base = options.base ?? (options.baseRef ? { branch: options.baseRef } : undefined);
     if (!base?.branch && !base?.commit) {
-        if (mode === 'ratchet') {
-            throw new BaseRefError('Ratchet mode needs a base to compare against, and this run has none.\n\n' +
-                'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.');
-        }
+        if (mode === 'ratchet')
+            throw new BaseRefError(noBase(base));
         return undefined;
     }
-    const warn = warnAbout(options);
-    // All it warns about is a comparison that is only approximate. Held until
-    // the comparison goes ahead: one dropped below leaves nothing for them to
-    // qualify, and the report put "Approximate comparison: ... compares against
-    // the tip" beside a run that compared against nothing.
+    const warn = lint_warnAbout(options);
+    // Everything below warns about is a comparison that is only approximate.
+    // Held until the comparison goes ahead: one dropped below leaves nothing for
+    // them to qualify, and the report put "Approximate comparison: ... compares
+    // against the tip" beside a run that compared against nothing.
     const approximate = [];
     const { revision, problem } = resolveBaseRevision({
         cwd: options.cwd,
@@ -73551,9 +74642,16 @@ function resolveBaseline(options, config, mode, sparse) {
     };
     if (!revision)
         return unavailable(problem);
+    // Part of the base this clone cannot read -- a submodule's commit, an LFS
+    // object -- counts as new, so the comparison is approximate: said beside
+    // the split, like the tip standing in for a merge base. LFS pointers are
+    // said once for all of them; each warning takes an annotation slot.
+    const pointers = new Set();
     const files = gitRevisionFiles(revision, options.cwd, {
         allowFetch: options.allowFetch ?? false,
         onNotice: options.onNotice,
+        onWarning: (message) => approximate.push(message),
+        onLfsPointer: (path) => pointers.add(path),
         // The base is held to what the working tree could have, or everything
         // outside a sparse checkout reads as fixed by this change.
         exclude: sparse ? (path) => sparse.has(path) : undefined,
@@ -73568,6 +74666,8 @@ function resolveBaseline(options, config, mode, sparse) {
             return unavailable(error.message);
         throw error;
     }
+    if (pointers.size > 0)
+        approximate.push(lfsPointers([...pointers], revision));
     // Full mode blocks on every issue whatever the base says, so a broken file
     // there must not stop the run: that exited 2 on the very pull request that
     // repaired it, and again on the push that merged it. The whole split goes,
@@ -73580,6 +74680,21 @@ function resolveBaseline(options, config, mode, sparse) {
     for (const message of approximate)
         warn(message, 'comparison');
     return { label: revision, scan: scanned };
+}
+/**
+ * Why ratchet mode cannot run without a base, and what to do instead. A push
+ * that created its branch or tag is a push already, so "run it on push" --
+ * the advice for an event with no base at all -- could not help it.
+ */
+function noBase(base) {
+    if (base?.createdByPush) {
+        return ('Ratchet mode needs a base to compare against, and this push has none: it created its ' +
+            'branch or tag, so no commit came before it.\n\n' +
+            'Run ratchet on `pull_request` or `merge_group`, limit its `push` trigger to branches that ' +
+            'already exist (such as `branches: [main]`), or use the default `mode: full`.');
+    }
+    return ('Ratchet mode needs a base to compare against, and this run has none.\n\n' +
+        'Run it on `pull_request`, `merge_group` or `push`, or use the default `mode: full`.');
 }
 /**
  * Turn an analysis into the shape all three report surfaces read.
@@ -73769,23 +74884,56 @@ function fenced(text) {
  */
 const MAX_SUMMARY_BYTES = 1_000_000;
 /**
- * Rows per list, tried in order until the summary fits: everything first, since
- * nowhere else names the keys the comment and the annotations leave out. Fewer
- * rows keeps every section and the coverage table; cutting the body would lose
- * whatever came last.
+ * Rows per list once a summary is over the limit: as many as fit, so that
+ * every key the 1 MiB can hold is named -- nowhere else names the keys the
+ * comment and the annotations leave out. Fewer rows keeps every section and
+ * the coverage table; cutting the body would lose whatever came last.
+ *
+ * At 1000 rows or more, the count is searched for and rounded down to a
+ * multiple of `ROW_STEP`, so the note can say how many rows each list shows.
+ * Fixed rungs once even 1000 do not fit: those summaries are mostly a few
+ * huge keys, and a round 50 says more than a searched 37.
  */
-const summary_ROW_BUDGETS = [Number.POSITIVE_INFINITY, 1000, 200, 50, 10, 0];
+const MIN_SEARCHED_ROWS = 1000;
+const ROW_STEP = 100;
+const SMALL_ROW_BUDGETS = [200, 50, 10, 0];
 function fitsSummary(text) {
     return Buffer.byteLength(text, 'utf8') <= MAX_SUMMARY_BYTES;
 }
 function renderSummary(input) {
-    let body = '';
-    for (const [step, maxRows] of summary_ROW_BUDGETS.entries()) {
-        body = summary_renderWithin(input, maxRows, step > 0);
+    const full = summary_renderWithin(input, Number.POSITIVE_INFINITY, false);
+    if (fitsSummary(full))
+        return full;
+    const at = (rows) => summary_renderWithin(input, rows, true);
+    let body = at(MIN_SEARCHED_ROWS);
+    if (fitsSummary(body)) {
+        // No list has more rows than there are issues, so that many does not
+        // fit either: it renders what `full` did, plus the note.
+        let fits = MIN_SEARCHED_ROWS;
+        let fails = Math.max(rowCeiling(input), fits + 1);
+        while (fails - fits > 1) {
+            const mid = Math.floor((fits + fails) / 2);
+            if (fitsSummary(at(mid)))
+                fits = mid;
+            else
+                fails = mid;
+        }
+        const round = at(fits - (fits % ROW_STEP));
+        return fitsSummary(round) ? round : at(fits);
+    }
+    for (const maxRows of SMALL_ROW_BUDGETS) {
+        body = at(maxRows);
         if (fitsSummary(body))
             return body;
     }
     return cutToFit(body, "_Summary truncated to fit GitHub's 1 MiB limit._", fitsSummary);
+}
+/** At least as many rows as the longest list has. */
+function rowCeiling(input) {
+    return (input.blocking.length +
+        carriedIssues(input).length +
+        warningIssues(input).length +
+        input.fixed.length);
 }
 function summary_renderWithin(input, maxRows, shortened) {
     const languages = input.result.languages;
@@ -73914,6 +75062,7 @@ function renderParseErrors(errors) {
 
 
 
+
 /** Action outputs have a size limit; the full report lives in the job summary. */
 const MAX_REPORT_OUTPUT = 50_000;
 /**
@@ -73924,6 +75073,11 @@ const MAX_REPORT_OUTPUT = 50_000;
  * them in one place is what keeps that promise honest.
  */
 async function runAction(rt) {
+    // Every plain log line, notices included, goes through here: see inertLine.
+    return run_settle({ ...rt, info: (message) => rt.info(inertLine(message)) });
+}
+/** `runAction`, with a runtime whose log is already safe to write to. */
+async function run_settle(rt) {
     try {
         return await run_check(rt);
     }
@@ -73954,6 +75108,7 @@ async function run_check(rt) {
     const caveats = [];
     let warned = 0;
     const result = rt.lint(inputs, {
+        onNotice: (message) => rt.info(message),
         onWarning: (message, topic) => {
             warned++;
             if (topic === 'comparison')
@@ -74180,6 +75335,7 @@ function commentInstance(rt) {
 
 
 
+
 /**
  * The entry point, and nothing else: it wires the real runner into
  * `runAction`, which holds every decision and is tested against fakes.
@@ -74221,7 +75377,9 @@ function runLint(inputs, hooks) {
             pushBefore: github_context.payload.before,
         }),
         allowFetch: true,
-        onNotice: (message) => info(message),
+        // Through the run's log, which keeps a path in a notice from starting a
+        // line the runner reads as a workflow command.
+        onNotice: hooks.onNotice,
         // Through the run, which annotates every warning and puts one about the
         // comparison on the comment and the summary as well.
         onWarning: hooks.onWarning,
@@ -74233,8 +75391,9 @@ async function writeSummary(markdown) {
         await summary.addRaw(markdown).write();
     }
     catch (error) {
-        // No $GITHUB_STEP_SUMMARY (a local act run, say). The log still gets it.
-        info(markdown);
+        // No $GITHUB_STEP_SUMMARY (a local act run, say). The log still gets it,
+        // every line inert: the summary quotes keys and paths from the checkout.
+        info(inertText(markdown));
         debug(`could not write the job summary: ${error.message}`);
     }
 }
