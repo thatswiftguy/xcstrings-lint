@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { ConfigError } from '../src/core/config.js'
 import { BaseRefError, exitCodeFor, lint } from '../src/lint.js'
+import { branchRepo, git as gitIn, withTempDir } from './git-fixture.js'
 import { fixturePath } from './helpers.js'
 
 /**
@@ -501,5 +502,93 @@ describe('comparing against a base branch', () => {
         expect(exitCodeFor(result)).toBe(2)
       },
     )
+  })
+})
+
+describe('a base with a catalog that cannot be read', () => {
+  const translatedOnly = catalog({
+    done: { localizations: { en: unit('translated', 'D'), de: unit('translated', 'De') } },
+  })
+  const withGap = catalog({
+    done: { localizations: { en: unit('translated', 'D'), de: unit('translated', 'De') } },
+    gap: { localizations: { en: unit('translated', 'G') } },
+  })
+  // Merge-conflict markers committed to the base branch.
+  const conflicted = '{\n<<<<<<< HEAD\n  "sourceLanguage": "en"\n=======\n>>>>>>> other\n}\n'
+
+  it('only costs full mode the new/pre-existing split', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': translatedOnly })
+      const base = gitIn(dir, 'rev-parse', 'main')
+      const notices: string[] = []
+      const result = run(dir, { baseRef: 'main', onNotice: (m) => notices.push(m) })
+      // The repair this pull request makes is exactly what should pass.
+      expect(result.parseErrors).toEqual([])
+      expect(result.report.comparedToBase).toBe(false)
+      expect(exitCodeFor(result)).toBe(0)
+      expect(notices.join('\n')).toContain(`could not read 1 catalog file(s) at ${base}`)
+      expect(notices.join('\n')).toContain('App/L.xcstrings (invalid JSON')
+    })
+  })
+
+  it('still blocks on the gaps in full mode', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': withGap })
+      const result = run(dir, { baseRef: 'main' })
+      expect(result.parseErrors).toEqual([])
+      expect(result.report.blocking.map((i) => i.key)).toEqual(['gap'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('does not stop the push that merges the repair', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': translatedOnly })
+      const before = gitIn(dir, 'rev-parse', 'main')
+      const result = run(dir, { base: { commit: before } })
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('passes a change that deletes the broken catalog, in both modes', () => {
+    withTempDir((dir) => {
+      const broken = '{ "sourceLanguage": "en", '
+      branchRepo(dir, { 'App/L.xcstrings': translatedOnly, 'Legacy/Broken.xcstrings': broken }, {})
+      gitIn(dir, 'rm', '--quiet', 'Legacy/Broken.xcstrings')
+      gitIn(dir, 'commit', '--quiet', '-m', 'drop the broken catalog')
+      for (const mode of ['full', 'ratchet'] as const) {
+        const result = run(dir, { baseRef: 'main', mode })
+        expect(result.parseErrors, mode).toEqual([])
+        expect(exitCodeFor(result), mode).toBe(0)
+      }
+    })
+  })
+
+  it('stops ratchet mode, saying the bad copy is on the base', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/L.xcstrings': conflicted }, { 'App/L.xcstrings': translatedOnly })
+      const base = gitIn(dir, 'rev-parse', 'main')
+      const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+      expect(exitCodeFor(result)).toBe(2)
+      expect(result.parseErrors).toHaveLength(1)
+      const [error] = result.parseErrors
+      expect(error!.file).toBe('App/L.xcstrings')
+      expect(error!.message).toMatch(
+        new RegExp(`^unreadable at ${base}, the base this change is compared against: invalid`),
+      )
+      expect(error!.message).toContain('mode: full')
+      // The line is the base copy's; pointing at it in this file would mislead.
+      expect(error!.line).toBeUndefined()
+    })
+  })
+
+  it('still stops on a catalog this change breaks', () => {
+    withTempDir((dir) => {
+      branchRepo(dir, { 'App/L.xcstrings': translatedOnly }, { 'App/L.xcstrings': conflicted })
+      const result = run(dir, { baseRef: 'main' })
+      expect(result.parseErrors.map((e) => e.file)).toEqual(['App/L.xcstrings'])
+      expect(result.parseErrors[0]!.line).toBe(2)
+      expect(exitCodeFor(result)).toBe(2)
+    })
   })
 })

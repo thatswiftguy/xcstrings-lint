@@ -1,5 +1,5 @@
 import type { AnalysisResult } from './analyze.js'
-import type { CatalogParseError, Issue, IssueClass, ReportedSeverity } from './types.js'
+import type { Issue, IssueClass, ReportedSeverity } from './types.js'
 
 /**
  * Telling a developer which problems are theirs.
@@ -67,13 +67,10 @@ export interface Comparison {
   preExisting: Issue[]
   /** Issues the base had and head does not. Shown as credit, never as a gate. */
   fixed: Issue[]
-  /** Parse failures on the base side, which make the comparison untrustworthy. */
-  baseErrors: CatalogParseError[]
 }
 
 export interface CompareOptions {
   baseLabel: string
-  baseErrors?: CatalogParseError[]
 }
 
 /**
@@ -130,7 +127,6 @@ export function compareIssues(
     newIssues: head.issues.filter((issue) => !matched.has(issue)),
     preExisting: head.issues.filter((issue) => matched.has(issue)),
     fixed: base.issues.filter((issue) => leftOver.has(issue)),
-    baseErrors: options.baseErrors ?? [],
   }
 }
 

@@ -11,7 +11,7 @@ import {
   sparseCheckoutExclusions,
   type BaseTarget,
 } from './core/revision.js'
-import type { CatalogParseError, Issue } from './core/types.js'
+import { CatalogParseError, type Issue } from './core/types.js'
 import type { ReportInput } from './report/model.js'
 
 /**
@@ -57,6 +57,10 @@ export interface LintResult {
   /**
    * Files that could not be read at all. Always fatal (exit 2): reporting 100%
    * coverage for a file we failed to parse would be worse than stopping.
+   *
+   * Files in the working tree, plus -- in ratchet mode only -- a file whose
+   * copy on the base could not be read while head still has it: see
+   * `unreadableOnBase`.
    */
   parseErrors: CatalogParseError[]
 }
@@ -106,15 +110,12 @@ export function lint(options: LintOptions): LintResult {
   const comparison = baseline
     ? compareIssues(result, analyze(baseline.scan.catalogs, config), {
         baseLabel: baseline.label,
-        baseErrors: baseline.scan.errors,
       })
     : undefined
 
   return {
     config,
-    // A base we could not parse makes every head issue look new, so it is just
-    // as fatal as one on our own side.
-    parseErrors: [...head.errors, ...(comparison?.baseErrors ?? [])],
+    parseErrors: [...head.errors, ...unreadableOnBase(baseline, head.matched)],
     report: buildReport(result, {
       config,
       mode,
@@ -128,6 +129,38 @@ export function lint(options: LintOptions): LintResult {
 interface Baseline {
   label: string
   scan: ReturnType<typeof scan>
+}
+
+/**
+ * Base files ratchet mode could not read, as errors that say the bad copy is
+ * the base's.
+ *
+ * Ratchet stops on these rather than calling every issue in the file new: it
+ * has nothing to compare the file with, and failing a change for a hundred
+ * problems it did not introduce is the one thing it exists not to do. But the
+ * file is broken on the base, not here -- the line is the base copy's, and the
+ * copy here may parse fine -- so the message says so and carries no line.
+ *
+ * A file this change deleted is not one of them: nothing at head can look new
+ * for want of it, and stopping would leave no way to merge the deletion.
+ */
+function unreadableOnBase(
+  baseline: Baseline | undefined,
+  headFiles: string[],
+): CatalogParseError[] {
+  if (!baseline) return []
+  const atHead = new Set(headFiles)
+  return baseline.scan.errors
+    .filter((error) => atHead.has(error.file))
+    .map(
+      (error) =>
+        new CatalogParseError(
+          error.file,
+          `unreadable at ${baseline.label}, the base this change is compared against: ` +
+            `${error.message}. Ratchet mode has nothing to compare this file with, so check ` +
+            'the change that repairs it with mode: full.',
+        ),
+    )
 }
 
 /**
@@ -157,7 +190,9 @@ function noticeSparseCheckout(
  * In ratchet mode a missing base is fatal: without it there is nothing to
  * ratchet against and passing everything would be a lie. In full mode it is
  * only a notice -- the check still works, it just cannot say which problems are
- * new, so a local run or a `schedule` event degrades instead of failing.
+ * new, so a local run or a `schedule` event degrades instead of failing. A base
+ * with a file that cannot be read is the same: in full mode it costs the split,
+ * never the run.
  */
 function resolveBaseline(
   options: LintOptions,
@@ -199,13 +234,27 @@ function resolveBaseline(
     // outside a sparse checkout reads as fixed by this change.
     exclude: sparse ? (path) => sparse.has(path) : undefined,
   })
+  let scanned: ReturnType<typeof scan>
   try {
-    return { label: revision, scan: scan(files, config) }
+    scanned = scan(files, config)
   } catch (error) {
     // The revision resolved but its files could not even be listed.
     if (error instanceof BaseRefError) return unavailable(error.message)
     throw error
   }
+
+  // Full mode blocks on every issue whatever the base says, so a broken file
+  // there must not stop the run: that exited 2 on the very pull request that
+  // repaired it, and again on the push that merged it. The whole split goes,
+  // not just that file's, or everything in it would be labelled new.
+  if (mode === 'full' && scanned.errors.length > 0) {
+    const which = scanned.errors.map((error) => `${error.file} (${error.message})`).join('; ')
+    return unavailable(
+      `could not read ${scanned.errors.length} catalog file(s) at ${revision}, the base this ` +
+        `change is compared against: ${which}`,
+    )
+  }
+  return { label: revision, scan: scanned }
 }
 
 export interface BuildReportOptions {
