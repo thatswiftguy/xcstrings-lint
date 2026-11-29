@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { analyze } from '../src/core/analyze.js'
 import { compareIssues, issueIdentity, unifiedLanguages } from '../src/core/compare.js'
-import { defaultConfig, type ResolvedConfig } from '../src/core/config.js'
+import { defaultConfig, parseConfig, type ResolvedConfig } from '../src/core/config.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import { buildReport } from '../src/lint.js'
 import { renderComment } from '../src/report/comment.js'
@@ -35,8 +35,13 @@ interface Sides {
 }
 
 function compare(sides: Sides, resolved: ResolvedConfig = config) {
-  const baseCatalogs = [parseXcstrings('App/L.xcstrings', catalog(sides.base))]
-  const headCatalogs = [parseXcstrings('App/L.xcstrings', catalog(sides.head))]
+  return compareText({ base: catalog(sides.base), head: catalog(sides.head) }, resolved)
+}
+
+/** Both sides as catalog text, for the shapes a table of cells cannot express. */
+function compareText(sides: { base: string; head: string }, resolved: ResolvedConfig = config) {
+  const baseCatalogs = [parseXcstrings('App/L.xcstrings', sides.base)]
+  const headCatalogs = [parseXcstrings('App/L.xcstrings', sides.head)]
   const languages = unifiedLanguages(headCatalogs, baseCatalogs)
   const head = analyze(headCatalogs, resolved, { languages })
   const base = analyze(baseCatalogs, resolved, { languages })
@@ -45,6 +50,33 @@ function compare(sides: Sides, resolved: ResolvedConfig = config) {
     comparison: compareIssues(head, base, { baseLabel: 'origin/main' }),
   }
 }
+
+/** Catalog text, with each localization given in its JSON shape. */
+const text = (strings: Record<string, Record<string, unknown>>): string =>
+  JSON.stringify(
+    {
+      sourceLanguage: 'en',
+      strings: Object.fromEntries(
+        Object.entries(strings).map(([key, localizations]) => [
+          key,
+          { extractionState: 'manual', localizations },
+        ]),
+      ),
+    },
+    null,
+    2,
+  )
+const unit = (value: string, state = 'translated') => ({ stringUnit: { state, value } })
+const plural = (branches: Record<string, string>) => ({
+  variations: {
+    plural: Object.fromEntries(
+      Object.entries(branches).map(([branch, value]) => [branch, unit(value)]),
+    ),
+  },
+})
+
+const describeIssue = (issue: Issue) =>
+  `${issue.severity}:${issue.class}:${issue.key}:${issue.language}`
 
 const keysOf = (issues: Issue[]) => [...new Set(issues.map((i) => i.key))].sort()
 
@@ -74,10 +106,12 @@ describe('what counts as new', () => {
   it('does not call a state change a fresh regression', () => {
     // `new` and `empty` are two states of the same untranslated string. Moving
     // between them must not read as a newly introduced problem.
-    const base = { a: { en: 'A', de: '' } }
-    const { comparison } = compare({ base, head: base })
+    const { comparison } = compareText({
+      base: text({ a: { en: unit('A'), de: unit('A', 'new') } }),
+      head: text({ a: { en: unit('A'), de: unit('', 'new') } }),
+    })
     expect(comparison.newIssues).toEqual([])
-    expect(keysOf(comparison.preExisting)).toEqual(['a'])
+    expect(comparison.preExisting.map(describeIssue)).toEqual(['error:empty:a:de'])
   })
 
   it('gives each structural class its own identity', () => {
@@ -91,9 +125,32 @@ describe('what counts as new', () => {
       message: '',
     }
     expect(issueIdentity({ ...missing, class: 'empty' })).toBe(issueIdentity(missing))
+    expect(issueIdentity({ ...missing, class: 'new' })).toBe(issueIdentity(missing))
+    expect(issueIdentity({ ...missing, class: 'stale' })).toBe(
+      issueIdentity({ ...missing, class: 'needsReview' }),
+    )
+    // A flagged string is translated, so losing it is a different gap.
+    expect(issueIdentity({ ...missing, class: 'needsReview' })).not.toBe(issueIdentity(missing))
     expect(issueIdentity({ ...missing, class: 'formatSpecifier' })).not.toBe(issueIdentity(missing))
     expect(issueIdentity({ ...missing, class: 'pluralCoverage' })).not.toBe(
       issueIdentity({ ...missing, class: 'formatSpecifier' }),
+    )
+  })
+
+  it('tells two issues of one class apart by fingerprint, never by line', () => {
+    const issue: Issue = {
+      class: 'formatSpecifier',
+      severity: 'error',
+      catalog: 'a',
+      key: 'k',
+      language: 'de',
+      loc: { file: 'a', line: 1 },
+      message: 'line 1',
+      fingerprint: 'plural.one',
+    }
+    expect(issueIdentity({ ...issue, fingerprint: 'plural.other' })).not.toBe(issueIdentity(issue))
+    expect(issueIdentity({ ...issue, loc: { file: 'a', line: 9 }, message: 'line 9' })).toBe(
+      issueIdentity(issue),
     )
   })
 
@@ -106,6 +163,179 @@ describe('what counts as new', () => {
     })
     expect(keysOf(comparison.newIssues)).toEqual(['a', 'b'])
     expect(comparison.fixed).toEqual([])
+  })
+})
+
+describe('a change that makes an existing problem worse', () => {
+  const ratchet = (sides: { base: string; head: string }, resolved: ResolvedConfig = config) => {
+    const { head, comparison } = compareText(sides, resolved)
+    return buildReport(head, {
+      config: resolved,
+      mode: 'ratchet',
+      threshold: 100,
+      filesScanned: 1,
+      comparison,
+    })
+  }
+
+  it.each([
+    ['removes', {}, 'missing'],
+    ['empties', { de: unit('', 'needs_review') }, 'empty'],
+    ['resets to new', { de: unit('Kasse', 'new') }, 'new'],
+  ])('blocks a change that %s a needs_review translation', (_, de, expected) => {
+    // needs_review still counts as translated: the string the user saw is gone.
+    const input = ratchet({
+      base: text({
+        Checkout: { en: unit('Checkout'), de: unit('Kasse', 'needs_review'), fr: unit('Caisse') },
+      }),
+      head: text({ Checkout: { en: unit('Checkout'), fr: unit('Caisse'), ...de } }),
+    })
+    expect(input.blocking.map(describeIssue)).toEqual([`error:${expected}:Checkout:de`])
+    expect(input.newIssues.map(describeIssue)).toEqual([`error:${expected}:Checkout:de`])
+    expect(input.preExisting).toEqual([])
+    expect(input.passed).toBe(false)
+    expect(renderComment(input)).not.toContain('No new localization issues')
+  })
+
+  it('blocks a change that removes a stale translation', () => {
+    const input = ratchet({
+      base: text({
+        Checkout: { en: unit('Checkout'), de: unit('Kasse', 'stale'), fr: unit('Caisse') },
+      }),
+      head: text({ Checkout: { en: unit('Checkout'), fr: unit('Caisse') } }),
+    })
+    expect(input.blocking.map(describeIssue)).toEqual(['error:missing:Checkout:de'])
+  })
+
+  it('credits a translation that arrives flagged for review', () => {
+    const done = { en: unit('Done'), de: unit('Fertig'), fr: unit('Fini') }
+    const input = ratchet({
+      base: text({ Checkout: { en: unit('Checkout'), fr: unit('Caisse') }, Done: done }),
+      head: text({
+        Checkout: { en: unit('Checkout'), de: unit('Kasse', 'needs_review'), fr: unit('Caisse') },
+        Done: done,
+      }),
+    })
+    expect(input.fixed.map(describeIssue)).toEqual(['error:missing:Checkout:de'])
+    expect(input.newIssues.map(describeIssue)).toEqual(['warn:needsReview:Checkout:de'])
+    expect(input.blocking).toEqual([])
+    expect(input.passed).toBe(true)
+  })
+
+  it('blocks a width warning that becomes a crash', () => {
+    const input = ratchet({
+      base: text({ items: { en: unit('You have %lld items'), de: unit('Sie haben %d Artikel') } }),
+      head: text({ items: { en: unit('You have %lld items'), de: unit('Sie haben %@ Artikel') } }),
+    })
+    expect(input.blocking.map(describeIssue)).toEqual(['error:formatSpecifier:items:de'])
+    expect(input.preExisting).toEqual([])
+  })
+
+  it('blocks a crash in one plural branch beside a width warning in another', () => {
+    const input = ratchet({
+      base: text({
+        files: {
+          en: plural({ one: '%lld file', other: '%lld files' }),
+          de: plural({ one: '%d Datei', other: '%lld Dateien' }),
+        },
+      }),
+      head: text({
+        files: {
+          en: plural({ one: '%lld file', other: '%lld files' }),
+          de: plural({ one: '%d Datei', other: '%@ Dateien' }),
+        },
+      }),
+    })
+    expect(input.blocking.map((issue) => issue.message)).toEqual([
+      'de [plural.other]: expected %lld at position 1, found %@',
+    ])
+    expect(input.preExisting.map((issue) => issue.severity)).toEqual(['warn'])
+  })
+
+  it('blocks a second crash on a key that already had one', () => {
+    const input = ratchet({
+      base: text({
+        files: {
+          en: plural({ one: '%lld file', other: '%lld files' }),
+          de: plural({ one: '%@ Datei', other: '%lld Dateien' }),
+        },
+      }),
+      head: text({
+        files: {
+          en: plural({ one: '%lld file', other: '%lld files' }),
+          de: plural({ one: '%@ Datei', other: '%@ Dateien' }),
+        },
+      }),
+    })
+    expect(input.blocking).toHaveLength(1)
+    expect(input.blocking[0]!.message).toContain('plural.other')
+    expect(input.preExisting).toHaveLength(1)
+  })
+
+  it('tells a newly short plural group from the one that was already short', () => {
+    const counted = (files: Record<string, string>, folders: Record<string, string>) => ({
+      stringUnit: { state: 'translated', value: '%1$#@files@ in %2$#@folders@' },
+      substitutions: {
+        files: { argNum: 1, formatSpecifier: 'lld', ...plural(files) },
+        folders: { argNum: 2, formatSpecifier: 'lld', ...plural(folders) },
+      },
+    })
+    const en = counted({ one: 'file', other: 'files' }, { one: 'folder', other: 'folders' })
+    const complete = { one: 'plik', few: 'pliki', many: 'plików', other: 'pliku' }
+    const short = { one: 'plik', few: 'pliki', other: 'pliku' }
+    const head = text({ count: { en, pl: counted(short, short) } })
+    const { comparison } = compareText({
+      base: text({ count: { en, pl: counted(complete, short) } }),
+      head,
+    })
+
+    // Both say "pl is missing the many plural category"; where they are differs.
+    const lineOf = (name: string) =>
+      head.slice(0, head.indexOf(`"${name}"`, head.indexOf('"pl"'))).split('\n').length
+    const plurals = (issues: Issue[]) =>
+      issues.filter((issue) => issue.class === 'pluralCoverage').map((issue) => issue.loc.line)
+    expect(plurals(comparison.newIssues)).toEqual([lineOf('files')])
+    expect(plurals(comparison.preExisting)).toEqual([lineOf('folders')])
+  })
+
+  it('blocks a key declared once more than it already was', () => {
+    const declare = (times: number) =>
+      '{ "sourceLanguage": "en", "strings": {\n' +
+      Array.from({ length: times }, (_, i) => `  "Save": { "comment": "${i}" }`).join(',\n') +
+      '\n} }'
+    const { comparison } = compareText({ base: declare(2), head: declare(3) })
+    expect(comparison.newIssues.map(describeIssue)).toEqual(['error:duplicateKey:Save:undefined'])
+    expect(comparison.preExisting).toHaveLength(1)
+  })
+
+  it('does not call an existing problem new because the lines around it moved', () => {
+    const body = (above: string) =>
+      `{ "sourceLanguage": "en", "strings": {\n${above}` +
+      '  "Save": { "comment": "first" },\n  "Save": { "comment": "second" },\n' +
+      '  "items": { "localizations": {\n' +
+      '    "en": { "stringUnit": { "state": "translated", "value": "You have %lld items" } },\n' +
+      '    "de": { "stringUnit": { "state": "translated", "value": "Sie haben %d Artikel" } }\n' +
+      '  } }\n} }'
+    const { comparison } = compareText({
+      base: body(''),
+      head: body('  "Intro": { "shouldTranslate": false },\n\n\n'),
+    })
+    expect(comparison.newIssues).toEqual([])
+    expect(comparison.preExisting.map((issue) => issue.class)).toEqual(
+      expect.arrayContaining(['duplicateKey', 'formatSpecifier']),
+    )
+  })
+
+  it('blocks emptying a string that was only a warning while new', () => {
+    // With `warnOn: [new]` a `new` string may ship and an empty one may not.
+    const input = ratchet(
+      {
+        base: text({ a: { en: unit('A'), de: unit('A', 'new') } }),
+        head: text({ a: { en: unit('A'), de: unit('', 'new') } }),
+      },
+      parseConfig('failOn: [missing, empty]\nwarnOn: [new]\n'),
+    )
+    expect(input.blocking.map(describeIssue)).toEqual(['error:empty:a:de'])
   })
 })
 

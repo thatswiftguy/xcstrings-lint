@@ -418,6 +418,31 @@ describe('comparing against a base branch', () => {
     })
   })
 
+  it('blocks a branch that deletes a translation the base had flagged for review', () => {
+    const flagged = catalog({
+      Checkout: {
+        localizations: {
+          en: unit('translated', 'Checkout'),
+          de: unit('needs_review', 'Kasse'),
+          fr: unit('translated', 'Caisse'),
+        },
+      },
+    })
+    const removed = catalog({
+      Checkout: {
+        localizations: { en: unit('translated', 'Checkout'), fr: unit('translated', 'Caisse') },
+      },
+    })
+    withRepo({ 'App/L.xcstrings': flagged }, { 'App/L.xcstrings': removed }, (dir) => {
+      const result = run(dir, { baseRef: 'main', mode: 'ratchet' })
+      expect(result.report.blocking.map((i) => [i.class, i.key, i.language])).toEqual([
+        ['missing', 'Checkout', 'de'],
+      ])
+      expect(result.report.preExisting).toEqual([])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
   it('degrades to no comparison in full mode when the base cannot be resolved', () => {
     withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
       const notices: string[] = []

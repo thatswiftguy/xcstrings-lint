@@ -1,5 +1,5 @@
 import type { AnalysisResult } from './analyze.js'
-import type { CatalogParseError, Issue } from './types.js'
+import type { CatalogParseError, Issue, IssueClass, ReportedSeverity } from './types.js'
 
 /**
  * Telling a developer which problems are theirs.
@@ -18,25 +18,45 @@ import type { CatalogParseError, Issue } from './types.js'
 /**
  * Identity of an issue for comparison purposes.
  *
- * The five state classes share one identity per (catalog, key, language),
- * because they are mutually exclusive states of the same pair -- a translation
- * that goes from `new` to `empty` is still the same untranslated string and
- * must not register as a fresh regression. Every other class gets its own
- * identity, because a format-specifier break in an already-`needs_review`
- * string is genuinely a new problem.
+ * `missing`, `empty` and `new` share one identity per (catalog, key, language),
+ * because they are mutually exclusive states of the same untranslated string --
+ * a translation that goes from `new` to `empty` is still the same untranslated
+ * string and must not register as a fresh regression. `needsReview` and
+ * `stale` share another: those strings are translated, only flagged, so losing
+ * one is a new gap rather than the same one in a different state.
+ *
+ * Every other class gets its own identity, because a format-specifier break in
+ * an already-`needs_review` string is genuinely a new problem. Within a class,
+ * a rule's `fingerprint` tells apart two issues on the same pair -- a crash in
+ * `plural.other` is not the width warning already on `plural.one`. Never the
+ * message or the location: both carry line numbers, and Xcode reflows the file.
  */
 export function issueIdentity(issue: Issue): string {
-  const group =
-    issue.class === 'missing' ||
-    issue.class === 'empty' ||
-    issue.class === 'new' ||
-    issue.class === 'needsReview' ||
-    issue.class === 'stale'
-      ? 'state'
-      : issue.class
   // JSON-encoded so no separator can collide with a path, key or language.
-  return JSON.stringify([issue.catalog, issue.key, issue.language ?? null, group])
+  return JSON.stringify([
+    issue.catalog,
+    issue.key,
+    issue.language ?? null,
+    identityGroup(issue.class),
+    issue.fingerprint ?? null,
+  ])
 }
+
+function identityGroup(issueClass: IssueClass): string {
+  switch (issueClass) {
+    case 'missing':
+    case 'empty':
+    case 'new':
+      return 'incomplete'
+    case 'needsReview':
+    case 'stale':
+      return 'flagged'
+    default:
+      return issueClass
+  }
+}
+
+const SEVERITY_RANK: Record<ReportedSeverity, number> = { warn: 1, error: 2 }
 
 export interface Comparison {
   /** Revision the working tree was compared against, e.g. `origin/main`. */
@@ -56,26 +76,60 @@ export interface CompareOptions {
   baseErrors?: CatalogParseError[]
 }
 
+/**
+ * Split head's issues into new and pre-existing.
+ *
+ * Compared as multisets, not sets: once a pair had one duplicate declaration
+ * or one broken plural branch, a second one used to match the first and pass
+ * as pre-existing. Each base issue now vouches for one head issue at most.
+ *
+ * And only for one at most as severe as itself. A warning on the base does not
+ * make an error on the same identity old news -- that is the change making it
+ * worse, which is exactly what the gate is for. That holds inside the
+ * untranslated group too: with `warnOn: [new]`, a `new` string can ship and an
+ * empty one cannot, so emptying it is the change's doing.
+ */
 export function compareIssues(
   head: AnalysisResult,
   base: AnalysisResult,
   options: CompareOptions,
 ): Comparison {
-  const baseIdentities = new Set(base.issues.map(issueIdentity))
-  const headIdentities = new Set(head.issues.map(issueIdentity))
-
-  const newIssues: Issue[] = []
-  const preExisting: Issue[] = []
-  for (const issue of head.issues) {
-    if (baseIdentities.has(issueIdentity(issue))) preExisting.push(issue)
-    else newIssues.push(issue)
+  const unmatched = new Map<string, Issue[]>()
+  for (const issue of base.issues) {
+    const identity = issueIdentity(issue)
+    const pool = unmatched.get(identity)
+    if (pool) pool.push(issue)
+    else unmatched.set(identity, [issue])
   }
 
+  // Errors claim their match first. A warning can be vouched for by a base
+  // error, but an error only by an error, so letting a warning go first could
+  // take the one base issue that would have made the error pre-existing.
+  const bySeverity = [...head.issues].sort(
+    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity],
+  )
+  const matched = new Set<Issue>()
+  for (const issue of bySeverity) {
+    const pool = unmatched.get(issueIdentity(issue))
+    if (!pool) continue
+    const rank = SEVERITY_RANK[issue.severity]
+    // A base issue of the same severity before a more severe one, so that what
+    // is left over -- and credited as fixed -- is what actually went away.
+    let index = pool.findIndex((candidate) => SEVERITY_RANK[candidate.severity] === rank)
+    if (index === -1) {
+      index = pool.findIndex((candidate) => SEVERITY_RANK[candidate.severity] > rank)
+    }
+    if (index === -1) continue
+    pool.splice(index, 1)
+    matched.add(issue)
+  }
+
+  const leftOver = new Set([...unmatched.values()].flat())
   return {
     baseLabel: options.baseLabel,
-    newIssues,
-    preExisting,
-    fixed: base.issues.filter((issue) => !headIdentities.has(issueIdentity(issue))),
+    newIssues: head.issues.filter((issue) => !matched.has(issue)),
+    preExisting: head.issues.filter((issue) => matched.has(issue)),
+    fixed: base.issues.filter((issue) => leftOver.has(issue)),
     baseErrors: options.baseErrors ?? [],
   }
 }

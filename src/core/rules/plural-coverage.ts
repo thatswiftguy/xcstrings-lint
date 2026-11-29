@@ -1,5 +1,9 @@
 import { missingPluralCategories } from '../cldr-plurals.js'
-import { findVariationGroups, leafPathLabel } from '../parse/value-node.js'
+import {
+  findVariationGroups,
+  leafPathLabel,
+  type FoundVariationGroup,
+} from '../parse/value-node.js'
 import type { Localization } from '../types.js'
 import type { Rule } from './rule.js'
 
@@ -31,7 +35,8 @@ export const pluralCoverageRule: Rule = {
           // than silence.
           if (!known || missing.length === 0) continue
 
-          const where = found.path.length > 0 ? ` [${leafPathLabel(found.path)}]` : ''
+          const label = leafPathLabel(found.path)
+          const where = found.path.length > 0 ? ` [${label}]` : ''
           report({
             class: 'pluralCoverage',
             key: entry.key,
@@ -41,6 +46,10 @@ export const pluralCoverageRule: Rule = {
               missing.length === 1 ? 'category' : 'categories'
             }`,
             detail: `has ${supplied.sort().join(', ')}`,
+            // Which group: a string with two pluralising arguments has one per
+            // substitution, and the second one breaking is a new problem even
+            // when the first was already short a category.
+            fingerprint: JSON.stringify([found.substitution ?? null, label]),
           })
         }
       }
@@ -49,18 +58,21 @@ export const pluralCoverageRule: Rule = {
 }
 
 /**
- * Plural groups on the localization itself and inside every substitution.
+ * Plural groups on the localization itself and inside every substitution,
+ * each with the name of the substitution it is in.
  *
  * A String Catalog puts the plural branches of a multi-argument string in the
  * substitution table rather than on the localization, so a walk that skipped
  * substitutions would find nothing in exactly the strings most likely to be
  * wrong.
  */
-function pluralGroups(localization: Localization) {
+function pluralGroups(
+  localization: Localization,
+): Array<FoundVariationGroup & { substitution?: string }> {
   return [
     ...findVariationGroups(localization, 'plural'),
-    ...Object.values(localization.substitutions ?? {}).flatMap((s) =>
-      findVariationGroups(s, 'plural'),
+    ...Object.entries(localization.substitutions ?? {}).flatMap(([substitution, node]) =>
+      findVariationGroups(node, 'plural').map((found) => ({ ...found, substitution })),
     ),
   ]
 }
