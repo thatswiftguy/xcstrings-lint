@@ -615,6 +615,27 @@ describe('comparing against a base branch', () => {
     )
   })
 
+  it('says that ratchet mode does not apply a threshold that was set', () => {
+    // Regression: `mode: ratchet` with `threshold: 90` passed with de at 50%
+    // and said nothing, and the summary showed the threshold with a tick.
+    withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': before }, (dir) => {
+      const said = (options: Partial<Parameters<typeof lint>[0]>) => {
+        const warnings: string[] = []
+        const result = run(dir, { baseRef: 'main', onWarning: (m) => warnings.push(m), ...options })
+        return { warnings, passed: result.report.passed }
+      }
+      const ratchet = said({ mode: 'ratchet', threshold: 90 })
+      expect(ratchet.warnings).toEqual([
+        'threshold 90% is not applied in ratchet mode, which blocks only on new issues. ' +
+          'Use mode: full to gate on coverage.',
+      ])
+      // Still the gate it documents: nothing new, so it passes.
+      expect(ratchet.passed).toBe(true)
+      expect(said({ mode: 'ratchet' }).warnings).toEqual([])
+      expect(said({ mode: 'full', threshold: 90 }).warnings).toEqual([])
+    })
+  })
+
   it('degrades to no comparison in full mode when the base cannot be resolved', () => {
     withRepo({ 'App/L.xcstrings': before }, { 'App/L.xcstrings': after }, (dir) => {
       const notices: string[] = []

@@ -117,6 +117,18 @@ export function lint(options: LintOptions): LintResult {
   const sparse = sparseCheckoutExclusions(options.cwd)
   if (sparse) noticeSparseCheckout(sparse, config, options.onNotice)
 
+  // Ratchet gates on what a change introduced, never on coverage (see
+  // buildReport). A threshold set alongside it is a second gate the reader
+  // expects and does not get, so say so where the run is read. 100 is the
+  // action's default, which nobody had to write.
+  if (mode === 'ratchet' && threshold !== 100) {
+    const warn = options.onWarning ?? options.onNotice
+    warn?.(
+      `threshold ${threshold}% is not applied in ratchet mode, which blocks only on new ` +
+        'issues. Use mode: full to gate on coverage.',
+    )
+  }
+
   const baseline = resolveBaseline(options, config, mode, sparse)
   const languages = unifiedLanguages(head.catalogs, baseline?.scan.catalogs ?? [])
   const result = analyze(head.catalogs, config, { languages })
