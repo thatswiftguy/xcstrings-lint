@@ -87,9 +87,13 @@ export interface LintHooks {
  * ones that fire while reading inputs, before the run even starts. Catching
  * them in one place is what keeps that promise honest.
  */
-export async function runAction(runtime: ActionRuntime): Promise<ExitCode> {
+export async function runAction(rt: ActionRuntime): Promise<ExitCode> {
   // Every plain log line, notices included, goes through here: see inertLine.
-  const rt: ActionRuntime = { ...runtime, info: (message) => runtime.info(inertLine(message)) }
+  return settle({ ...rt, info: (message) => rt.info(inertLine(message)) })
+}
+
+/** `runAction`, with a runtime whose log is already safe to write to. */
+async function settle(rt: ActionRuntime): Promise<ExitCode> {
   try {
     return await check(rt)
   } catch (error) {
