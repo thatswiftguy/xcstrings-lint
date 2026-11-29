@@ -457,8 +457,8 @@ the diff — a snapshot you update without reading is a test you deleted.
 
 GitHub Actions **does not build JavaScript actions**. It clones the repo and runs `node
 dist/index.js` immediately, with no `npm install`. So `ncc` bundles `src/main.ts` plus every runtime
-dependency into one 2.2 MB `dist/index.js`, and that file is committed. Conceptually: static
-linking.
+dependency into one `dist/index.js` of a few megabytes, and that file is committed. Conceptually:
+static linking.
 
 The failure mode with no iOS analogue is **`dist/` drifting from `src/`**, so the action silently
 runs yesterday's code. CI guards it by rebuilding and checking that nothing changed:
