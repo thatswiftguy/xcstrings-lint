@@ -10,6 +10,7 @@ import {
   git,
   initRepo,
   translated,
+  unit,
   withTempDir,
   writeFiles,
   type Files,
@@ -487,5 +488,84 @@ describe('where a legacy key is anchored', () => {
         expect(locOf(result, 'extra', 'en')).toBe('App/de.lproj/L.strings:2')
       },
     )
+  })
+})
+
+describe('required gates languages, and never hides one', () => {
+  const app = catalog({
+    'You have %lld new messages': {
+      localizations: {
+        en: unit('translated', 'You have %lld new messages'),
+        de: unit('translated', 'Sie haben %lld neue Nachrichten'),
+        fr: unit('translated', ''),
+        ja: unit('translated', '%@件の新着メッセージ'),
+      },
+    },
+    'Open settings': translated('en', 'de', 'ja'),
+  })
+  const classes = (issues: LintResult['report']['issues']) =>
+    issues.map((i) => `${i.severity} ${i.class} ${i.language ?? '-'}`)
+
+  it('reports a crash and an empty string in languages it does not list, as warnings', () => {
+    // Regression: `required: [de]` dropped ja and fr altogether, so a %lld
+    // read as %@ -- a crash -- passed with exit 0.
+    check({ 'App/L.xcstrings': app }, 'required: [de]', (result) => {
+      expect(classes(result.report.issues).sort()).toEqual([
+        'warn empty fr',
+        'warn formatSpecifier ja',
+        'warn missing fr',
+      ])
+      expect(result.report.blocking).toEqual([])
+      expect(result.report.result.languages).toEqual(['de', 'fr', 'ja'])
+      // fr is far below 100%, but only de is held to the threshold.
+      expect(result.report.shortfalls).toEqual([])
+      expect(exitCodeFor(result)).toBe(0)
+    })
+  })
+
+  it('blocks on the languages it lists', () => {
+    check({ 'App/L.xcstrings': app }, 'required: [de, ja]', (result) => {
+      expect(classes(result.report.blocking)).toEqual(['error formatSpecifier ja'])
+      expect(exitCodeFor(result)).toBe(1)
+    })
+  })
+
+  it('keeps the source language at its own severity', () => {
+    const plural = catalog({
+      '%lld items': {
+        localizations: {
+          en: { variations: { plural: { other: unit('translated', '%lld items') } } },
+          de: {
+            variations: {
+              plural: { one: unit('translated', '%lld Ding'), other: unit('translated', '%lld Dinge') },
+            },
+          },
+        },
+      },
+    })
+    check({ 'App/L.xcstrings': plural }, 'required: [de]\npluralCoverage: error', (result) => {
+      expect(classes(result.report.issues)).toEqual(['error pluralCoverage en'])
+    })
+  })
+
+  it('reports a new problem outside required as a new warning in ratchet mode', () => {
+    withTempDir((dir) => {
+      initRepo(dir)
+      const fine = catalog({
+        'You have %lld new messages': {
+          localizations: {
+            en: unit('translated', 'You have %lld new messages'),
+            de: unit('translated', 'Sie haben %lld neue Nachrichten'),
+            ja: unit('translated', '%lld件の新着メッセージ'),
+          },
+        },
+      })
+      commit(dir, { 'App/L.xcstrings': fine })
+      git(dir, 'checkout', '--quiet', '-b', 'feature')
+      commit(dir, { 'App/L.xcstrings': fine.replace('%lld件', '%@件') })
+      const result = run(dir, 'required: [de]', { baseRef: 'main', mode: 'ratchet' })
+      expect(classes(result.report.newIssues)).toEqual(['warn formatSpecifier ja'])
+      expect(exitCodeFor(result)).toBe(0)
+    })
   })
 })

@@ -106,10 +106,16 @@ describe('ignore rules', () => {
 })
 
 describe('required languages', () => {
-  it('gates only the listed languages', () => {
+  it('gates only the listed languages, and still checks the rest', () => {
+    // `required` is a gate, not a scope: de is not listed, so its problems
+    // are reported as warnings instead of disappearing.
     const { issues, languages } = run('issues.xcstrings', parseConfig('required: [fr]'))
-    expect(languages).toEqual(['fr'])
-    expect(issues.some((i) => i.language === 'de')).toBe(false)
+    expect(languages).toEqual(['de', 'fr'])
+    const german = issues.filter((i) => i.language === 'de')
+    expect(german.map((i) => i.class)).toContain('missing')
+    expect(german.every((i) => i.severity === 'warn')).toBe(true)
+    // A language-less issue keeps its own severity.
+    expect(issues.find((i) => i.class === 'stale')!.severity).toBe('warn')
   })
 
   it('reports every key missing for a language that does not exist yet', () => {

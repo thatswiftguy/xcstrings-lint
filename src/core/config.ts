@@ -144,7 +144,11 @@ export interface ResolvedConfig {
   paths: string[]
   /** Overrides each catalog's own `sourceLanguage` when set. */
   sourceLanguage?: string
-  /** Languages to gate on. Undefined means "every language found". */
+  /**
+   * Languages whose problems fail the run, and that are held to the
+   * threshold. Every language found is still checked: outside this list its
+   * issues are reported as warnings. Undefined means every language gates.
+   */
   required?: string[]
   severity: Record<IssueClass, Severity>
   ignoreKeys: string[]

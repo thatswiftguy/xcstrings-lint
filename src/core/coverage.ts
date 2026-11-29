@@ -62,7 +62,10 @@ export interface ThresholdShortfall {
 }
 
 export interface ThresholdOptions {
-  /** Languages to gate on. Undefined means "every language we assessed". */
+  /**
+   * Languages held to the threshold. Undefined means "every language we
+   * assessed"; the others are still assessed, just not gated.
+   */
   required?: string[] | undefined
   /**
    * Every language that is a source language somewhere. A required language

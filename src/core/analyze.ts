@@ -24,10 +24,12 @@ export interface AnalysisResult {
 export interface AnalyzeOptions {
   /**
    * Force the target language set instead of discovering it from the catalogs.
+   * Required languages are added to it either way.
    *
-   * The base-branch comparison depends on this: if each side discovers its own
-   * languages, a change that deletes the last German string makes German vanish
-   * from head's discovered set, and the regression reads as "everything fixed".
+   * The base-branch comparison depends on this for head: if head discovered
+   * its own languages, a change that deletes the last German string would make
+   * German vanish, and the regression would read as "everything fixed". The
+   * base discovers its own, so a language a change adds has no backlog there.
    */
   languages?: string[] | undefined
   /** Run a subset of the checks. Defaults to all of them; injected by tests. */
@@ -56,12 +58,20 @@ export function analyze(
     (catalog) => catalog.format !== 'xcstrings' || !ignoresFile(catalog.path),
   )
 
-  // Default is every language found anywhere, not per-catalog: a module that is
-  // simply absent from one locale is exactly the gap worth surfacing. Never
+  // Every language found anywhere, not per-catalog: a module that is simply
+  // absent from one locale is exactly the gap worth surfacing. Plus every
+  // required language, so one no catalog has yet is missing everywhere. Never
   // Base, which is the development language under another name.
+  //
+  // `required` adds languages and decides which ones gate; it never takes
+  // one away. It used to be the whole list, so a %lld read as %@ in Japanese
+  // -- a crash in a language the app still ships -- went unreported under
+  // `required: [de]`, and the comment called every language fully translated.
   const discovered = new Set<LanguageCode>()
   for (const catalog of inScope) for (const language of catalog.languages) discovered.add(language)
-  const candidates = (config.required ?? options.languages ?? [...discovered])
+  const candidates = [
+    ...new Set([...(options.languages ?? discovered), ...(config.required ?? [])]),
+  ]
     .filter((language) => language !== BASE)
     .sort()
 
@@ -108,10 +118,18 @@ export function analyze(
       const configured = config.severity[pending.class]
       if (configured === 'off') return
       const { forceWarn, ...rest } = pending
+      // A translation outside `required` is checked and reported, but never
+      // blocks: that is what "gate only some languages" asks for. The source
+      // language is the catalog's own business, so it keeps its severity.
+      const ungated =
+        config.required !== undefined &&
+        pending.language !== undefined &&
+        pending.language !== sourceLanguage &&
+        !config.required.includes(pending.language)
       issues.push({
         ...rest,
         catalog: catalog.path,
-        severity: forceWarn ? 'warn' : configured,
+        severity: forceWarn || ungated ? 'warn' : configured,
       })
     }
 
