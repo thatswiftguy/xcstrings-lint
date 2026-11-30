@@ -25,6 +25,15 @@ export function collectLeaves(node: ValueNode | undefined): Leaf[] {
 
 function walk(node: ValueNode, path: VariationStep[], out: Leaf[]): void {
   if (node.unit) out.push({ path, unit: node.unit, loc: node.loc })
+  if (node.set) {
+    // Every phrase sits at the node's own path. An index would make a
+    // language with fewer phrases than the source look half-translated, and
+    // each language legitimately has its own number. An empty list is one
+    // empty leaf, so it is reported rather than vanishing.
+    const { state, values } = node.set
+    if (values.length === 0) out.push({ path, unit: { state, value: '' }, loc: node.loc })
+    for (const { value, loc } of values) out.push({ path, unit: { state, value }, loc })
+  }
   for (const group of node.variations ?? []) {
     for (const [branch, child] of Object.entries(group.branches)) {
       walk(child, [...path, { kind: group.kind, branch }], out)
@@ -35,6 +44,18 @@ function walk(node: ValueNode, path: VariationStep[], out: Leaf[]): void {
 /** Stable, human-readable name for a leaf: `""` at the root, else `plural.one`. */
 export function leafPathLabel(path: VariationStep[]): string {
   return path.map((s) => `${s.kind}.${s.branch}`).join(' / ')
+}
+
+/**
+ * A leaf's name, led by its substitution's when it is a branch of one:
+ * `files / plural.one`. A string with `files` and `folders` substitutions has
+ * a `plural.one` in each, and a report that said only that could not tell
+ * the reviewer which argument's plural is broken.
+ */
+export function leafLabel(leaf: Pick<Leaf, 'path' | 'substitution'>): string {
+  const label = leafPathLabel(leaf.path)
+  if (leaf.substitution === undefined) return label
+  return label === '' ? leaf.substitution : `${leaf.substitution} / ${label}`
 }
 
 export function leafShape(node: ValueNode | undefined): Set<string> {

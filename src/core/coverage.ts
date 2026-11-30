@@ -1,4 +1,5 @@
 import type { CatalogAssessment } from './assess.js'
+import { BASE } from './language.js'
 import type { LanguageCode, LanguageCoverage } from './types.js'
 
 /**
@@ -61,7 +62,10 @@ export interface ThresholdShortfall {
 }
 
 export interface ThresholdOptions {
-  /** Languages to gate on. Undefined means "every language we assessed". */
+  /**
+   * Languages held to the threshold. Undefined means "every language we
+   * assessed"; the others are still assessed, just not gated.
+   */
   required?: string[] | undefined
   /**
    * Every language that is a source language somewhere. A required language
@@ -69,6 +73,22 @@ export interface ThresholdOptions {
    * gating it would fail the run at 0% forever.
    */
   sourceLanguages?: Iterable<string>
+}
+
+/**
+ * Whether `translated` of `translatable` strings reaches `threshold` percent.
+ *
+ * Multiplied out rather than divided: `29 / 100 * 100` is 28.999999999999996,
+ * so a language exactly at the threshold failed it, and the report said "`de`
+ * at 29%, below the 29% threshold". The threshold may be fractional ("57.5"),
+ * which leaves float error in `threshold * translatable` too, so the
+ * comparison allows a tolerance far below one string's worth (100 units here)
+ * and far above that error. `threshold: 100` still means every string: 2999 of
+ * 3000 is short by 100 units.
+ */
+export function meetsThreshold(translated: number, translatable: number, threshold: number): boolean {
+  if (translatable === 0) return true
+  return translated * 100 + 1e-9 * translatable >= threshold * translatable
 }
 
 /** Languages that do not reach the threshold. */
@@ -86,17 +106,16 @@ export function belowThreshold(
 
     if (!entry) {
       // Never assessed. Either it is the source language -- in which case there
-      // is nothing to translate and nothing to report -- or the user named a
-      // language no catalog has, which is worth saying out loud.
-      if (sourceLanguages.has(language)) continue
+      // is nothing to translate and nothing to report; Base.lproj, which only
+      // ever holds the source, included -- or the user named a language no
+      // catalog has, which is worth saying out loud.
+      if (sourceLanguages.has(language) || language === BASE) continue
       shortfalls.push({ language, percent: 0, threshold, translatable: 0, translated: 0 })
       continue
     }
 
     // Counts, not the rounded percentage. See the note at the top of the file.
-    const meets =
-      entry.translatable === 0 || (entry.translated / entry.translatable) * 100 >= threshold
-    if (meets) continue
+    if (meetsThreshold(entry.translated, entry.translatable, threshold)) continue
 
     shortfalls.push({
       language,

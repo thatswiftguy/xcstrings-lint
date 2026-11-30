@@ -15,7 +15,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -24,11 +24,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+      # Same check as test.yml: new files the build writes count as drift.
       - name: Refuse to release a stale dist
         run: |
           npm run build
-          git diff --quiet --exit-code dist/ \
-            || { echo "::error::dist/ is out of date at the tagged commit"; exit 1; }
+          changes="$(git status --porcelain --untracked-files=all -- dist/)"
+          if [ -n "$changes" ]; then
+            echo "::error::dist/ is out of date at the tagged commit"
+            echo "$changes"
+            exit 1
+          fi
 
       - name: Check the tag matches package.json
         run: |
@@ -37,14 +42,28 @@ jobs:
           test "$tag" = "$pkg" \
             || { echo "::error::tag v$tag does not match package.json version $pkg"; exit 1; }
 
-      # Consumers pin `@v1`. Force-moving the major tag to each release is what
-      # keeps that pin current without anyone editing their workflow.
+      # Consumers who pin a major tag (`@v2`) get whatever it points at, so it
+      # only ever points at the highest final release of that major. It is
+      # computed from all tags rather than taken from this one: a release
+      # candidate (v2.2.0-rc.1) or a backport (v2.0.1 after v2.1.0) must not
+      # move it, and runs for tags pushed together all write the same answer
+      # whatever order they finish in. A concurrency group would not do: it
+      # cancels queued runs, which would skip their releases.
       - name: Move the major tag
         run: |
-          major="$(echo "${GITHUB_REF_NAME}" | cut -d. -f1)"
+          # Another release run may have pushed a newer tag since checkout.
+          git fetch --force --tags origin
+          final='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if ! grep -Eq "$final" <<<"${GITHUB_REF_NAME}"; then
+            echo "${GITHUB_REF_NAME} is not a final vX.Y.Z release; leaving the major tag alone."
+            exit 0
+          fi
+          major="${GITHUB_REF_NAME%%.*}"
+          target="$(git tag -l "$major.*" | grep -E "$final" | sort -t. -k2,2n -k3,3n | tail -1)"
+          echo "Pointing $major at $target"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -f "$major" "${GITHUB_REF_NAME}"
+          git tag -f "$major" "$target"
           git push --force origin "refs/tags/$major"
 
       # Idempotent on purpose: drafting a release in the GitHub UI creates the
@@ -56,6 +75,14 @@ jobs:
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             echo "Release ${GITHUB_REF_NAME} already exists (drafted in the UI); leaving it alone."
-          else
-            gh release create "${GITHUB_REF_NAME}" --generate-notes
+            exit 0
           fi
+          final='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          flags=(--generate-notes)
+          # Anything but vX.Y.Z (v2.2.0-rc.1) is a release candidate.
+          grep -Eq "$final" <<<"${GITHUB_REF_NAME}" || flags+=(--prerelease)
+          # "Latest" belongs to the highest final release across all majors,
+          # not to whichever was published last, such as a backport.
+          latest="$(git tag -l 'v*' | grep -E "$final" | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -1)"
+          [ "${GITHUB_REF_NAME}" = "$latest" ] || flags+=(--latest=false)
+          gh release create "${GITHUB_REF_NAME}" "${flags[@]}"

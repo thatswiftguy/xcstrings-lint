@@ -97,6 +97,26 @@ describe('ignore rules', () => {
     expect(find(issues, 'de.blank').length).toBeGreaterThan(0)
   })
 
+  it('skips a multi-line key by a prefix pattern', () => {
+    // Xcode uses the source text as the key, line break and all. With
+    // `Welcome*` ignored, this key used to come back as a blocking `missing de`.
+    const unit = (value: string) => ({ stringUnit: { state: 'translated', value } })
+    const raw = JSON.stringify({
+      sourceLanguage: 'en',
+      version: '1.0',
+      strings: {
+        'Welcome!\nTap to start': { localizations: { en: unit('Welcome!\nTap to start') } },
+        OK: { localizations: { en: unit('OK'), de: unit('OK') } },
+      },
+    })
+    const result = analyze(
+      [parseXcstrings('App/L.xcstrings', raw)],
+      parseConfig("ignore:\n  patterns: ['Welcome*']"),
+    )
+    expect(result.issues).toEqual([])
+    expect(result.coverage.de).toMatchObject({ percent: 100 })
+  })
+
   it('skips whole files', () => {
     const config = parseConfig("ignore:\n  files: ['App/**']")
     const result = run('issues.xcstrings', config)
@@ -106,10 +126,16 @@ describe('ignore rules', () => {
 })
 
 describe('required languages', () => {
-  it('gates only the listed languages', () => {
+  it('gates only the listed languages, and still checks the rest', () => {
+    // `required` is a gate, not a scope: de is not listed, so its problems
+    // are reported as warnings instead of disappearing.
     const { issues, languages } = run('issues.xcstrings', parseConfig('required: [fr]'))
-    expect(languages).toEqual(['fr'])
-    expect(issues.some((i) => i.language === 'de')).toBe(false)
+    expect(languages).toEqual(['de', 'fr'])
+    const german = issues.filter((i) => i.language === 'de')
+    expect(german.map((i) => i.class)).toContain('missing')
+    expect(german.every((i) => i.severity === 'warn')).toBe(true)
+    // A language-less issue keeps its own severity.
+    expect(issues.find((i) => i.class === 'stale')!.severity).toBe('warn')
   })
 
   it('reports every key missing for a language that does not exist yet', () => {
@@ -204,7 +230,11 @@ describe('plural coverage', () => {
   })
 
   it('accepts Japanese supplying only other', () => {
-    expect(plural.some((i) => i.language === 'ja')).toBe(false)
+    // Not just no plural-coverage warning: no issue of any class, and the
+    // string counts as translated. It used to be a blocking `missing`.
+    const { issues: all, coverage } = run('plurals.xcstrings')
+    expect(find(all, 'message.count', 'ja')).toEqual([])
+    expect(coverage.ja).toMatchObject({ translatable: 2, translated: 1 })
   })
 
   it('accepts a complete English plural', () => {
@@ -215,6 +245,53 @@ describe('plural coverage', () => {
     const issue = plural.find((i) => i.key === 'file.count' && i.language === 'pl')!
     expect(issue).toBeDefined()
     expect(issue.message).toMatch(/missing the few, many plural categories/)
+  })
+
+  it('checks the languages Xcode offers beyond the common ones', () => {
+    // Regression: gl, mk, si and others were missing from the CLDR table, so
+    // a substitution plural with only `other` was never reported for them.
+    const plural = (branches: Record<string, string>) => ({
+      stringUnit: { state: 'translated', value: '%#@n@' },
+      substitutions: {
+        n: {
+          argNum: 1,
+          formatSpecifier: 'lld',
+          variations: {
+            plural: Object.fromEntries(
+              Object.entries(branches).map(([category, value]) => [
+                category,
+                { stringUnit: { state: 'translated', value } },
+              ]),
+            ),
+          },
+        },
+      },
+    })
+    const json = JSON.stringify({
+      sourceLanguage: 'en',
+      strings: {
+        count: {
+          localizations: {
+            en: plural({ one: '%arg message', other: '%arg messages' }),
+            gl: plural({ other: '%arg mensaxes' }),
+            mk: plural({ other: '%arg пораки' }),
+            si: plural({ other: 'පණිවිඩ %arg' }),
+            iu: plural({ one: '%arg', other: '%arg' }),
+            bm: plural({ other: '%arg' }),
+          },
+        },
+      },
+    })
+    const { issues } = analyze([parseXcstrings('App/P.xcstrings', json)], defaultConfig())
+    const plurals = issues
+      .filter((i) => i.class === 'pluralCoverage')
+      .map((i) => [i.language, /is missing the (\w+) plural category/.exec(i.message)?.[1]])
+    expect(plurals).toEqual([
+      ['gl', 'one'],
+      ['iu', 'two'],
+      ['mk', 'one'],
+      ['si', 'one'],
+    ])
   })
 
   it('can be escalated to an error', () => {

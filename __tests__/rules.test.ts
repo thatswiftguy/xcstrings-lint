@@ -4,6 +4,7 @@ import { parseConfig } from '../src/core/config.js'
 import { assembleLegacyCatalogs } from '../src/core/parse/strings.js'
 import { parseXcstrings } from '../src/core/parse/xcstrings.js'
 import type { Catalog, Issue } from '../src/core/types.js'
+import { planAnnotations } from '../src/report/annotations.js'
 
 /** The catalog-hygiene checks: duplicates, orphans and untouched translations. */
 
@@ -30,11 +31,13 @@ describe('duplicate keys', () => {
     "app.title":{"localizations":{"en":{"stringUnit":{"state":"translated","value":"Second"}},"de":{"stringUnit":{"state":"translated","value":"Zweit"}}}}
   }}`
 
-  it('collapses the redeclaration into one entry, JSON last-wins', () => {
+  it('collapses the redeclaration into one entry, first-wins as Xcode reads it', () => {
+    // xcstringstool, JSONDecoder and JSONSerialization all keep the first
+    // copy; only JSON.parse keeps the last, which is not what ships.
     const catalog = parseXcstrings('App/L.xcstrings', duplicated)
     expect(catalog.entries.map((e) => e.key)).toEqual(['app.title', 'other'])
     const title = catalog.entries.find((e) => e.key === 'app.title')!
-    expect(title.localizations.en!.unit!.value).toBe('Second')
+    expect(title.localizations.en!.unit!.value).toBe('First')
   })
 
   it('records where both declarations are', () => {
@@ -50,7 +53,19 @@ describe('duplicate keys', () => {
     expect(issue!.class).toBe('duplicateKey')
     expect(issue!.severity).toBe('error')
     expect(issue!.message).toMatch(/declared more than once/)
-    expect(issue!.message).toMatch(/silently discarded/)
+    // Xcode keeps line 2, so the copy on line 4 is the one that is lost.
+    expect(issue!.message).toMatch(/the declaration on line 4 is silently discarded/)
+  })
+
+  it('names the earlier line as discarded in a legacy table, which keeps the last', () => {
+    const catalogs = legacy({
+      'App/en.lproj/L.strings': '"a" = "One";\n"a" = "Two";\n',
+      'App/de.lproj/L.strings': '"a" = "Eins";\n',
+    })
+    // `plutil -p` on that table prints "a" => "Two".
+    expect(catalogs[0]!.entries[0]!.localizations.en!.unit!.value).toBe('Two')
+    const issue = issuesOf(catalogs).find((i) => i.class === 'duplicateKey')!
+    expect(issue.message).toMatch(/the declaration on line 1 is silently discarded/)
   })
 
   it('says nothing about a well-formed catalog', () => {
@@ -207,8 +222,71 @@ describe('orphan keys', () => {
   })
 
   it('can be switched off', () => {
-    const catalog = xcstrings({ dropped: { localizations: { de: unit('Verwaist') } } })
+    // A manual key, so the check would otherwise fire: with no extraction
+    // state, `dropped` reads as text and this would pass vacuously.
+    const catalog = xcstrings({
+      dropped: { extractionState: 'manual', localizations: { de: unit('Verwaist') } },
+    })
+    expect(classesOf([catalog])).toContain('orphanKey')
     expect(classesOf([catalog], 'orphanKeys: off')).not.toContain('orphanKey')
+  })
+
+  it('leaves one-word keys Xcode extracted from code alone', () => {
+    // Regression: every key without a space counted as an identifier, so
+    // Text("Cancel") was "probably renamed or deleted".
+    const words = ['Cancel', 'Done', 'OK', 'Settings…', 'Done.', 'Wi-Fi', 'macOS', 'iPhone', '%@', '%lld']
+    const catalog = xcstrings(
+      Object.fromEntries(words.map((key) => [key, { localizations: { de: unit(`${key} (de)`), fr: unit(`${key} (fr)`) } }])),
+    )
+    expect(issuesOf([catalog]).filter((i) => i.class === 'orphanKey')).toEqual([])
+  })
+
+  it('still reports an extracted key that is plainly an identifier', () => {
+    const catalog = xcstrings({
+      profile_title: { localizations: { de: unit('Profil') } },
+      'settings.title': { localizations: { de: unit('Einstellungen') } },
+      welcomeMessage: { localizations: { de: unit('Willkommen') } },
+      legacyKey: { extractionState: 'migrated', localizations: { de: unit('Alt') } },
+    })
+    const found = issuesOf([catalog]).filter((i) => i.class === 'orphanKey')
+    expect(found.map((i) => i.key).sort()).toEqual([
+      'legacyKey',
+      'profile_title',
+      'settings.title',
+      'welcomeMessage',
+    ])
+    // The key is still in code; what is wrong is what English shows.
+    expect(found.find((i) => i.key === 'profile_title')!.detail).toBe('the key itself is what en shows')
+    expect(found.find((i) => i.key === 'legacyKey')!.detail).toMatch(/renamed or deleted/)
+  })
+
+  it('keeps real warnings within the annotations GitHub shows', () => {
+    const words = ['Add', 'Back', 'Cancel', 'Close', 'Delete', 'Done', 'Edit', 'Next', 'OK', 'Save', 'Settings', 'Share']
+    const catalog = xcstrings({
+      ...Object.fromEntries(words.map((key) => [key, { localizations: { de: unit(`${key} (de)`) } }])),
+      'Your order has shipped': {
+        localizations: { en: unit('Your order has shipped'), de: unit('Versandt', 'needs_review') },
+      },
+    })
+    const { annotations } = planAnnotations(issuesOf([catalog]))
+    expect(annotations.map((a) => a.title)).toEqual(['Translation needs review: Your order has shipped'])
+  })
+})
+
+describe('a key that only looks like a format string', () => {
+  it('is read as the text it is, not as a source with a `% o` in it', () => {
+    const catalog = xcstrings({ 'Up to 50% off': { localizations: { de: unit('Bis zu 50 % Rabatt') } } })
+    expect(classesOf([catalog])).not.toContain('formatSpecifier')
+  })
+
+  it('still catches a translation that adds an argument to it', () => {
+    // The key is the English text, which has no arguments; German "%@" is
+    // either shown as typed or reads one that was never passed.
+    const catalog = xcstrings({ 'Up to 50% off': { localizations: { de: unit('Bis zu %@ Rabatt') } } })
+    const format = issuesOf([catalog]).filter((i) => i.class === 'formatSpecifier')
+    expect(format.map((i) => i.message)).toEqual([
+      'de: found %@ at position 1, which the source does not have',
+    ])
   })
 })
 

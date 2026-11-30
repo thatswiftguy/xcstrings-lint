@@ -1,4 +1,6 @@
-import type { CatalogEntry, CatalogFormat, LanguageCode } from '../types.js'
+import { keyIsAnIdentifier } from '../assess.js'
+import { BASE } from '../language.js'
+import type { CatalogEntry, LanguageCode } from '../types.js'
 import type { Rule } from './rule.js'
 
 /**
@@ -25,13 +27,17 @@ export const orphanKeyRule: Rule = {
 
   run({ assessment, report }) {
     const { sourceLanguage, catalog } = assessment
+    // A legacy table with no file in its source language -- storyboard and
+    // InfoPlist strings, whose source is the .storyboard or Info.plist --
+    // gives no evidence either way: every key in it lacks a source string.
+    if (catalog.format !== 'xcstrings' && !catalog.languages.includes(sourceLanguage)) return
 
     for (const { entry, source } of assessment.entries) {
       if (source.explicit) continue
       // Xcode has already told us this key is dead; the `stale` check reports
       // it, and saying it twice in different words helps nobody.
       if (entry.extractionState === 'stale') continue
-      if (!looksLikeAnIdentifier(entry, catalog.format)) continue
+      if (!keyIsAnIdentifier(entry, catalog.format)) continue
 
       const translated = translatedLanguages(entry, sourceLanguage)
       if (translated.length === 0) continue
@@ -43,7 +49,13 @@ export const orphanKeyRule: Rule = {
         message:
           `"${entry.key}" has no ${sourceLanguage} source string, ` +
           `but is translated into ${translated.join(', ')}`,
-        detail: 'the source string was probably renamed or deleted',
+        // Xcode found an auto-extracted key in code at its last sync, or it
+        // would have marked it stale; what is wrong is that the key, not a
+        // sentence, is what the source language shows.
+        detail:
+          catalog.format === 'xcstrings' && entry.extractionState === undefined
+            ? `the key itself is what ${sourceLanguage} shows`
+            : 'the source string was probably renamed or deleted',
       })
     }
   },
@@ -51,21 +63,8 @@ export const orphanKeyRule: Rule = {
 
 function translatedLanguages(entry: CatalogEntry, sourceLanguage: LanguageCode): LanguageCode[] {
   return Object.keys(entry.localizations)
-    .filter((language) => language !== sourceLanguage)
+    // Base.lproj is never a translation, even when a configured source
+    // language with a file of its own stands in for it.
+    .filter((language) => language !== sourceLanguage && language !== BASE)
     .sort()
-}
-
-/**
- * Whether the key is an identifier rather than the source string itself.
- *
- * `payment_cvv_hint` is an identifier and needs an English string somewhere.
- * `"You have %lld unread"` is the English string, and asking for another copy
- * of it would be nonsense.
- */
-function looksLikeAnIdentifier(entry: CatalogEntry, format: CatalogFormat): boolean {
-  if (format !== 'xcstrings') return true
-  // Xcode writes this state when it pulled the key straight out of source code
-  // with the key as its value, which settles the question outright.
-  if (entry.extractionState === 'extracted_with_value') return false
-  return !/\s/.test(entry.key)
 }

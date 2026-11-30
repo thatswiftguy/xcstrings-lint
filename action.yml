@@ -13,23 +13,31 @@ inputs:
   mode:
     # Both modes read the whole repository and report everything. The only
     # difference is what blocks the merge.
-    description: 'full (block on every issue) | ratchet (block only on issues this change introduced)'
+    description: 'full (block on every issue, and on coverage below threshold) | ratchet (block only on issues this change introduced; threshold is not applied)'
     required: false
     default: 'full'
   threshold:
-    description: 'Minimum coverage percent per language'
+    # No default here, though unset means 100: ratchet mode warns that it does
+    # not apply a threshold that was set, and with a default of '100' an
+    # explicit `threshold: 100` looked the same as none.
+    description: 'Minimum coverage percent per language (mode: full only). An extra gate on top of the config''s failOn, never a replacement for it. Defaults to 100'
     required: false
-    default: '100'
   comment:
     description: 'Post a sticky PR comment'
     required: false
     default: 'true'
+  comment-tag:
+    # Jobs with different `config` inputs already get a comment each; this is
+    # for jobs that share a config, e.g. a matrix over `mode`.
+    description: 'Gives this job its own sticky comment, apart from other jobs that run the action on the same PR (letters, digits, . _ / -). Defaults to the config path'
+    required: false
+    default: ''
   annotations:
     description: 'Emit inline file annotations'
     required: false
     default: 'true'
   fail:
-    description: 'Exit non-zero when issues are found'
+    description: 'Exit 1 when blocking issues are found. false does not affect exit 2 (the check could not run)'
     required: false
     default: 'true'
   github-token:
@@ -39,7 +47,7 @@ inputs:
 
 outputs:
   passed:
-    description: 'true | false'
+    description: 'true | false. Also false when the check could not run (exit 2)'
   coverage:
     description: 'JSON object of language -> coverage percent'
   issue-count:
@@ -54,5 +62,5 @@ outputs:
     description: 'Markdown report body'
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'dist/index.js'

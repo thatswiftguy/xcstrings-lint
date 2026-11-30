@@ -18,8 +18,8 @@ export interface AnnotationPlan {
 /**
  * GitHub renders at most ten annotations per level per step from workflow
  * commands, so the cap is per level rather than global -- ten errors *and* ten
- * warnings both show. Everything else is in the job summary, which has no such
- * limit and costs nothing.
+ * warnings both show. Everything else is in the job summary, which names every
+ * issue (within GitHub's 1 MiB per summary, past which it says what it left out).
  */
 export const DEFAULT_MAX_PER_LEVEL = 10
 
